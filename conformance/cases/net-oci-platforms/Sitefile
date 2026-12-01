@@ -1,0 +1,10 @@
+# One tag for amd64 and arm64: an image index over a manifest per platform, each on that platform's base layers
+# of a multi-platform base from the local mock registry, and one shared site layer.
+FROM scratch
+COPY <<CSS /style.css
+body { margin: 0; }
+CSS
+RENDER --escape=html <<HTML TO /index.html
+<h1>site on two platforms</h1>
+HTML
+EXPORT / AS oci BASE ${REGISTRY}/conf/multibase:1 AT /srv/www

@@ -180,6 +180,15 @@ export async function startServers(root, dir) {
     // More tags for `sitefile outdated` (net-outdated-base): a newer one of the same shape and one of another shape.
     registry.seedImage('conf/base', '2', { layers: [{ '/etc/motd': 'base image 2\n' }], config: { Cmd: ['/bin/serve'] } });
     registry.seedImage('conf/base', '1.5', { layers: [{ '/etc/motd': 'base image 1.5\n' }], config: { Cmd: ['/bin/serve'] } });
+    // A multi-platform base for `--platform linux/amd64,linux/arm64` (net-oci-platforms): one tag, an index over an
+    // amd64 and an arm64 image whose layers differ.
+    const multiConfig = { Cmd: ['/bin/serve'], Env: ['PATH=/bin'], WorkingDir: '/srv/www' };
+    const multiAmd = registry.seedImage('conf/multibase', '1-amd64', { layers: [{ '/lib/libc': 'libc for amd64\n' }], config: multiConfig, arch: 'amd64' });
+    const multiArm = registry.seedImage('conf/multibase', '1-arm64', { layers: [{ '/lib/libc': 'libc for arm64\n' }], config: multiConfig, arch: 'arm64' });
+    registry.seedIndex('conf/multibase', '1', [
+      { arch: 'amd64', image: multiAmd },
+      { arch: 'arm64', image: multiArm },
+    ]);
     // A Sitefile theme image for `FROM image` (net-from-image-*): one layer under /srv/www with the root label, and a newer tag.
     const theme = { Labels: { 'dev.sitefile.root': '/srv/www', 'org.opencontainers.image.title': 'theme' } };
     registry.seedImage('conf/theme', '1', {

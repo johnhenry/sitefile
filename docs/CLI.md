@@ -25,7 +25,7 @@ sitefile why <path> [context] [--json] [--target stage]
 | `--compression gzip\|none` | overrides `EXPORT ... COMPRESSION` for the export's format. **oci**: the site layer encoding, `gzip` (default, `tar+gzip`) or `none` (plain `tar`, digest = diff_id); also the layer of `-t` images when the export is oci (or with `-t` and no `-o`). **wbn**: `gzip` wraps the whole bundle in gzip (`gzip(application/webbundle)`, what `@johnhenry/packfile`'s `fromArchive()` and `@johnhenry/fileable`'s `encode="wbn"` use), `none` (default) writes the plain bundle. Any other export format is a usage error. |
 | `--oci-compression gzip\|none` | the same as `--compression`, for oci only (kept for existing scripts); giving both is a usage error |
 | `-o x.wbn.gz` | selects `wbn` like `-o x.wbn` and gzips it (unless `--compression none`); with `EXPORT ... AS wbn COMPRESSION gzip` and no `-o`, the default destination is `dist.wbn.gz` |
-| `--platform os/arch` | image platform metadata (default `linux/amd64`) |
+| `--platform os/arch[,os/arch...]` | image platform (default `linux/amd64`). **A list writes one OCI image index over a manifest per platform**, with the site layer shared and, with `BASE`, each platform's own base layers; the image ID is the index digest (see [Multi-platform images](#multi-platform-images)). One platform, or a list that names one, is the image it always was. |
 | `--label key=value` | add an OCI image config label (repeatable; overrides defaults such as `org.opencontainers.image.title`) |
 | `--git-labels` | add `org.opencontainers.image.source`/`.revision` from the git checkout. Off by default: they change the image ID on every commit, and finding the checkout reads outside the context. Credentials in remote URLs are dropped. |
 | `--provenance` | attach a [SLSA provenance](https://slsa.dev/provenance/v1) attestation to the oci image (see [Attestations](#attestations)) |
@@ -1059,11 +1059,13 @@ $SITEFILE_HOME/
   lock                  lock file held while the store is modified
 ```
 
-- An **image** is one manifest, one config and one layer. The layer is a deterministic tar.gz of the site's files
+- An **image** is one manifest, one config and one layer (or, with `--platform a,b`, an image index over one such
+  manifest per platform: see [Multi-platform images](#multi-platform-images)). The layer is a deterministic tar.gz of the site's files
   under a root directory (`/srv/www` by default). See *Export formats > oci* in [LANGUAGE.md](LANGUAGE.md#export-formats).
   The image holds **files only**: it has no entrypoint and is not runnable on its own.
-- The **image ID is the manifest digest** (`sha256:<hex>`; shown as the first 12 hex digits). The same files, root,
-  platform and labels give the same ID, so rebuilding identical output does not create a new image.
+- The **image ID is the manifest digest** (`sha256:<hex>`; shown as the first 12 hex digits; for a multi-platform
+  image, the index digest). The same files, root, platform and labels give the same ID, so rebuilding identical output
+  does not create a new image.
 - An image without a tag is *dangling* (an `index.json` entry without a ref name); it shows as `<none>`. Building a
   tag again with different content leaves the old image dangling until `image prune` (or until the
   [cache size limit](#cache-size-limit) evicts it).
@@ -1113,7 +1115,7 @@ when the registry rejects it, and straight away for pushes) or Basic auth.
 - **pull** accepts OCI and Docker v2 manifests and indexes/manifest lists (for an index the `--platform` variant,
   default `linux/amd64`), checks every blob's sha256 and size *while streaming* into a temp file (nothing unverified is
   ever stored), and a manifest fetched by digest must hash to it. The platform manifest is stored unchanged (its digest
-  is the image ID) and tagged as written. Pulled third-party images are listed, pushed and used as `BASE`; only images
+  is the image ID) and tagged as written; an index is always narrowed, even one `push` wrote for several platforms. Pulled third-party images are listed, pushed and used as `BASE`; only images
   built by sitefile can be `serve`d or `save`d as a site.
 - **Limits**: `--max-download-bytes` per blob (default 2 GiB), 8 GiB per image, 4 MiB per manifest or token response,
   `--timeout` idle time per request (default 30 s), 30 minutes per blob transfer.
@@ -1188,14 +1190,60 @@ part of the site.
 To run a pushed or pulled site image, use it as `COPY --from=` source or serve it with `sitefile serve`; for a runnable
 container image, build on a base with `BASE` (see [LANGUAGE.md](LANGUAGE.md#export-formats)).
 The default platform of images is `linux/amd64` (reproducible, metadata only for files-only images); on an arm64 host
-Docker warns about the mismatch. Use `--platform linux/arm64` to label them for arm64.
+Docker warns about the mismatch. Use `--platform linux/arm64` to label them for arm64, or a list to cover both (next
+section).
+
+### Multi-platform images
+
+```
+sitefile build -t localhost:5000/team/blog:1 --platform linux/amd64,linux/arm64
+sitefile push localhost:5000/team/blog:1
+```
+
+`--platform` takes a comma-separated list of `os/arch` (no spaces; `linux/arm/v7` style variants are not accepted).
+With two or more platforms the build writes **one OCI image index** (`application/vnd.oci.image.index.v1+json`) over
+**one image manifest per platform**:
+
+- The site layer (and every `--oci-layers` layer) is built once and is the *same blob* in every manifest, so the store,
+  an OCI archive and a registry hold it once. Each manifest has its own config (its `architecture`), so the manifests
+  differ.
+- With a `BASE`, the base is resolved for each platform: each manifest builds on that platform's base layers and records
+  that platform's base manifest as `org.opencontainers.image.base.digest`. A base that exists for one platform only
+  fails the build with `E_REGISTRY` (as it does for a single `--platform`). `Sitefile.lock` records the base's tag once
+  (the index digest, which is platform independent).
+- The index lists the platforms **sorted by `os/arch` and without repeats**, so the order they are given in never
+  changes the image. Each platform's manifest is byte-for-byte the image `--platform <that platform>` builds on its own.
+  The index is canonical JSON like every other hashed document: the two implementations write the same index bytes
+  (checked by the conformance suite). It carries `dev.sitefile.files` / `.size` / `org.opencontainers.image.title`
+  annotations.
+- **The image ID of a multi-platform image is the index digest**: it is what `-t` tags, what the store keeps in
+  `index.json` (with the index media type), what `push` reports and what the registry returns, so it matches the digest
+  `docker buildx imagetools inspect` shows for the pushed tag.
+- `images` lists it as **one row** and adds a `PLATFORMS` column (only when the store holds such an image; `--json` adds
+  `platforms` to those rows only). `image inspect` prints `Platforms:` and shows the first platform's manifest, config
+  and layers (the files are the same in every platform). `serve`, `save`, `image diff`, `FROM image` and the verified
+  file listing read the files from the first platform.
+- `save --format oci` writes the stored image as is: an OCI layout whose `index.json` names the index, with every
+  platform's manifest, config and layers (the shared site layer once). `build -o x.oci.tar` writes the same bytes.
+  `serve x.oci.tar` reads such an archive (and any archive whose first entry is an index).
+- `push` uploads every blob that is missing (the shared layer once; with a `BASE` on the same registry, each
+  platform's base layers are mounted), `PUT`s each platform manifest by digest, then the index under the tag, and checks
+  the digest the registry returns against the image ID. `pull` still **narrows** an index to one platform
+  (`--platform`, default `linux/amd64`) and stores that platform's manifest, as it does for any index; so a pull of a
+  multi-platform tag gives a single-platform image whose ID is that platform's manifest digest, not the index digest.
+- `--provenance` / `--sbom` attest the **index** (the referrer's `subject` is the index, the provenance records the
+  platform list); they are pushed with it.
+
+What a build with no `--platform`, one platform, or a list that names one platform produces is unchanged: same bytes,
+same image ID. The default is still `linux/amd64`. (Writing no platform claim at all for a files-only image, or an index
+over the common pair, would change image IDs, so it is not done: see the changelog's open decisions.)
 
 ### Commands
 
 | Command | Description |
 | --- | --- |
-| `images [--json] [--digests] [-q]` | `REPOSITORY TAG IMAGE ID CREATED FILES SIZE`, one row per tag. `--digests` adds the full ID, `-q` prints short IDs only. Alias: `image ls`. |
-| `image inspect <ref\|id> [--json]` | ID, tags, platform, root, layer/config digests, labels, and the files (the layer is fully verified). |
+| `images [--json] [--digests] [-q]` | `REPOSITORY TAG IMAGE ID CREATED FILES SIZE`, one row per tag (plus `PLATFORMS` when a [multi-platform image](#multi-platform-images) is stored). `--digests` adds the full ID, `-q` prints short IDs only. Alias: `image ls`. |
+| `image inspect <ref\|id> [--json]` | ID, tags, platform (or platforms), root, layer/config digests, labels, and the files (the layer is fully verified). |
 | `tag <src> <dst>` | add or move the local tag `<dst>` to image `<src>`. |
 | `rmi [-f] <ref\|id>...` | remove tags. The image leaves the index when no tag is left. An ID with several tags needs `-f`. Alias: `image rm`. |
 | `image prune` | drop untagged images, delete unreferenced blobs, print the space reclaimed. |

@@ -1943,7 +1943,10 @@ and tar timestamps instead.
   their own media type. The store, `save`, `serve`, `push` and `pull` read both
   layer types. `created` is `SOURCE_DATE_EPOCH`
   or `1970-01-01T00:00:00Z`; `architecture`/`os` default to `amd64`/`linux`
-  (`--platform os/arch`; metadata only). Labels: `org.opencontainers.image.title`
+  (`--platform os/arch`; metadata only; a comma-separated list such as
+  `--platform linux/amd64,linux/arm64` writes one image index over a manifest per platform, the
+  site layer shared, and the index digest is the image ID; see docs/CLI.md,
+  "Multi-platform images"). Labels: `org.opencontainers.image.title`
   (the context directory name), `dev.sitefile.root`, any `--label key=value`,
   and, only with `--git-labels`, `.source` and `.revision` from the repository
   checkout (read from its `.git` directory without running anything;
@@ -1973,7 +1976,8 @@ and tar timestamps instead.
   `EXPORT / AS oci BASE docker.io/library/nginx:alpine AT /usr/share/nginx/html`
   (or `--base`) makes a *runnable* image. The base (a bare name means Docker Hub) is
   pulled for the target platform (`--platform`, default `linux/amd64`; a base of another
-  platform is `E_REGISTRY`) into the local store, and the result is: the base's layers,
+  platform is `E_REGISTRY`; with a platform list the base is pulled for each, and each
+  platform's manifest builds on its own) into the local store, and the result is: the base's layers,
   then the site layer. The config is the base's (Entrypoint, Cmd, Env, ExposedPorts,
   WorkingDir, User, ... preserved) with `rootfs.diff_ids` and `history` extended, labels
   merged (`--label` and sitefile's own win over the base's), and `created` kept from the
