@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { build, planBuild, type BuildOptions } from '../src/executor.js';
@@ -77,4 +77,59 @@ test('the error names the files tried; the default list keeps its message', asyn
   await assert.rejects(build(opts(dir, ['Stockerfile', 'Sitefile'])), (e: unknown) => e instanceof SitefileError && e.code === 'E_NOT_FOUND' && e.message === `no recipe found in '${dir}' (tried: Stockerfile, Sitefile)`);
   assert.throws(() => resolve(dir, ['Stockerfile', 'Sitefile']), /\(tried: Stockerfile, Sitefile\)$/);
   await assert.rejects(build(opts(dir, [...DEFAULT_RECIPE_NAMES])), (e: unknown) => e instanceof SitefileError && e.message === `cannot read Sitefile '${path.join(dir, 'Sitefile')}'`);
+});
+
+// IMPORT … AS sitefile reads the same list (#334): local directories here; Git and tree sources are in the
+// conformance cases net-recipe-names-import-git and recipe-names-import.
+const THEME = 'STAGE assets\nRENDER <<T TO /t.txt\nfrom NAME\nT\nEXPORT /\n';
+
+async function importing(files: Record<string, string>): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'sitefile-recipe-import-'));
+  temps.push(dir);
+  for (const [rel, text] of Object.entries(files)) {
+    await mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+    await writeFile(path.join(dir, rel), text);
+  }
+  return dir;
+}
+
+test('IMPORT AS sitefile: the first name of the list that exists in the directory is read, and labels use it', async () => {
+  const dir = await importing({
+    Stockerfile: 'IMPORT a FROM ./a AS sitefile\nIMPORT b FROM ./b AS sitefile\nSTAGE s FROM a+assets\nCOPY --from=b+assets / /b/\nEXPORT /\n',
+    'a/Stockerfile': THEME.replace('NAME', 'a-stockerfile'),
+    'b/Stockerfile': THEME.replace('NAME', 'b-stockerfile'),
+    'b/Sitefile': THEME.replace('NAME', 'b-sitefile'),
+  });
+  const r = await build({ contextDir: dir, lockfile: false, recipeNames: ['Stockerfile', 'Sitefile'] });
+  assert.equal(new TextDecoder().decode(r.output.get('/t.txt')?.bytes), 'from a-stockerfile\n');
+  assert.equal(new TextDecoder().decode(r.output.get('/b/t.txt')?.bytes), 'from b-stockerfile\n');
+  assert.equal(r.output.get('/t.txt')?.origin, `${path.relative(process.cwd(), path.join(dir, 'a', 'Stockerfile'))}:2 RENDER`);
+  // The other order reads b's Sitefile.
+  await writeFile(path.join(dir, 'Sitefile'), 'IMPORT b FROM ./b AS sitefile\nSTAGE s FROM b+assets\nEXPORT /\n');
+  const r2 = await build({ contextDir: dir, lockfile: false, recipeNames: ['Sitefile', 'Stockerfile'] });
+  assert.equal(new TextDecoder().decode(r2.output.get('/t.txt')?.bytes), 'from b-sitefile\n');
+});
+
+test('IMPORT AS sitefile: the process-wide list and $SITEFILE_RECIPE_NAMES apply; the default list reads only Sitefile', async () => {
+  const dir = await importing({ Sitefile: 'IMPORT a FROM ./a AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n', 'a/Stockerfile': THEME.replace('NAME', 'a') });
+  await assert.rejects(build({ contextDir: dir, lockfile: false }), (e: unknown) => e instanceof SitefileError && e.code === 'E_NOT_FOUND' && e.message.endsWith("IMPORT a: './a' has no Sitefile"));
+  setRecipeNames(['Stockerfile', 'Sitefile']);
+  try {
+    assert.ok((await build({ contextDir: dir, lockfile: false })).output.get('/t.txt'));
+  } finally {
+    setRecipeNames([]);
+  }
+});
+
+test('IMPORT AS sitefile: no name found names every one tried; a directory of that name is skipped; a symlink out is refused', async () => {
+  const dir = await importing({ Sitefile: 'IMPORT a FROM ./a AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n', 'a/Sitefile': THEME.replace('NAME', 'a'), 'a/Stockerfile/x': 'x', 'outside/Stockerfile': THEME.replace('NAME', 'outside'), 'empty/x.txt': 'x' });
+  const names = ['Stockerfile', 'Sitefile'];
+  assert.equal(new TextDecoder().decode((await build({ contextDir: dir, lockfile: false, recipeNames: names })).output.get('/t.txt')?.bytes), 'from a\n');
+  await writeFile(path.join(dir, 'Sitefile'), 'IMPORT a FROM ./empty AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n');
+  await assert.rejects(build({ contextDir: dir, lockfile: false, recipeNames: names }), (e: unknown) => e instanceof SitefileError && e.code === 'E_NOT_FOUND' && e.message.endsWith("IMPORT a: './empty' has no recipe (tried: Stockerfile, Sitefile)"));
+  // A Stockerfile that is a symlink out of the imported directory is refused, not skipped.
+  await rm(path.join(dir, 'a', 'Stockerfile'), { recursive: true });
+  await symlink('../outside/Stockerfile', path.join(dir, 'a', 'Stockerfile'));
+  await writeFile(path.join(dir, 'Sitefile'), 'IMPORT a FROM ./a AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n');
+  await assert.rejects(build({ contextDir: dir, lockfile: false, recipeNames: names }), (e: unknown) => e instanceof SitefileError && e.code !== 'E_NOT_FOUND');
 });

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **`IMPORT … AS sitefile` and the language server use the recipe name list** (johnhenry/sitefile#334): a
+  Sitefile imported from a local directory, a Git repository or a directory nested in either is the first
+  existing name of the configured list (`SITEFILE_RECIPE_NAMES`, `BuildOptions.recipeNames` / `recipe_names`,
+  `setRecipeNames` / `set_recipe_names`) instead of a literal `Sitefile`, in build, `vendor`, `outdated`,
+  `why` and `inspect`; messages and origins of the imported recipe use the name read. The error for a
+  directory with none of them names every file tried; with the default list it is unchanged. The language
+  server's go to definition on `name+stage` uses the list too. The TypeScript side of the list was already
+  in place (PR #333); there is nothing left under Known differences. Both implementations, with conformance
+  cases `recipe-names-import`, `recipe-names-import-inspect`, `err-recipe-names-import-missing` and
+  `net-recipe-names-import-git`.
+
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 
 - Tests: the Brotli parity check accepts node:zlib Brotli 1.2.1, which newer Node 26 releases bundle: it writes the same bytes as the vendored 1.2.0 (pinned digests and a 130-file corpus). The bytes are checked first, and an unverified version still fails (#335, #336).
