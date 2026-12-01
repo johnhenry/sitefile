@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { SitefileError } from './errors.js';
+import { COMPOSE_FILES, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
 import { parseYaml } from './yaml.js';
 
 /**
@@ -45,13 +46,16 @@ function fail(label: string, detail: string): never {
   throw new SitefileError('E_DATA', `${label}: ${detail}`);
 }
 
-/** `file` when given, else the first of {@link SERVERS_FILES} in the current directory. */
+/**
+ * `file` when given, else the first of {@link SERVERS_FILES} in the current directory, else the first of the
+ * Compose file names (`compose.yaml`, `compose.yml`, `docker-compose.yaml`, `docker-compose.yml`; issue #344).
+ */
 export async function findServersFile(file: string | undefined): Promise<string> {
   if (file !== undefined) return file;
-  for (const name of SERVERS_FILES) {
+  for (const name of [...SERVERS_FILES, ...COMPOSE_FILES]) {
     if (await readFile(name).then(() => true, () => false)) return name;
   }
-  throw new SitefileError('E_NOT_FOUND', `no servers file: ${SERVERS_FILES.join(', ')} not found in the current directory (or pass -f)`);
+  throw new SitefileError('E_NOT_FOUND', `no servers file: ${SERVERS_FILES.join(', ')} (or ${COMPOSE_FILES.join(', ')}) not found in the current directory (or pass -f)`);
 }
 
 /** Check the shape of a parsed servers file. */
@@ -83,8 +87,8 @@ export function parseServersDefinition(value: unknown, label: string, dir: strin
   return { label, dir, servers };
 }
 
-/** Read and check a servers file (.yaml, .yml or .json). */
-export async function loadServersFile(file: string): Promise<ServersFile> {
+/** Read a servers file or a Compose file (.yaml, .yml or .json) as data. */
+export async function readDefinition(file: string): Promise<unknown> {
   const base = path.basename(file).toLowerCase();
   const json = base.endsWith('.json');
   if (!json && !base.endsWith('.yaml') && !base.endsWith('.yml')) {
@@ -96,14 +100,26 @@ export async function loadServersFile(file: string): Promise<ServersFile> {
   } catch (e) {
     throw new SitefileError('E_NOT_FOUND', `cannot read servers file '${file}'`, undefined, { cause: e });
   }
-  let value: unknown;
-  if (!json) value = parseYaml(text, file);
-  else {
-    try {
-      value = JSON.parse(text.replace(/^﻿/, '')) as unknown;
-    } catch (e) {
-      throw new SitefileError('E_DATA', `${file} is not valid JSON: ${(e as Error).message}`, undefined, { cause: e });
-    }
+  if (!json) return parseYaml(text, file);
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, '')) as unknown;
+  } catch (e) {
+    throw new SitefileError('E_DATA', `${file} is not valid JSON: ${(e as Error).message}`, undefined, { cause: e });
   }
-  return parseServersDefinition(value, file, path.dirname(path.resolve(file)));
+}
+
+/** Read and check a servers file (.yaml, .yml or .json). */
+export async function loadServersFile(file: string): Promise<ServersFile> {
+  return parseServersDefinition(await readDefinition(file), file, path.dirname(path.resolve(file)));
+}
+
+/** A servers file, or a Compose file (a mapping with `services` and no `servers`; issue #344). */
+export type ProjectFile = { readonly kind: 'servers'; readonly file: ServersFile } | { readonly kind: 'compose'; readonly file: ComposeFile };
+
+/** Read and check a servers file or a Compose file; which one it is comes from its content, not its name. */
+export async function loadProjectFile(file: string): Promise<ProjectFile> {
+  const value = await readDefinition(file);
+  const dir = path.dirname(path.resolve(file));
+  if (isComposeDefinition(value)) return { kind: 'compose', file: parseComposeDefinition(value, file, dir) };
+  return { kind: 'servers', file: parseServersDefinition(value, file, dir) };
 }
