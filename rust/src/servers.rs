@@ -1514,35 +1514,64 @@ pub fn start_detached(
     if !crate::recipe::is_default(&names) {
         worker.env(crate::recipe::RECIPE_NAMES_ENV, names.join(","));
     }
-    let mut child = worker.process_group(0).spawn().map_err(|e| {
+    let child = worker.process_group(0).spawn().map_err(|e| {
         SitefileError::plain(E_SERVER, format!("cannot start the server process: {e}"))
     })?;
-    let deadline = Instant::now() + START_TIMEOUT;
-    let result = loop {
-        let cur = match reg.read(&state.id) {
+    let child = std::cell::RefCell::new(child);
+    let result = await_ready(
+        || reg.read(&state.id),
+        || matches!(child.borrow_mut().try_wait(), Ok(Some(_)) | Err(_)),
+        || {
+            let _ = child.borrow_mut().kill();
+        },
+        START_TIMEOUT,
+    );
+    let child = child.into_inner();
+    reap(child);
+    result
+}
+
+/// Wait for a started worker to record that it listens (`ready`) or that it failed (`error`), until
+/// `exited` says its process is gone or `timeout` passes. `read` reads the server's record, `kill`
+/// stops a worker that is still running when we give up.
+///
+/// The worker writes its `error` to the record and then exits, so the order of the two checks matters
+/// (johnhenry/sitefile#331): `exited` is asked first, and a record read after it is final. Reading the
+/// record first and asking afterwards could see the record before the error was written and the exit
+/// after it, and then report "exited before it was ready" instead of the worker's own reason.
+#[cfg(unix)]
+fn await_ready(
+    mut read: impl FnMut() -> Result<Option<ServerState>>,
+    mut exited: impl FnMut() -> bool,
+    mut kill: impl FnMut(),
+    timeout: Duration,
+) -> Result<ServerState> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let gone = exited();
+        let cur = match read() {
             Ok(c) => c,
             Err(e) => {
-                let _ = child.kill();
-                break Err(e);
+                kill();
+                return Err(e);
             }
         };
         if let Some(c) = cur.as_ref().filter(|c| c.ready) {
-            break Ok(c.clone());
+            return Ok(c.clone());
         }
-        let exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
         let error = cur.as_ref().and_then(|c| c.error.clone());
-        if exited || error.is_some() || Instant::now() > deadline {
-            if !exited {
-                let _ = child.kill();
+        if gone || error.is_some() || Instant::now() > deadline {
+            if !gone {
+                kill();
             }
             let why = error.unwrap_or_else(|| {
-                if exited {
+                if gone {
                     "the server process exited before it was ready".into()
                 } else {
                     "timed out waiting for the server to start".into()
                 }
             });
-            break Err(SitefileError::plain(
+            return Err(SitefileError::plain(
                 E_SERVER,
                 why.strip_prefix("error[E_SERVER]: ")
                     .unwrap_or(&why)
@@ -1550,9 +1579,7 @@ pub fn start_detached(
             ));
         }
         std::thread::sleep(Duration::from_millis(40));
-    };
-    reap(child);
-    result
+    }
 }
 
 /// Wait for `child` on a background thread, so it never lingers as a zombie.
@@ -1720,6 +1747,103 @@ mod tests {
         assert_eq!(e.code, E_UNSUPPORTED);
         assert!(pid_alive(std::process::id() as i64));
         assert!(!pid_alive(0));
+    }
+
+    // A worker that fails at once writes its `error` to the record and exits; the starter must report that
+    // error, not "exited before it was ready" (johnhenry/sitefile#331).
+    #[cfg(unix)]
+    #[test]
+    fn a_worker_that_fails_fast_is_reported_by_its_own_error() {
+        let d = TmpDir::new("servers");
+        let reg = ServerRegistry::open(Some(Store::open(d.path()).unwrap())).unwrap();
+        let waiting = state(&reg, "abc", "web", "2026-01-01T00:00:00.000Z");
+        let failed = ServerState {
+            error: Some("error[E_SERVER]: port 7 on 127.0.0.1 is already in use".into()),
+            ..waiting.clone()
+        };
+        // The worker writes its error and exits between our two looks: the record is stale until the
+        // exit has been seen. Whatever order the two are asked in, the error must come out.
+        let gone = std::cell::Cell::new(false);
+        let killed = std::cell::Cell::new(false);
+        let e = await_ready(
+            || {
+                Ok(Some(if gone.get() {
+                    failed.clone()
+                } else {
+                    waiting.clone()
+                }))
+            },
+            || {
+                gone.set(true);
+                true
+            },
+            || killed.set(true),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, E_SERVER);
+        assert_eq!(e.message(), "port 7 on 127.0.0.1 is already in use");
+        assert!(!killed.get(), "an exited worker is not killed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waiting_for_a_worker_ends_on_ready_exit_or_timeout() {
+        let d = TmpDir::new("servers");
+        let reg = ServerRegistry::open(Some(Store::open(d.path()).unwrap())).unwrap();
+        let waiting = state(&reg, "abc", "web", "2026-01-01T00:00:00.000Z");
+        let ready = ServerState {
+            ready: true,
+            port: 4242,
+            ..waiting.clone()
+        };
+        let reads = std::cell::Cell::new(0);
+        let up = await_ready(
+            || {
+                reads.set(reads.get() + 1);
+                Ok(Some(if reads.get() < 3 {
+                    waiting.clone()
+                } else {
+                    ready.clone()
+                }))
+            },
+            || false,
+            || {},
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!((up.ready, up.port, reads.get()), (true, 4242, 3));
+        // Gone without a word: the generic message.
+        let e = await_ready(
+            || Ok(Some(waiting.clone())),
+            || true,
+            || {},
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(e.message(), "the server process exited before it was ready");
+        // Still running, never ready: killed once the time is up.
+        let killed = std::cell::Cell::new(0);
+        let e = await_ready(
+            || Ok(Some(waiting.clone())),
+            || false,
+            || killed.set(killed.get() + 1),
+            Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert_eq!(e.message(), "timed out waiting for the server to start");
+        assert_eq!(killed.get(), 1);
+        // A record that cannot be read ends the wait and kills the worker.
+        let killed = std::cell::Cell::new(false);
+        let e = await_ready(
+            || Err(SitefileError::plain(E_SERVER, "unreadable")),
+            || false,
+            || killed.set(true),
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_eq!(e.message(), "unreadable");
+        assert!(killed.get());
     }
 
     #[test]
