@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.8 (2026-12-01)
 
 - Fix: on Windows, a plugin or tool that starts Node exited with code 134 (`Assertion failed: ncrypto::CSPRNG(nullptr, 0)`) on Node 26.14.0, because the scrubbed environment had no `SystemRoot`. On Windows only, the environment of a JavaScript plugin's Node process (and its `--version` check) and of a `TOOL` now also holds `SystemRoot`, copied from the build's environment (nothing is added if it has none); on other platforms the environment is unchanged, and no other variable is passed on. Both implementations (`src/plugins/env.ts`, `rust/src/plugins/env.rs`), with unit tests that run the Windows case on any system (johnhenry/sitefile#350).
 
