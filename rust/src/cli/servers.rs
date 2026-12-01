@@ -711,9 +711,9 @@ const WATCH_ONLY: &[&str] = &[
 ];
 pub const SERVE: Command = Command {
     name: "serve",
-    summary: "serve an image, directory or archive file over HTTP",
-    usage: "serve [--name n] [-p [host:]port] [-d] [--spa] <ref|id|./dir|file>  |  serve [-d] --watch [options] [context]",
-    description: "Serve an image from the local store, a directory (paths starting with ./, ../ or /), or an archive file over HTTP:\nzip, tar, tar.gz, wbn, or an OCI archive as build -o x.oci.tar and save write it (the format is read from the\nbytes). A directory or archive is a snapshot read at start. GET and HEAD only; no directory listings.\nBinds 127.0.0.1 on a free port unless -p is given;\n0.0.0.0 is bound only when you pass it explicitly. Foreground by default (Ctrl-C stops it); -d detaches and\nrecords the server for servers, server stop, rm, logs and restart.\n\nWith --watch the argument is a build context (default .): its Sitefile is built in memory and served, rebuilt\nwhen the context, the Sitefile or a --build-arg-file changes, and open pages reload after each good rebuild\n(page loads get a small script, /__sitefile/reload.js). A failed rebuild keeps serving the last\ngood build. Nothing is written to the context except Sitefile.lock. A directory with no Sitefile (and no -f,\n--target or --build-arg*) is served as it is and re-read on change. When only stylesheets changed, pages\nswap them in place. With -d the detached server does the same (a build context or a plain directory) and keeps\nthe build and page options in its record; pages left open across server restart reload once it is back.",
+    summary: "serve an image, directory, archive file or bucket over HTTP",
+    usage: "serve [--name n] [-p [host:]port] [-d] [--spa] <ref|id|./dir|file|bucket:name[/prefix]>  |  serve [-d] --watch [options] [context]",
+    description: "Serve an image from the local store, a directory (paths starting with ./, ../ or /), or an archive file over HTTP:\nzip, tar, tar.gz, wbn, or an OCI archive as build -o x.oci.tar and save write it (the format is read from the\nbytes). A directory or archive is a snapshot read at start. A bucket (bucket:<name>[/prefix], see \"sitefile bucket --help\") is followed: a request made after its files change sees the new ones. GET and HEAD only; no directory listings.\nBinds 127.0.0.1 on a free port unless -p is given;\n0.0.0.0 is bound only when you pass it explicitly. Foreground by default (Ctrl-C stops it); -d detaches and\nrecords the server for servers, server stop, rm, logs and restart.\n\nWith --watch the argument is a build context (default .): its Sitefile is built in memory and served, rebuilt\nwhen the context, the Sitefile or a --build-arg-file changes, and open pages reload after each good rebuild\n(page loads get a small script, /__sitefile/reload.js). A failed rebuild keeps serving the last\ngood build. Nothing is written to the context except Sitefile.lock. A directory with no Sitefile (and no -f,\n--target or --build-arg*) is served as it is and re-read on change. When only stylesheets changed, pages\nswap them in place. With -d the detached server does the same (a build context or a plain directory) and keeps\nthe build and page options in its record; pages left open across server restart reload once it is back.",
     flags: &[
         "--name <n>        name for the server (-d only; default site-<6 hex>)",
         "-p, --publish <[host:]port>  address to bind (default 127.0.0.1, a free port)",
@@ -971,12 +971,22 @@ fn run_serve(v: &Parsed) -> Result<i32> {
     if v.flag("respond-stdin") {
         refuse_with_respond_stdin(v)?;
     }
-    if v.flag("watch") && !v.flag("detach") {
+    // A bucket is followed on its own; `--watch` on one only adds live reload, as `--reload` does.
+    let bucket_watch = v.flag("watch")
+        && v.positionals
+            .first()
+            .is_some_and(|a| a.starts_with("bucket:"));
+    if bucket_watch {
+        if let Some(f) = WATCH_ONLY.iter().find(|f| v.has(f)) {
+            return usage(format!("--{f} does not apply to a bucket: the server follows it on its own (--watch only turns on live reload, like --reload)"));
+        }
+    }
+    if v.flag("watch") && !bucket_watch && !v.flag("detach") {
         return serve_watch(v);
     }
     // `-d --watch`: a plain directory re-read on change, or a build context built and rebuilt on
     // change, by the detached worker (with live reload).
-    let watch_detached = v.flag("watch");
+    let watch_detached = v.flag("watch") && !bucket_watch;
     if !watch_detached {
         if let Some(f) = WATCH_ONLY.iter().find(|f| v.has(f)) {
             return usage(format!("--{f} needs --watch"));
@@ -989,7 +999,7 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             &v.positionals,
             1,
             1,
-            "an image reference, ./directory or archive file",
+            "an image reference, ./directory, archive file or bucket:name",
         )?;
     }
     let poll_ms = if watch_detached {
@@ -1000,7 +1010,11 @@ fn run_serve(v: &Parsed) -> Result<i32> {
     };
     let sync = if watch_detached { sync_of(v)? } else { None };
     // `--reload` without --watch: the live-reload script and stream, so pages reload after a restart.
-    let reload = reload_of(v)?;
+    let reload = if bucket_watch && !v.has("reload") {
+        Some(true)
+    } else {
+        reload_of(v)?
+    };
     let bind = parse_publish(v.str("publish"))?;
     let allowed_hosts = allowed_hosts_of(v)?;
     let isolate = isolate_of(v)?;
@@ -1060,7 +1074,14 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             check_site_files(&tree, strict_site_files, &warn, site.content.as_deref())?;
         }
         warn_spa_fallback(&tree, spa_fallback.as_deref(), &warn);
-        let modified = served_last_modified(&store, &source);
+        let modified: Arc<RwLock<Option<i64>>> =
+            Arc::new(RwLock::new(served_last_modified(&store, &source)));
+        let live = reload.map(|morph| {
+            LiveReload::with_options(&crate::server::LiveReloadOptions {
+                morph,
+                ..Default::default()
+            })
+        });
         let n = tree.len();
         catch_signals();
         let shared: crate::server::SharedTree = Arc::new(std::sync::RwLock::new(Arc::new(tree)));
@@ -1079,13 +1100,11 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             dev_not_found: !is_wildcard(&bind.host),
             country: country.clone(),
             server_id: None,
-            live_reload: reload.map(|morph| {
-                LiveReload::with_options(&crate::server::LiveReloadOptions {
-                    morph,
-                    ..Default::default()
-                })
-            }),
-            last_modified: Some(Arc::new(move || modified)),
+            live_reload: live.clone(),
+            last_modified: Some(Arc::new({
+                let modified = modified.clone();
+                move || modified.read().ok().and_then(|m| *m)
+            })),
             warn: reload.map(|_| -> crate::server::LogFn {
                 Arc::new(|m: &str| err(&format!("warning: {m}\n")))
             }),
@@ -1134,16 +1153,87 @@ fn run_serve(v: &Parsed) -> Result<i32> {
                 throttle_line(throttle.as_ref().map(|t| t.0.as_str()))
             ));
         }
+        // A bucket is followed on its own (a request after a change sees the new files within a
+        // second); with `--reload` the open pages reload as well.
+        let stop_follow = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let follower = match &source {
+            crate::servers::ServerSource::Bucket { name, .. } => {
+                let (name, source, label) = (name.clone(), source.clone(), label.clone());
+                let (shared, modified, live) = (shared.clone(), modified.clone(), live.clone());
+                let stop = stop_follow.clone();
+                Some(std::thread::spawn(move || {
+                    let Ok(store) = Store::open_default() else {
+                        return;
+                    };
+                    let warn = |m: &str| err(&format!("warning: {m}\n"));
+                    let mut reload = || -> Result<()> {
+                        let next = load_served_site(
+                            &store,
+                            &source,
+                            &ServedTreeOptions {
+                                keep_os_metadata,
+                                warn: Some(&warn),
+                            },
+                        )?;
+                        let current = shared.read().map(|t| t.clone()).unwrap_or_default();
+                        if next.tree.digest() == current.digest() {
+                            return Ok(());
+                        }
+                        if profile.is_none_or(|p| p.site_files) {
+                            check_site_files(
+                                &next.tree,
+                                strict_site_files,
+                                &warn,
+                                next.content.as_deref(),
+                            )?;
+                        }
+                        let event = live.as_ref().map(|_| {
+                            crate::server::reload_event_for(&current, &next.tree, true, false)
+                                .unwrap_or_else(|| crate::server::OK_EVENT.to_string())
+                        });
+                        let n = next.tree.len();
+                        if let Ok(mut t) = shared.write() {
+                            *t = Arc::new(next.tree);
+                        }
+                        if let Ok(mut m) = modified.write() {
+                            *m = served_last_modified(&store, &source);
+                        }
+                        if let (Some(l), Some(e)) = (&live, event) {
+                            l.send(&e);
+                        }
+                        out(&format!("Re-read {label} ({n} files)\n"));
+                        Ok(())
+                    };
+                    let mut on_error = |e: &SitefileError| {
+                        err(&format!(
+                            "warning: {label}: error[{}]: {}; serving the last good copy\n",
+                            e.code,
+                            e.message()
+                        ))
+                    };
+                    crate::bucket::follow_bucket(&store, &name, &stop, &mut reload, &mut on_error);
+                }))
+            }
+            _ => None,
+        };
         let restart: Box<dyn Fn() + Send> = {
             let (source, label, shared) = (source.clone(), label.clone(), shared.clone());
             Box::new(move || {
                 if !matches!(source, crate::servers::ServerSource::Dir { .. }) {
+                    let bucket = matches!(source, crate::servers::ServerSource::Bucket { .. });
                     let what = if matches!(source, crate::servers::ServerSource::Image { .. }) {
                         "an image"
+                    } else if bucket {
+                        "a bucket, followed on its own"
                     } else {
                         "an archive file"
                     };
-                    out(&format!("Nothing to re-read: {label} is {what}; start serve again to read it again\n"));
+                    let then = if bucket {
+                        "changes are picked up within a second"
+                    } else {
+                        "start serve again to read it again"
+                    };
+                    out(&format!("Nothing to re-read: {label} is {what}; {then}\n"));
                     return;
                 }
                 let warn = |m: &str| err(&format!("warning: {m}\n"));
@@ -1200,6 +1290,10 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             std::thread::sleep(Duration::from_millis(50));
         }
         drop(keys);
+        stop_follow.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(f) = follower {
+            let _ = f.join();
+        }
         server.close();
         return Ok(0);
     }
@@ -2187,6 +2281,77 @@ pub fn serve_worker(id: &str) -> i32 {
                 };
                 std::thread::spawn(move || watch_directory(ctx, &stamp))
             });
+            // A bucket is followed on its own (a request after a change sees the new files within a
+            // second); with `--reload` the open pages reload as well.
+            let follower = match &state.source {
+                crate::servers::ServerSource::Bucket { name, .. } => {
+                    let (name, state, store) = (name.clone(), state.clone(), reg.store.clone());
+                    let (current, modified, live) =
+                        (current.clone(), modified.clone(), live.clone());
+                    let stop = stop_watch.clone();
+                    Some(std::thread::spawn(move || {
+                        let warn = move |m: &str| stamp(&format!("warning: {m}"));
+                        let mut reload = || -> Result<()> {
+                            let next = crate::servers::load_served_tree_with(
+                                &store,
+                                &state.source,
+                                &ServedTreeOptions {
+                                    keep_os_metadata: state.keep_os_metadata,
+                                    warn: Some(&warn),
+                                },
+                            )?;
+                            let cur = current.read().map(|t| t.clone()).unwrap_or_default();
+                            if next.digest() == cur.digest() {
+                                return Ok(());
+                            }
+                            if crate::server::routing_for(
+                                state.host_profile.as_deref(),
+                                state.html_handling.as_deref(),
+                            )
+                            .is_none_or(|p| p.site_files)
+                            {
+                                check_site_files(&next, state.strict_site_files, &warn, None)?;
+                            }
+                            let event = live.as_ref().map(|_| {
+                                crate::server::reload_event_for(
+                                    &cur,
+                                    &next,
+                                    !state.no_css_inject,
+                                    state.navigate_to_changed,
+                                )
+                                .unwrap_or_else(|| crate::server::OK_EVENT.to_string())
+                            });
+                            let n = next.len();
+                            if let Ok(mut t) = current.write() {
+                                *t = Arc::new(next);
+                            }
+                            if let Ok(mut m) = modified.write() {
+                                *m = served_last_modified(&store, &state.source);
+                            }
+                            if let (Some(l), Some(e)) = (&live, event) {
+                                l.send(&e);
+                            }
+                            stamp(&format!("Re-read {} ({n} files)", state.image));
+                            Ok(())
+                        };
+                        let mut on_error = |e: &SitefileError| {
+                            stamp(&format!(
+                                "warning: error[{}]: {}; serving the last good copy",
+                                e.code,
+                                e.message()
+                            ))
+                        };
+                        crate::bucket::follow_bucket(
+                            &store,
+                            &name,
+                            &stop,
+                            &mut reload,
+                            &mut on_error,
+                        );
+                    }))
+                }
+                _ => None,
+            };
             match wait_for_signal_until(deadline) {
                 Some(sig) if json => stamp(&crate::server::stopped_log_line(&now_iso(), sig)),
                 Some(sig) => stamp(&format!("received {sig}, shutting down")),
@@ -2196,6 +2361,9 @@ pub fn serve_worker(id: &str) -> i32 {
             stop_watch.store(true, Ordering::SeqCst);
             if let Some(w) = watcher {
                 let _ = w.join();
+            }
+            if let Some(f) = follower {
+                let _ = f.join();
             }
             if let Some(live) = &live {
                 live.close();

@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "create", "b"], { "args": ["bucket", "put", "b/f", "--max-bytes", "3"], "stdin": "abcd" }] }

@@ -32,6 +32,8 @@ A general-purpose static artifact composer, initially optimized for websites. Do
     reload, in that order, before the handler); other hosts call `createSiteHandler` for a `(Request) => Response`.
     Its public surface is that function, `createSiteResponder` and their types; `site-core.ts` is not an entry point. docs/CLI.md, "The site handler".
 
+12. buckets (`src/bucket.ts`, `rust/src/bucket.rs`): named, mutable file trees owned by the store (`$SITEFILE_HOME/buckets/<name>/`, plain files), served by name through the site handler and snapshotted to images. A bucket is a tree that is read through `lstat` and never through a link, written by temp file and rename under the store lock, and its metadata sits beside it, never in it. docs/CLI.md, "Buckets".
+
 ## Resource types
 File {digest, bytes, mode, mediaType?}
 Tree {digest, entries}

@@ -99,12 +99,12 @@ async function files(dir: string): Promise<FileStat[]> {
 }
 
 export interface CacheUsage {
-  readonly name: 'transform' | 'wasm' | 'store' | 'servers';
+  readonly name: 'transform' | 'wasm' | 'store' | 'servers' | 'buckets';
   readonly path: string;
-  /** TRANSFORM entries, .cwasm modules, store blobs, server files. */
+  /** TRANSFORM entries, .cwasm modules, store blobs, server files, bucket files. */
   readonly items: number;
   readonly bytes: number;
-  /** Bytes the size limit may delete (everything but tagged images' blobs and server state). */
+  /** Bytes the size limit may delete (everything but tagged images' blobs, server state and buckets). */
   readonly evictable: number;
 }
 
@@ -114,6 +114,7 @@ export function cachePaths(home: string): Record<CacheUsage['name'], string> {
     wasm: path.join(home, 'cache', 'wasm'),
     store: path.join(home, 'blobs', 'sha256'),
     servers: path.join(home, 'servers'),
+    buckets: path.join(home, 'buckets'),
   };
 }
 
@@ -194,6 +195,24 @@ async function sizeOf(dir: string): Promise<[number, number]> {
   return [f.length, f.reduce((a, x) => a + x.size, 0)];
 }
 
+/** Files and bytes under `dir`, below its subdirectories too (links are not followed, never counted). */
+async function deepSizeOf(dir: string): Promise<[number, number]> {
+  let items = 0;
+  let bytes = 0;
+  for (const name of await readdir(dir).catch(() => [] as string[])) {
+    const st = await lstat(path.join(dir, name)).catch(() => undefined);
+    if (st?.isDirectory()) {
+      const [i, b] = await deepSizeOf(path.join(dir, name));
+      items += i;
+      bytes += b;
+    } else if (st?.isFile()) {
+      items++;
+      bytes += st.size;
+    }
+  }
+  return [items, bytes];
+}
+
 /** Sizes per cache under `home` (for `cache du`). */
 export async function cacheUsage(home: string): Promise<CacheUsage[]> {
   const p = cachePaths(home);
@@ -207,11 +226,13 @@ export async function cacheUsage(home: string): Promise<CacheUsage[]> {
   let storeBytes = 0;
   if (store) [storeItems, storeBytes] = await addStore(s, store, p.store);
   const [serverItems, serverBytes] = await sizeOf(p.servers);
+  const [bucketItems, bucketBytes] = await deepSizeOf(p.buckets);
   return [
     { name: 'transform', path: p.transform, items: entries, bytes: t.total, evictable: t.total },
     { name: 'wasm', path: p.wasm, items: modules, bytes: w.total, evictable: w.total },
     { name: 'store', path: p.store, items: storeItems, bytes: storeBytes, evictable: s.total },
     { name: 'servers', path: p.servers, items: serverItems, bytes: serverBytes, evictable: 0 },
+    { name: 'buckets', path: p.buckets, items: bucketItems, bytes: bucketBytes, evictable: 0 },
   ];
 }
 

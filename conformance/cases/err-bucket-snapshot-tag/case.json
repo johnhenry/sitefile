@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "create", "b"], ["bucket", "snapshot", "b"]] }

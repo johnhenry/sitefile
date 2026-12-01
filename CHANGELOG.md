@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #PR):
+  `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
+  `bucket snapshot <name> -t <tag>` (an image of the bucket's current files: the image `build -t` makes from a recipe
+  that copies them, same ID) and `bucket restore <tag> <name>`. A bucket is plain files under
+  `$SITEFILE_HOME/buckets/<name>/` with its metadata beside the tree; `sitefile serve bucket:<name>[/prefix]` serves it
+  (also in a servers file, as `source: bucket:docs`, and with `-d`) through the site handler, so `_redirects`,
+  `_headers` and every serve option work as for a folder, and **follows changes** (a request after a put sees it within
+  250 ms; `--reload`/`--watch` also reload open pages). Files are written by temp file and rename under the store lock;
+  `put --batch` and `restore --batch` publish a set of changes with one rename. Bucket names are lowercase and one path
+  segment; paths refuse `..`, absolute and backslash paths, NUL, non-portable names and case collisions; a bucket never
+  follows a symbolic link nor reads a hard-linked file; `restore` and a directory `put` never replace different content
+  without `--overwrite`; `put` from stdin is limited (`--max-bytes`, default 256 MiB); `rm` of a bucket that holds files
+  or is served needs `-f`. `cache du` lists the `buckets` (never evictable). Both implementations, with conformance
+  cases `ok-bucket` and `err-bucket-*`, `examples/buckets/`, and the decisions in docs/CLI.md, "Buckets". The
+  conformance step cases gained `stdin`, `scrub` and `expect`.
+
 - **`IMPORT … AS sitefile` and the language server use the recipe name list** (johnhenry/sitefile#334): a
   Sitefile imported from a local directory, a Git repository or a directory nested in either is the first
   existing name of the configured list (`SITEFILE_RECIPE_NAMES`, `BuildOptions.recipeNames` / `recipe_names`,

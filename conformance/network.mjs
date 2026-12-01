@@ -1,9 +1,14 @@
 // Network conformance cases: case directories whose case.json has "network": true.
 //
 // case.json fields for a network case:
-//   steps    list of CLI invocations, each an argv array or { args, env }. Every
+//   steps    list of CLI invocations, each an argv array or { args, env, stdin }
+//            (`stdin` is the text fed to the command's standard input). Every
 //            implementation runs them in order and stops at the first failure.
 //            Step exit codes and `error[CODE]: …` lines must match.
+//   expect   [[step index, text], …]: that step's stdout must be exactly this text in both
+//            implementations (needs "stdout": true)
+//   scrub    [[regex, replacement], …] applied to every step's stdout and error line
+//            before they are compared (what legitimately differs: a Last-Modified time)
 //   outputs  [[path, kind], …] under ${OUT} compared after the steps succeed
 //            (kind: tree | archive | bytes | oci); default none. A path written
 //            ctx:<path> is in the context copy instead (e.g. a vendor directory).
@@ -90,15 +95,24 @@ export async function runNetworkCase(c, ctx) {
     let ms = 0;
     let spawnError;
     for (const step of c.steps ?? []) {
-      const { args, env: stepEnv = {} } = Array.isArray(step) ? { args: step } : step;
+      const { args, env: stepEnv = {}, stdin } = Array.isArray(step) ? { args: step } : step;
       const argv = args.map((a) => substitute(a, vars));
       const e = { ...env, ...Object.fromEntries(Object.entries(stepEnv).map(([k, v]) => [k, substitute(v, vars)])) };
-      const res = await ctx.run(cmd, argv, e);
+      const res = await ctx.run(cmd, argv, e, undefined, stdin === undefined ? undefined : substitute(stdin, vars));
       ms += res.ms;
       spawnError ??= res.spawnError;
       // Paths to this implementation's scratch directory (absolute, or relative to
-      // the CLIs' working directory) differ between the two runs.
-      const scrub = (s) => s.split(path.relative(ctx.cwd, vars.TMP)).join('${TMP}').split(vars.TMP).join('${TMP}');
+      // the CLIs' working directory) differ between the two runs; so does whatever `scrub` names.
+      // `serve --respond-stdin` lists each answer's headers in the order its implementation made them (Headers
+      // sorts them, Rust keeps the order it wrote); the answers are compared with their headers sorted.
+      if (argv.includes('--respond-stdin')) {
+        try {
+          res.stdout = JSON.stringify(JSON.parse(res.stdout).map((a) => ({ ...a, headers: [...a.headers].sort((x, y) => (x.join(':') < y.join(':') ? -1 : 1)) }))) + '\n';
+        } catch {
+          /* not JSON (an error): compared as it is */
+        }
+      }
+      const scrub = (s) => (c.scrub ?? []).reduce((t, [re, to]) => t.replace(new RegExp(re, 'g'), to), s.split(path.relative(ctx.cwd, vars.TMP)).join('${TMP}').split(vars.TMP).join('${TMP}'));
       const line = scrub(ctx.errorLine(res.stderr));
       steps.push({ command: argv[0], code: res.code, error: c.errors === 'code' ? codeOf(line) : line, ...(c.stdout ? { stdout: scrub(res.stdout) } : {}) });
       if (res.code !== 0) break;
@@ -120,7 +134,9 @@ export async function runNetworkCase(c, ctx) {
   }
   const [a, b] = [r.ts, r.rust];
   const stepsSame = JSON.stringify(a.steps.map((s) => [s.code, s.error, s.stdout])) === JSON.stringify(b.steps.map((s) => [s.code, s.error, s.stdout]));
-  const pass = !b.spawnError && stepsSame && a.output?.digest === b.output?.digest && (!c.lock || a.lock === b.lock) && a.manifests === b.manifests && !(a.manifests ?? "").includes("=null");
+  // `expect`: [[step index, exact stdout], …] each implementation's step must print.
+  const unexpected = (c.expect ?? []).flatMap(([i, text]) => ['ts', 'rust'].filter((impl) => r[impl].steps[i]?.stdout !== text).map((impl) => `${impl} step ${i} printed ${JSON.stringify(r[impl].steps[i]?.stdout)}, expected ${JSON.stringify(text)}`));
+  const pass = unexpected.length === 0 && !b.spawnError && stepsSame && a.output?.digest === b.output?.digest && (!c.lock || a.lock === b.lock) && a.manifests === b.manifests && !(a.manifests ?? "").includes("=null");
   const detail = [];
   if (!pass) {
     for (const impl of ['ts', 'rust']) {
@@ -128,6 +144,7 @@ export async function runNetworkCase(c, ctx) {
       if (r[impl].output) detail.push(`${impl.padEnd(4)} outputs ${r[impl].output.digest}`);
       if (r[impl].manifests) detail.push(`${impl.padEnd(4)} manifests ${r[impl].manifests}`);
     }
+    detail.push(...unexpected);
     if (c.lock && a.lock !== b.lock) detail.push(`Sitefile.lock differs:\n--- ts\n${a.lock ?? '(none)'}\n--- rust\n${b.lock ?? '(none)'}`);
   }
   return { name: c.name, compare: 'network', pass, ts: a, rust: b, detail };

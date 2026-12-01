@@ -13,6 +13,7 @@ import { BasicAuth, parseHtpasswd } from '../serve-auth.js';
 import { BUILDING_EVENT, closeServer, createSiteServer, errorEvent, formatUrl, jsonLogLine, listen, LiveReload, type LiveReloadOptions, OK_EVENT, parseCidr, parseThrottle, reloadEventFor, startedLogLine, stoppedLogLine, routingFor } from '../server.js';
 import { loadServedTree, servedLastModified, ServerRegistry, loadServedSite, checkSiteFiles, type ServerState } from '../servers.js';
 import { Tree } from '../tree.js';
+import { followBucket } from '../bucket-follow.js';
 import { isIgnoredChange, RebuildScheduler, resolveReal, watchPaths } from '../watch.js';
 
 let json = false; // `--log-format json`: every line is a JSON object
@@ -57,7 +58,7 @@ async function main(): Promise<void> {
       else stamp(`serving ${state.image} (${current.size} files) at ${url}`);
     };
     if (!building) served();
-    const unwatch =
+    const unwatchSource =
       live && building
         ? watchBuild(state, live, stamp, {
             current: () => current,
@@ -77,6 +78,29 @@ async function main(): Promise<void> {
               modified = lastModified;
             }, () => current)
           : () => undefined;
+    // A bucket is followed on its own (a request after a change sees the new files within a second); with
+    // `--reload` the open pages reload as well.
+    const source = state.source;
+    const unfollow =
+      source.kind === 'bucket'
+        ? followBucket(reg.store, source, {
+            reload: async () => {
+              const next = await loadServedTree(reg.store, source, { keepOsMetadata: !!state.keepOsMetadata, warn: (m) => stamp(`warning: ${m}`) });
+              if (next.digest() === current.digest()) return;
+              if (routingFor(state)?.siteFiles !== false) checkSiteFiles(next, !!state.strictSiteFiles, (m) => stamp(`warning: ${m}`));
+              const event = live ? (reloadEventFor(current, next, !state.noCssInject, !!state.navigateToChanged) ?? OK_EVENT) : undefined;
+              current = next;
+              modified = await servedLastModified(reg.store, source);
+              if (event !== undefined) live?.send(event);
+              stamp(`Re-read ${state.image} (${next.size} files)`);
+            },
+            onError: (e) => stamp(`warning: ${e instanceof SitefileError ? `error[${e.code}]: ${e.message}` : (e as Error).message}; serving the last good copy`),
+          })
+        : undefined;
+    const unwatch = (): void => {
+      unwatchSource();
+      unfollow?.();
+    };
     const stop = (signal: string) => (): void => {
       unwatch();
       if (json) stamp(stoppedLogLine(new Date().toISOString(), signal));

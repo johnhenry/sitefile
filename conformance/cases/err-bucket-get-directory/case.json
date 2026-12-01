@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "create", "b"], { "args": ["bucket", "put", "b/d/x"], "stdin": "x" }, ["bucket", "get", "b/d"]] }

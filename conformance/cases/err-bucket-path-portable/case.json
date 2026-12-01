@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "create", "b"], { "args": ["bucket", "put", "b/dir/CON.txt"], "stdin": "x" }] }

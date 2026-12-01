@@ -223,7 +223,8 @@ sitefile build [context] -t name[:tag]        # also store the build as an image
 sitefile images | image inspect|diff|prune | tag | rmi | save
 sitefile cache info | cache prune [--older-than days]   # TRANSFORM result cache
 sitefile cache du                                       # cache sizes; SITEFILE_CACHE_MAX bounds them (default 1G)
-sitefile serve [-d] [--name n] [-p [host:]port] [--spa] <image|./dir|site.zip>
+sitefile serve [-d] [--name n] [-p [host:]port] [--spa] <image|./dir|site.zip|bucket:name>
+sitefile bucket create|ls|rm <name> | put|get|rm <name>/<path> | snapshot <name> -t <tag> | restore <tag> <name>   # mutable named file trees
 sitefile serve --watch [-p [host:]port] [--spa] [context]   # build in memory, serve, live reload
 sitefile servers [-a] | server stop|rm [-f]|restart|logs [-f] <name>
 sitefile up | down | ps [-f sitefile.servers.yaml]   # several servers from one file, like docker compose
@@ -305,6 +306,11 @@ sitefile save hello:1 -o hello.oci.tar             # or .zip / .tar.gz / .wbn / 
 sitefile serve -d --name site -p 8080 hello:1      # serve it, in the background
 sitefile servers; sitefile server logs site; sitefile server stop site; sitefile server rm site
 ```
+
+A **bucket** is the mutable counterpart: a named tree of files in the same store, where files are put and changed
+(`sitefile bucket create site; sitefile bucket put site ./dist; sitefile serve bucket:site`). A server on a bucket
+follows its changes, and `sitefile bucket snapshot site -t site:1` writes an image of its current files, the image
+`build` would make from a recipe that copies them. See [docs/CLI.md](docs/CLI.md#buckets).
 
 `serve` serves GET/HEAD only on `127.0.0.1` (never `0.0.0.0` unless you ask for it in `-p`), with ETags,
 correct MIME types and no directory listings; it serves `/404.html` for missing paths, `/about` from

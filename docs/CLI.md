@@ -580,7 +580,7 @@ sitefile serve --watch [-p [host:]port] [--spa] [-f Sitefile] [--target stage] [
                        [--reload full|morph] [--sync[=scroll]] [context | ./plain-directory]
 sitefile serve -d --watch [--name n] [-p [host:]port] [the serve --watch options above]
                        [serve options] [context | ./plain-directory]
-sitefile serve [-d] --reload [full|morph] [serve options] <ref|id|./dir|file>
+sitefile serve [-d] --reload [full|morph] [serve options] <ref|id|./dir|file|bucket:name>
 ```
 
 `build --watch` builds once, then rebuilds whenever something it reads changes, until Ctrl-C (exit 0).
@@ -833,7 +833,7 @@ sitefile cache info [--json]              location, entries, blobs, size
 sitefile cache prune [--older-than days]  delete every cached result, or only entries unused for N days
 sitefile cache prune --plugin <name>      only the results of that PLUGIN or TOOL (with --older-than: unused for N days)
 sitefile cache prune --max-size <size>    apply the size limit below now, with that size
-sitefile cache du [--json]                size of every cache and the store, and what may be evicted (alias: cache ls)
+sitefile cache du [--json]                size of every cache, the store, the servers' files and the buckets, and what may be evicted (alias: cache ls)
 ```
 
 `--plugin` keeps every other plugin's entries, entries that do not name a plugin (written before entries recorded
@@ -849,6 +849,8 @@ it), and every blob another entry still uses; it conflicts with `--max-size`.
 | untagged images (`<none>`: a re-tagged build's old image, a BASE image pulled by digest) and blobs no image uses | the image store's garbage and pulled BASE images | yes: `image prune`, or **evicted automatically** (a BASE image is pulled again when needed). |
 | `blobs/sha256/.tmp-*`, `*.tmp` | writes in progress (temp file + rename) | only when old (1 hour); a running pull or build may own them. |
 | `servers/<id>.json`, `servers/<id>.log` | site server state and logs | stopped servers: `server rm`. Never evicted. |
+| `buckets/<name>/`, `buckets/.meta/<name>.json` | the files of your [buckets](#buckets) and their creation times | **no**. Your data; never evicted automatically, `bucket rm` removes one. |
+| `buckets/.tmp/`, `buckets/.staging/` | bucket writes in progress | only when old (1 hour); a running `bucket` command may own them. |
 | `lock` | held while the store is modified (stale locks are broken) | never by hand while sitefile runs. |
 
 Remote `IMPORT`s (https URLs) are not cached on disk: they are fetched on every build and pinned by `Sitefile.lock`
@@ -1203,6 +1205,116 @@ Docker warns about the mismatch. Use `--platform linux/arm64` to label them for 
 | `save <ref\|id> -o out [--format fmt] [--base-url url] [--force]` | export an image. Formats as in `build -o`: a directory, `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.wbn`, `.wbn.gz` (gzipped); **`.oci.tar` (or `--format oci` with a `.tar` destination) writes the stored image itself as an OCI archive, and `--format oci` with any other destination as an OCI layout directory** (same digests as the store, attestations included). A non-empty destination needs `--force`. |
 | `image diff <a> <b>` | `A`/`D`/`C` lines for added, removed and changed paths. |
 
+## Buckets
+
+An image is what you ship and never changes. A **bucket** is where files are put and changed: a named, mutable tree
+of files that the store owns (johnhenry/sitefile#340). It has the role a volume has in Docker and the shape of an
+object-store bucket. A bucket is served by name, and `snapshot` writes an image from its current files.
+
+```
+sitefile bucket create <name>
+sitefile bucket ls [<name>[/prefix]] [--json] [-q]
+sitefile bucket put [--max-bytes n] <name>/<path> [<file|->]          # a file, or stdin
+sitefile bucket put [--overwrite] [--batch] <name>[/prefix] <dir>     # every file of a directory
+sitefile bucket get <name>/<path> [-o <file>] [--force]
+sitefile bucket rm [-f] [-r] <name>[/path]
+sitefile bucket snapshot <name> -t <name[:tag]>... [--label key=value] [--oci-root path] [--platform os/arch]
+sitefile bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch]
+sitefile serve bucket:<name>[/prefix]            # also in a servers file: source: bucket:docs
+```
+
+```sh
+sitefile bucket create site
+sitefile bucket put site ./dist                 # fill it from a directory ...
+echo '<h1>hi</h1>' | sitefile bucket put site/index.html   # ... or one file at a time
+sitefile serve -d --name site bucket:site       # served by name; new requests see the changes below
+sitefile bucket snapshot site -t site:1         # a version: the image that serves the same bytes
+sitefile bucket restore site:1 site --overwrite --delete   # check it out again
+```
+
+- **Layout.** The files are plain files under `$SITEFILE_HOME/buckets/<name>/`, so a file manager can open them. The
+  bucket's metadata (when it was created) is **beside** the tree, in `buckets/.meta/<name>.json`, never inside what is
+  served. `buckets/.tmp/` holds files being written and `buckets/.staging/` a `--batch` tree being built (leftovers
+  older than an hour are removed by the next `create` or bulk change). Nothing under `buckets/` is evicted by the
+  [cache size limit](#cache-size-limit); `cache du` lists it as `buckets` (never evictable).
+- **Names.** Lowercase letters, digits, `.`, `_` and `-` between them, at most 63 characters, and not a name Windows
+  reserves (`con`, `nul`, `com1` ...). The grammar is lowercase on purpose: no two names differ only in case, and a name is
+  never more than one path segment (`../x`, `a/b`, `bucket:x` are `E_USAGE`), so it cannot name anything outside
+  `buckets/`.
+- **Paths** (`<name>/<path>`) are relative to the bucket and NFC. `..` and `.` segments, a leading `/`, empty segments, a
+  backslash, a NUL byte and names Windows cannot hold (`CON.txt`, a trailing dot or space, `: ? * < > | "`) are refused
+  (`E_PATH_ESCAPE`, `E_PATH`, `E_PATH_PORTABLE`), as are segments over 255 bytes and paths over 1024. A path that differs only
+  in case from an existing one, or puts a file where a directory is (or the reverse), is `E_PATH_COLLISION` or
+  `E_CONFLICT`, as in a build tree. A prefix is a path of whole names (`docs` is `docs/...`, not `docs-old`).
+- **`put`** writes the file to `buckets/.tmp/` and renames it into place, holding the store lock, so a reader sees the old
+  file or the new one, never half of it. An existing file is **replaced** (`Replaced site/index.html (12 bytes)`; the same
+  bytes are `Unchanged` and nothing is touched). The executable bit of a source file is kept; the mode is otherwise
+  `644`. Stdin (or a file) is limited to `--max-bytes` (default 268435456): past it the put fails with `E_TOO_LARGE`, and
+  neither the bucket nor `.tmp` holds anything of it. With a **directory**, every file in it is put under the prefix
+  (read like a build context: `.git` skipped, links out of the directory refused); a file that would replace
+  *different* content stops everything before anything is written unless `--overwrite`, and the limit applies to the
+  directory as a whole.
+- **`--batch`** (a directory `put`, `restore`): by default each file is written atomically on its own, so a visitor can see
+  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/` and swapped in with one
+  rename, so a reader sees all of the change or none of it. It rewrites every file of the bucket and, for the instant
+  between the two renames, the directory does not exist: `bucket get` made in that instant says `no such bucket`, and a
+  server (which follows it, below) keeps its last copy. Windows may refuse the rename while a file is open, so it is retried
+  for a moment.
+- **`get`** writes the file to stdout, or to `-o <file>` (`--force` replaces an existing one).
+- **`ls`** with no argument lists the buckets (`NAME FILES SIZE CREATED`); with `<name>[/prefix]` it lists the files
+  (`MODE SIZE PATH`, paths relative to the bucket), `--json` for `[{path, mode, size}]`.
+- **`rm <name>/<path>`** removes a file, or with `-r` a directory and everything in it (directories left empty go too).
+  **`rm <name>`** removes the bucket, but refuses (`E_CONFLICT`) when it holds files and refuses (`E_SERVER`) when a running
+  detached server serves it, unless `-f`. With `-f` the files are gone for good; the server **keeps serving its last copy**
+  and logs a warning, and `server restart` fails (`no such bucket`) until the bucket exists again (a bucket created again
+  under that name is picked up by a server that is still running). Foreground servers are not tracked, so they are not
+  asked.
+- **`snapshot`** stores an image of the files the bucket holds now and tags it (at least one `-t`). It is the image
+  `build -t` makes from a Sitefile that copies the same files, with the same root (`/srv/www`, or `--oci-root`), platform
+  and labels: the same image ID, in both implementations (conformance case `ok-bucket`, `examples/buckets/`). The image
+  title label is the bucket's name; nothing else of the bucket (its path, its metadata, a timestamp) reaches the image, its
+  config or the store. **Hidden files are included** (an image serves them, a bucket does not) and the command warns when
+  there are any. The bucket keeps no history: a snapshot is how a version is made.
+- **`restore`** writes the files of an image into a bucket (created, with a `Created bucket` line, when it does not
+  exist). Every conflict is checked first: a file that would replace different content is `E_CONFLICT` unless
+  `--overwrite`, and a file where a directory is (or the reverse) always is; nothing is written when one is found.
+  `--delete` also removes the files the image does not have, so the bucket then holds exactly the image.
+- **Following changes.** `serve bucket:<name>[/prefix]` serves the bucket's current files wherever an image, folder or
+  archive is accepted: `serve`, `serve -d`, and a servers file (`source: bucket:docs`; `up` is idempotent as for any
+  source, and `ps` shows `bucket:docs`). `_redirects` and `_headers` at the served root, hidden files, OS metadata and
+  every other serve option behave as for a folder. The prefix is re-rooted: `bucket:site/docs` serves `site/docs/` as
+  `/`. The server looks at the bucket every 250 ms (size, mtime, ctime and inode of every entry) and re-reads it when it
+  changed, so **a request made after a change sees it within about a quarter of a second**, whether the change was made
+  by `bucket put`, a file manager or another program. A re-read that fails (a link planted in the bucket, a
+  `--strict-site-files` error, the bucket removed) is logged once and the last good copy keeps being served. Open pages
+  reload only with `--reload [full|morph]`; `--watch` on a bucket means the same (the other watch flags, `--poll` among
+  them, are a usage error: a bucket is already followed). The server record keeps `{"kind": "bucket", "name": ..., "prefix": ...}`
+  (a name, never a path), `Last-Modified` is the newest served file's mtime, and the `r` key says there is nothing to re-read.
+- **Links.** A bucket never follows a symbolic link and never reads a file with more than one hard link, whoever planted
+  it in the directory: `get`, `ls`, `serve`, `snapshot` and the checks of `put`/`restore` stop with `E_PATH_ESCAPE`
+  (`... is a symbolic link; a bucket never follows symbolic links`) or `E_HARDLINK`. Every directory on the way to a
+  file is checked with `lstat` and a file is opened and checked again (the same file, one link), so a link swapped in
+  between is refused too. `put` and `restore` write through nothing: a link in the way is refused, and a hard-linked
+  file is replaced by a rename, which changes the directory entry and not the file it was linked to. `rm` removes a link
+  itself, never its target. As for the exporter, the checks are path-based (no `openat`): a process that can write to
+  the store can race a check and the call after it (docs/ARCHITECTURE.md, "Residual risks").
+
+**Decisions made** (johnhenry/sitefile#340, "To decide"):
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| Layout: plain files or content-addressed | Plain files under `buckets/<name>/`, metadata beside in `buckets/.meta/` | A file manager, `rsync` and `git` work on it; a content-addressed layout would make every put a store transaction and hide the files. Metadata beside the tree cannot be served or snapshotted by mistake. |
+| What a visitor sees while files change | Per-file atomicity by default; `--batch` (a directory `put`, `restore`) publishes a set at once with one rename | A rename of a whole tree costs a rewrite of the bucket and a window with no directory, so it is opt-in, not the default; the safe default (atomic per file, nothing half-written) holds for every writer, `put` and the file manager alike. |
+| Does `serve` follow a bucket and reload pages | It always follows (a poll every 250 ms); pages reload only with `--reload` / `--watch` | A bucket exists to change, so a server that went stale would defeat it; live reload injects a script, so it stays opt-in as for a folder. Polling, not file events, keeps both implementations identical (the Rust build has no notify dependency) and works on network shares. |
+| Versions | None kept; `snapshot` makes one | A history would need a retention policy and disk the user did not ask for. An image is the version, it is named, shipped and served already. |
+| S3-compatible endpoint | Out of scope | It would be its own listener, authentication and signing surface; it can come as its own issue on top of `bucket put/get`. |
+| `put` of one file over a different one | Replaces it, and says so | Naming the exact path is the explicit intent of `put`; requiring a flag on every update would make a mutable store unusable. Bulk writes (a directory, `restore`) need `--overwrite`, as the playbook requires. |
+| `rm` of a bucket that holds files or is served | Refused without `-f`; with `-f` a running server keeps its last copy | Removal is permanent, and silently pulling files from under a server would be a surprise; the warning and the failing restart say what happened. |
+| `restore` into a bucket that does not exist | Creates it, and says so | Restoring is the natural way to start a bucket from an image; the line makes a typo visible. |
+| Hidden files in a snapshot | Included, with a warning | A snapshot that dropped files would not be a commit of the bucket; the warning names the difference with `serve`. |
+| Names | Lowercase only, no reserved device names, one path segment | No two names differ in case on any file system; a name can never escape `buckets/`. |
+| `bucket:` as a source | Always a bucket | An image named `bucket` (`bucket:1`) can still be served by its ID. |
+
 ## Language server
 
 ```
@@ -1260,7 +1372,7 @@ Surge's `200.html` needs no import: `/* /200.html 200` in `_redirects` does the 
 ## Site servers
 
 ```
-sitefile serve [--name n] [-p [host:]port] [-d] [--spa] [--spa-exclude glob]... [--spa-fallback path] [--base /path/] [--rewrite-base url] [--host-profile host] [--html-handling mode] [--country cc] [--strict-site-files] [--open[=path]] [--qr] <ref|id|./dir|file>
+sitefile serve [--name n] [-p [host:]port] [-d] [--spa] [--spa-exclude glob]... [--spa-fallback path] [--base /path/] [--rewrite-base url] [--host-profile host] [--html-handling mode] [--country cc] [--strict-site-files] [--open[=path]] [--qr] <ref|id|./dir|file|bucket:name[/prefix]>
 sitefile serve --watch [-p [host:]port] [--spa] [build options] [context]   # see Watch mode
 sitefile serve -d --watch [serve options] [./dir]  # a detached server that re-reads the directory; see Watch mode
 sitefile servers [-a] [--json]                   # also: sitefile server ls
@@ -1270,12 +1382,17 @@ sitefile server logs [-f] [-n lines] [--json] <name|id>
 sitefile server restart <name|id>
 ```
 
-`servers` lists `NAME SITE URL STATUS ID`, where SITE is the image reference, directory or archive file being
+`servers` lists `NAME SITE URL STATUS ID`, where SITE is the image reference, directory, archive file or `bucket:name[/prefix]` being
 served (`--json` calls it `site`).
 
 `serve` serves an image from the store (the files under its root), or a directory (an argument starting with `./`,
 `../` or `/`, or ending in `/`) read once at start through the sandboxed local reader: a symlink leaving the
 directory is an error, and hidden files (`.git`, `.env`, ... except `.well-known`) are not served.
+
+`serve bucket:<name>[/prefix]` serves a [bucket](#buckets) of the store (or a directory of it, re-rooted) and **follows it**:
+a request made after the bucket changed sees the new files, within a quarter of a second. It is served like a directory
+(`_redirects`, `_headers`, hidden files and OS metadata as for one), `--reload` (or `--watch`) also reloads open pages, and
+a bucket is never read through a symbolic link. `bucket:` is always a bucket; an image named `bucket` is served by its ID.
 
 `serve` also serves an **archive file**: `sitefile serve site.zip`, `./site.tar`, `site.tgz` (`.tar.gz`), `site.tar.zst` (`.tzst`),
 `site.wbn`, or an OCI image archive (`site.oci.tar`, as `build -o x.oci.tar` and `save` write it). A path-like
@@ -1770,13 +1887,15 @@ servers:
     spa: true                 # as serve --spa (default false)
   theme:
     source: theme:1           # an image from the local store
+  files:
+    source: bucket:docs       # a bucket of the store (see Buckets), followed as it changes
 ```
 
 - `servers` is the only top-level key; each server takes `source` (required), `publish` (a string, or a port
   number) and `spa`. Unknown keys, bad names and bad values are `E_DATA` naming the file and server. Names
   follow `serve --name` (letters, digits, `_`, `.`, `-`), and a name of digits only is refused.
 - A `source` written as a path (starting with `./`, `../`, `/` or `~`, or ending in `/`) is relative to the
-  servers file's directory, not the current one. A bare name is an image reference or ID, else an archive file
+  servers file's directory, not the current one. `bucket:<name>[/prefix]` is a [bucket](#buckets). A bare name is an image reference or ID, else an archive file
   of that name next to the servers file (`site.zip`).
 - `up` resolves every entry first, so a typo or a missing directory starts nothing, then starts the servers in
   file order as `serve -d` would, recorded with the servers file's real path (`"project"` in the server record).

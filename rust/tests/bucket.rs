@@ -1,0 +1,1382 @@
+//! Buckets (issue #340): the same checks as test/bucket.test.ts, against the Rust binary.
+
+// The tests that start detached servers are Unix-only (docs/RUST.md, "Windows"); their helpers go unused on Windows.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+use sitefile::bucket::{check_bucket_name, check_bucket_path, parse_bucket_source};
+use sitefile::error::ErrorCode;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_sitefile");
+
+struct Tmp(PathBuf);
+impl Tmp {
+    fn new() -> Tmp {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "sitefile-bucket-rs-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        Tmp(sitefile::platform::canonicalize(&p).unwrap())
+    }
+    fn home(&self) -> PathBuf {
+        self.0.join("home")
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for Tmp {
+    fn drop(&mut self) {
+        // Stop the servers this test started before its files go.
+        let out = Command::new(BIN)
+            .args(["servers", "-a", "--json"])
+            .env("SITEFILE_HOME", self.home())
+            .output();
+        if let Ok(o) = out {
+            let text = String::from_utf8_lossy(&o.stdout).to_string();
+            for part in text.split("\"id\": \"").skip(1) {
+                if let Some(id) = part.split('"').next() {
+                    let _ = Command::new(BIN)
+                        .args(["server", "rm", "-f", id])
+                        .env("SITEFILE_HOME", self.home())
+                        .output();
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Out {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run_in(t: &Tmp, args: &[&str], stdin: Option<&[u8]>, cwd: &Path) -> Out {
+    let mut child = Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .env("SITEFILE_HOME", t.home())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut si = child.stdin.take().unwrap();
+    let data = stdin.unwrap_or(b"").to_vec();
+    let writer = std::thread::spawn(move || {
+        let _ = si.write_all(&data);
+    });
+    let o = child.wait_with_output().unwrap();
+    let _ = writer.join();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into(),
+        stderr: String::from_utf8_lossy(&o.stderr).into(),
+    }
+}
+
+fn run(t: &Tmp, args: &[&str]) -> Out {
+    run_in(t, args, None, t.path())
+}
+
+fn run_stdin(t: &Tmp, args: &[&str], stdin: &str) -> Out {
+    run_in(t, args, Some(stdin.as_bytes()), t.path())
+}
+
+fn put(t: &Tmp, reference: &str, text: &str) {
+    let r = run_stdin(t, &["bucket", "put", reference], text);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+}
+
+/// The bucket's files on disk, sorted `(path, content)`, read without the bucket code.
+fn on_disk(t: &Tmp, name: &str) -> Vec<(String, String)> {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, String)>) {
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for e in names {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().unwrap().is_dir() {
+                walk(&e.path(), &format!("{rel}/{n}"), out);
+            } else {
+                out.push((format!("{rel}/{n}"), fs::read_to_string(e.path()).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&t.home().join("buckets").join(name), "", &mut out);
+    out
+}
+
+fn files(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn visible_buckets(t: &Tmp) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(t.home().join("buckets"))
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| !n.starts_with('.'))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// GET `path` as a page navigation; returns (status, headers lowercased, body).
+fn get(port: u16, path: &str) -> (u16, String, String) {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(
+        c,
+        "GET {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nsec-fetch-mode: navigate\r\nsec-fetch-dest: document\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut buf = String::new();
+    c.read_to_string(&mut buf).unwrap();
+    let (head, body) = buf.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, head.to_ascii_lowercase(), body.to_string())
+}
+
+fn port_of(stdout: &str) -> u16 {
+    let url = stdout.split("at http://").nth(1).expect(stdout);
+    url.split('/')
+        .next()
+        .unwrap()
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn until(port: u16, path: &str, want: impl Fn(u16, &str) -> bool) {
+    let start = Instant::now();
+    loop {
+        let (s, _, b) = get(port, path);
+        if want(s, &b) {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{path} never changed"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+// ---------------------------------------------------------------- names and paths
+
+#[test]
+fn bucket_names_are_a_small_lowercase_grammar() {
+    for ok in [
+        "a",
+        "site",
+        "my-site",
+        "docs.v2",
+        "a_b",
+        "0",
+        &"x".repeat(63),
+    ] {
+        assert_eq!(check_bucket_name(ok).unwrap(), ok);
+    }
+    let long = "x".repeat(64);
+    for bad in [
+        "", "Site", "a b", ".hidden", "a..b", "-a", "a-", "a/b", "../x", "..", ".", "a\\b", "a\0b",
+        &long, "con", "nul", "com1", "lpt9.txt", "aux.x", "é",
+    ] {
+        let e = check_bucket_name(bad).unwrap_err();
+        assert_eq!(e.code, ErrorCode::E_USAGE, "{bad:?}");
+    }
+    assert_eq!(
+        parse_bucket_source("bucket:docs/en/v1/").unwrap(),
+        Some(("docs".to_string(), Some("en/v1".to_string())))
+    );
+    assert_eq!(
+        parse_bucket_source("bucket:docs").unwrap(),
+        Some(("docs".to_string(), None))
+    );
+    assert_eq!(parse_bucket_source("docs").unwrap(), None);
+    assert!(parse_bucket_source("bucket:../x").is_err());
+}
+
+#[test]
+fn bucket_paths_refuse_traversal_absolute_nul_backslash_and_non_portable_names() {
+    assert_eq!(check_bucket_path("a/b/c.txt").unwrap(), ["a", "b", "c.txt"]);
+    assert_eq!(check_bucket_path("dir/").unwrap(), ["dir"]);
+    assert!(check_bucket_path("").unwrap().is_empty());
+    assert_eq!(
+        check_bucket_path(".well-known/security.txt").unwrap(),
+        [".well-known", "security.txt"]
+    );
+    let deep = vec!["abc"; 300].join("/");
+    let long = "x".repeat(256);
+    let bad: Vec<(&str, ErrorCode)> = vec![
+        ("..", ErrorCode::E_PATH_ESCAPE),
+        ("a/../b", ErrorCode::E_PATH_ESCAPE),
+        ("a/..", ErrorCode::E_PATH_ESCAPE),
+        ("/etc/passwd", ErrorCode::E_PATH_ESCAPE),
+        ("a\\b", ErrorCode::E_PATH),
+        ("..\\x", ErrorCode::E_PATH),
+        ("a\0b", ErrorCode::E_PATH),
+        ("a//b", ErrorCode::E_PATH),
+        ("a/./b", ErrorCode::E_PATH),
+        ("./a", ErrorCode::E_PATH),
+        ("CON", ErrorCode::E_PATH_PORTABLE),
+        ("a/nul.txt", ErrorCode::E_PATH_PORTABLE),
+        ("a.", ErrorCode::E_PATH_PORTABLE),
+        ("a/b ", ErrorCode::E_PATH_PORTABLE),
+        ("C:/x", ErrorCode::E_PATH_PORTABLE),
+        ("a/b?c", ErrorCode::E_PATH_PORTABLE),
+        (&long, ErrorCode::E_PATH),
+        (&deep, ErrorCode::E_PATH),
+    ];
+    for (p, code) in bad {
+        let e = check_bucket_path(p).unwrap_err();
+        assert_eq!(e.code, code, "{p:?}");
+    }
+}
+
+#[test]
+fn a_bucket_name_can_never_escape_the_buckets_directory() {
+    let t = Tmp::new();
+    for name in [
+        "../evil",
+        "..",
+        "a/../../evil",
+        "/tmp/evil",
+        "..\\evil",
+        "bucket:x",
+    ] {
+        let r = run(&t, &["bucket", "create", name]);
+        assert_eq!(r.code, 2, "{name}: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with("error: invalid bucket name"),
+            "{name}: {}",
+            r.stderr
+        );
+    }
+    assert_eq!(run(&t, &["bucket", "create", "ok"]).code, 0);
+    for reference in [
+        "ok/../../evil",
+        "ok/../../../evil",
+        "../evil/x",
+        "ok//evil",
+        "ok/..",
+    ] {
+        let r = run_stdin(&t, &["bucket", "put", reference], "x");
+        assert_eq!(
+            r.code,
+            if reference.starts_with("../") { 2 } else { 1 },
+            "{reference}: {}",
+            r.stderr
+        );
+    }
+    assert!(!exists(&t.path().join("evil")));
+    assert_eq!(visible_buckets(&t), ["ok"]);
+    assert!(on_disk(&t, "ok").is_empty());
+    assert_eq!(
+        run(&t, &["bucket", "get", "ok/../../../etc/passwd"]).code,
+        1
+    );
+    assert_eq!(run(&t, &["bucket", "rm", "-r", "ok/../.."]).code, 1);
+    assert_eq!(visible_buckets(&t), ["ok"]);
+}
+
+// ---------------------------------------------------------------- the commands
+
+#[test]
+fn create_put_get_ls_and_rm() {
+    let t = Tmp::new();
+    let r = run(&t, &["bucket", "create", "site"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "Created bucket site\n"));
+    let r = run(&t, &["bucket", "create", "site"]);
+    assert_eq!(
+        (r.code, r.stderr.as_str()),
+        (1, "error[E_CONFLICT]: bucket 'site' already exists\n")
+    );
+    assert_eq!(
+        run_stdin(&t, &["bucket", "put", "site/index.html"], "<h1>hi</h1>").stdout,
+        "Put site/index.html (11 bytes)\n"
+    );
+    assert_eq!(
+        run_stdin(&t, &["bucket", "put", "site/index.html"], "<h1>hi</h1>").stdout,
+        "Unchanged site/index.html (11 bytes)\n"
+    );
+    assert_eq!(
+        run_stdin(&t, &["bucket", "put", "site/index.html"], "<h1>two</h1>").stdout,
+        "Replaced site/index.html (12 bytes)\n"
+    );
+    put(&t, "site/docs/en/a.txt", "a");
+    put(&t, "site/docs/b.txt", "bb");
+    assert_eq!(
+        on_disk(&t, "site"),
+        files(&[
+            ("/docs/b.txt", "bb"),
+            ("/docs/en/a.txt", "a"),
+            ("/index.html", "<h1>two</h1>")
+        ])
+    );
+
+    let r = run(&t, &["bucket", "get", "site/docs/en/a.txt"]);
+    assert_eq!((r.code, r.stdout.as_str()), (0, "a"));
+    let out = t.path().join("got.txt");
+    assert_eq!(
+        run(
+            &t,
+            &[
+                "bucket",
+                "get",
+                "site/docs/b.txt",
+                "-o",
+                out.to_str().unwrap()
+            ]
+        )
+        .code,
+        0
+    );
+    assert_eq!(fs::read_to_string(&out).unwrap(), "bb");
+    assert_eq!(
+        run(
+            &t,
+            &[
+                "bucket",
+                "get",
+                "site/docs/b.txt",
+                "-o",
+                out.to_str().unwrap()
+            ]
+        )
+        .code,
+        1,
+        "an existing -o file needs --force"
+    );
+    assert_eq!(
+        run(
+            &t,
+            &[
+                "bucket",
+                "get",
+                "site/docs/b.txt",
+                "-o",
+                out.to_str().unwrap(),
+                "--force"
+            ]
+        )
+        .code,
+        0
+    );
+    let r = run(&t, &["bucket", "get", "site/docs"]);
+    assert!(
+        r.stderr.starts_with(
+            "error[E_UNSUPPORTED_FILE]: 'bucket:site/docs' is a directory, not a file\n"
+        ),
+        "{}",
+        r.stderr
+    );
+    let r = run(&t, &["bucket", "get", "site/nope.txt"]);
+    assert_eq!(
+        r.stderr,
+        "error[E_NOT_FOUND]: no such file in bucket 'site': /nope.txt\n"
+    );
+
+    let r = run(&t, &["bucket", "ls", "site"]);
+    assert_eq!(
+        r.stdout,
+        "644         2  /docs/b.txt\n644         1  /docs/en/a.txt\n644        12  /index.html\n"
+    );
+    let r = run(&t, &["bucket", "ls", "site/docs", "-q"]);
+    assert_eq!(r.stdout, "/docs/b.txt\n/docs/en/a.txt\n");
+    let r = run(&t, &["bucket", "ls", "site/docs/b.txt", "--json"]);
+    assert_eq!(
+        r.stdout,
+        "[\n  {\n    \"path\": \"/docs/b.txt\",\n    \"mode\": \"644\",\n    \"size\": 2\n  }\n]\n"
+    );
+    assert_eq!(run(&t, &["bucket", "ls", "site/missing"]).code, 1);
+    let r = run(&t, &["bucket", "ls"]);
+    assert!(
+        r.stdout
+            .starts_with("NAME  FILES  SIZE  CREATED\nsite  3      15B   "),
+        "{}",
+        r.stdout
+    );
+
+    let r = run(&t, &["bucket", "rm", "site/docs"]);
+    assert_eq!(r.code, 2);
+    assert!(r.stderr.contains("is a directory; use -r"), "{}", r.stderr);
+    assert_eq!(
+        run(&t, &["bucket", "rm", "site/docs/b.txt"]).stdout,
+        "Removed site/docs/b.txt\n"
+    );
+    assert_eq!(run(&t, &["bucket", "rm", "-r", "site/docs"]).code, 0);
+    assert_eq!(
+        on_disk(&t, "site"),
+        files(&[("/index.html", "<h1>two</h1>")])
+    );
+    assert_eq!(run(&t, &["bucket", "rm", "site/index.html"]).code, 0);
+    assert_eq!(
+        run(&t, &["bucket", "rm", "site"]).stdout,
+        "Removed bucket site (0 files)\n"
+    );
+    assert_eq!(
+        run(&t, &["bucket", "get", "site/index.html"]).stderr,
+        "error[E_NOT_FOUND]: no such bucket: site\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_executable_file_keeps_its_executable_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    let src = t.path().join("run.sh");
+    fs::write(&src, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&src, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        run(
+            &t,
+            &["bucket", "put", "b/bin/run.sh", src.to_str().unwrap()]
+        )
+        .code,
+        0
+    );
+    let m = fs::metadata(t.home().join("buckets/b/bin/run.sh")).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o755);
+    assert!(run(&t, &["bucket", "ls", "b"]).stdout.starts_with("755 "));
+}
+
+#[test]
+fn case_collisions_and_file_directory_conflicts_change_nothing() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/Readme.md", "one");
+    put(&t, "b/Docs/a.txt", "a");
+    let r = run_stdin(&t, &["bucket", "put", "b/README.md"], "two");
+    assert_eq!(r.stderr, "error[E_PATH_COLLISION]: '/README.md' differs only in case from '/Readme.md'; case-insensitive file systems cannot hold both\n");
+    let r = run_stdin(&t, &["bucket", "put", "b/docs/b.txt"], "b");
+    assert_eq!(r.stderr, "error[E_PATH_COLLISION]: '/docs' differs only in case from '/Docs'; case-insensitive file systems cannot hold both\n");
+    let r = run_stdin(&t, &["bucket", "put", "b/Readme.md/x"], "x");
+    assert_eq!(
+        r.stderr,
+        "error[E_CONFLICT]: cannot write '/Readme.md/x': '/Readme.md' is a file\n"
+    );
+    let r = run_stdin(&t, &["bucket", "put", "b/Docs"], "x");
+    assert_eq!(
+        r.stderr,
+        "error[E_CONFLICT]: cannot write '/Docs': it is a directory\n"
+    );
+    assert_eq!(
+        on_disk(&t, "b"),
+        files(&[("/Docs/a.txt", "a"), ("/Readme.md", "one")])
+    );
+}
+
+#[test]
+fn put_is_limited_and_leaves_no_file_and_no_temp_file() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/keep.txt", "keep");
+    let r = run_stdin(
+        &t,
+        &["bucket", "put", "b/big.bin", "--max-bytes", "10"],
+        &"x".repeat(11),
+    );
+    assert_eq!(r.stderr, "error[E_TOO_LARGE]: the input is larger than the limit of 10 bytes (--max-bytes raises it)\n");
+    assert_eq!(
+        run_stdin(
+            &t,
+            &["bucket", "put", "b/keep.txt", "--max-bytes", "3"],
+            "abcd"
+        )
+        .code,
+        1
+    );
+    assert_eq!(
+        run_stdin(
+            &t,
+            &["bucket", "put", "b/ok.bin", "--max-bytes", "10"],
+            &"x".repeat(10)
+        )
+        .code,
+        0
+    );
+    let file = t.path().join("f.bin");
+    fs::write(&file, "y".repeat(20)).unwrap();
+    let r = run(
+        &t,
+        &[
+            "bucket",
+            "put",
+            "b/f.bin",
+            file.to_str().unwrap(),
+            "--max-bytes",
+            "19",
+        ],
+    );
+    assert!(
+        r.stderr.starts_with("error[E_TOO_LARGE]: '")
+            && r.stderr
+                .contains("f.bin' is larger than the limit of 19 bytes"),
+        "{}",
+        r.stderr
+    );
+    assert_eq!(
+        on_disk(&t, "b"),
+        files(&[("/keep.txt", "keep"), ("/ok.bin", &"x".repeat(10))])
+    );
+    assert_eq!(
+        fs::read_dir(t.home().join("buckets/.tmp")).unwrap().count(),
+        0
+    );
+    for bad in ["0", "-1", "abc", "1.5"] {
+        let r = run_stdin(&t, &["bucket", "put", "b/z", "--max-bytes", bad], "x");
+        assert_eq!(r.code, 2, "{bad}: {}", r.stderr);
+    }
+    let dir = t.path().join("d");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("a"), "aaaaaa").unwrap();
+    fs::write(dir.join("b"), "bbbbbb").unwrap();
+    let r = run(
+        &t,
+        &[
+            "bucket",
+            "put",
+            "b/d",
+            dir.to_str().unwrap(),
+            "--max-bytes",
+            "11",
+        ],
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(run(&t, &["bucket", "ls", "b/d"]).code, 1);
+}
+
+#[test]
+fn putting_a_directory_counts_unchanged_files_needs_overwrite_and_batches() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    let dir = t.path().join("src");
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("index.html"), "v1").unwrap();
+    fs::write(dir.join("sub/a.css"), "a{}").unwrap();
+    let d = dir.to_str().unwrap();
+    assert_eq!(
+        run(&t, &["bucket", "put", "b/pub", d]).stdout,
+        "Put 2 files into b/pub (0 unchanged)\n"
+    );
+    assert_eq!(
+        run(&t, &["bucket", "put", "b/pub", d]).stdout,
+        "Put 0 files into b/pub (2 unchanged)\n"
+    );
+    fs::write(dir.join("index.html"), "v2").unwrap();
+    let r = run(&t, &["bucket", "put", "b/pub", d]);
+    assert_eq!(r.stderr, "error[E_CONFLICT]: '/pub/index.html' in bucket 'b' already holds different content; use --overwrite to replace it\n");
+    assert_eq!(
+        on_disk(&t, "b"),
+        files(&[("/pub/index.html", "v1"), ("/pub/sub/a.css", "a{}")])
+    );
+    let r = run(&t, &["bucket", "put", "b/pub", d, "--overwrite", "--batch"]);
+    assert_eq!(r.stdout, "Put 1 file into b/pub (1 unchanged)\n");
+    assert_eq!(
+        on_disk(&t, "b"),
+        files(&[("/pub/index.html", "v2"), ("/pub/sub/a.css", "a{}")])
+    );
+    assert_eq!(
+        fs::read_dir(t.home().join("buckets/.staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(run(&t, &["bucket", "put", "b", d]).code, 0);
+    assert_eq!(
+        run_stdin(&t, &["bucket", "put", "b/x", "--batch"], "x").code,
+        2
+    );
+}
+
+// ---------------------------------------------------------------- links planted in a bucket
+
+#[cfg(unix)]
+fn expect_escape(r: &Out, what: &str) {
+    assert_eq!(r.code, 1, "{what}: {}", r.stderr);
+    assert!(
+        r.stderr.starts_with("error[E_PATH_ESCAPE]: ")
+            && r.stderr
+                .contains("is a symbolic link; a bucket never follows symbolic links\n"),
+        "{what}: {}",
+        r.stderr
+    );
+    assert!(
+        !r.stdout.contains("SECRET") && !r.stderr.contains("SECRET"),
+        "{what}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_symbolic_link_is_never_followed() {
+    use std::os::unix::fs::symlink;
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "fine");
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+    let bdir = t.home().join("buckets/b");
+    symlink(&outside, bdir.join("linkdir")).unwrap();
+    symlink(outside.join("secret.txt"), bdir.join("linkfile")).unwrap();
+    expect_escape(
+        &run(&t, &["bucket", "get", "b/linkfile"]),
+        "get a linked file",
+    );
+    expect_escape(
+        &run(&t, &["bucket", "get", "b/linkdir/secret.txt"]),
+        "get through a linked directory",
+    );
+    expect_escape(&run(&t, &["bucket", "ls", "b"]), "ls");
+    expect_escape(
+        &run(&t, &["bucket", "ls", "b/linkdir"]),
+        "ls a linked directory",
+    );
+    expect_escape(
+        &run(&t, &["bucket", "snapshot", "b", "-t", "b:1"]),
+        "snapshot",
+    );
+    expect_escape(&run(&t, &["serve", "-d", "bucket:b"]), "serve");
+    expect_escape(
+        &run(&t, &["serve", "-d", "bucket:b/linkdir"]),
+        "serve a linked prefix",
+    );
+    expect_escape(
+        &run_stdin(&t, &["bucket", "put", "b/linkdir/new.txt"], "PWNED"),
+        "put through a linked directory",
+    );
+    expect_escape(
+        &run_stdin(&t, &["bucket", "put", "b/linkfile"], "PWNED"),
+        "put over a link",
+    );
+    expect_escape(
+        &run(&t, &["bucket", "rm", "b/linkdir/secret.txt"]),
+        "rm through a linked directory",
+    );
+    let dir = t.path().join("src");
+    fs::create_dir_all(dir.join("linkdir")).unwrap();
+    fs::write(dir.join("linkdir/x.txt"), "x").unwrap();
+    expect_escape(
+        &run(
+            &t,
+            &["bucket", "put", "b", dir.to_str().unwrap(), "--overwrite"],
+        ),
+        "put a directory over a linked directory",
+    );
+    let names: Vec<_> = fs::read_dir(&outside)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["secret.txt"]);
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "SECRET"
+    );
+    // The link itself can be removed (never what it points at), after which the bucket works again.
+    assert_eq!(run(&t, &["bucket", "rm", "b/linkdir"]).code, 0);
+    assert_eq!(run(&t, &["bucket", "rm", "b/linkfile"]).code, 0);
+    assert_eq!(
+        fs::read_to_string(outside.join("secret.txt")).unwrap(),
+        "SECRET"
+    );
+    assert_eq!(run(&t, &["bucket", "snapshot", "b", "-t", "x:1"]).code, 0);
+    // A bucket directory that is itself a link is refused.
+    run(&t, &["bucket", "create", "c"]);
+    fs::remove_dir_all(t.home().join("buckets/c")).unwrap();
+    symlink(&outside, t.home().join("buckets/c")).unwrap();
+    expect_escape(
+        &run(&t, &["bucket", "get", "c/secret.txt"]),
+        "get from a linked bucket",
+    );
+    expect_escape(
+        &run_stdin(&t, &["bucket", "put", "c/new.txt"], "PWNED"),
+        "put into a linked bucket",
+    );
+    let names: Vec<_> = fs::read_dir(&outside)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["secret.txt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_into_a_bucket_with_a_planted_link_writes_nothing_outside() {
+    use std::os::unix::fs::symlink;
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "src"]);
+    put(&t, "src/sub/a.txt", "a");
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "src", "-t", "img:1"]).code,
+        0
+    );
+    run(&t, &["bucket", "create", "dst"]);
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, t.home().join("buckets/dst/sub")).unwrap();
+    for extra in [
+        vec![],
+        vec!["--batch"],
+        vec!["--overwrite"],
+        vec!["--delete", "--batch"],
+    ] {
+        let mut args = vec!["bucket", "restore", "img:1", "dst"];
+        args.extend(extra.iter());
+        let r = run(&t, &args);
+        assert_eq!(r.code, 1, "{extra:?}: {}", r.stderr);
+        assert!(r.stderr.contains("E_PATH_ESCAPE"), "{}", r.stderr);
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_planted_hard_link_is_not_read_and_replacing_it_leaves_the_other_name_alone() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "fine");
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("secret.txt");
+    fs::write(&secret, "SECRET").unwrap();
+    fs::hard_link(&secret, t.home().join("buckets/b/hard.txt")).unwrap();
+    let expect = |r: Out, what: &str| {
+        assert_eq!(r.code, 1, "{what}: {}", r.stderr);
+        assert!(
+            r.stderr.starts_with("error[E_HARDLINK]: ")
+                && r.stderr
+                    .contains("has 2 hard links and may alias a file outside the bucket"),
+            "{what}: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("SECRET"), "{what}");
+    };
+    expect(run(&t, &["bucket", "get", "b/hard.txt"]), "get");
+    expect(run(&t, &["bucket", "ls", "b"]), "ls");
+    expect(
+        run(&t, &["bucket", "snapshot", "b", "-t", "b:1"]),
+        "snapshot",
+    );
+    expect(run(&t, &["serve", "-d", "bucket:b"]), "serve");
+    assert_eq!(
+        run_stdin(&t, &["bucket", "put", "b/hard.txt"], "mine").code,
+        0
+    );
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "SECRET");
+    assert_eq!(
+        fs::read_to_string(t.home().join("buckets/b/hard.txt")).unwrap(),
+        "mine"
+    );
+    assert_eq!(run(&t, &["bucket", "get", "b/hard.txt"]).stdout, "mine");
+}
+
+// ---------------------------------------------------------------- snapshot and restore
+
+#[test]
+fn snapshot_is_the_image_build_makes_from_a_recipe_that_copies_the_same_files() {
+    let t = Tmp::new();
+    let ctx = t.path().join("ctx/site"); // the image title is the context directory's name
+    fs::create_dir_all(ctx.join("files/blog")).unwrap();
+    fs::write(ctx.join("files/index.html"), "<h1>home</h1>").unwrap();
+    fs::write(ctx.join("files/blog/post.html"), "<h1>post</h1>").unwrap();
+    fs::write(ctx.join("files/app.js"), "run()").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(ctx.join("files/app.js"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(
+        ctx.join("Sitefile"),
+        "FROM scratch\nCOPY ./files/ /\nEXPORT /\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&t, &["build", ctx.to_str().unwrap(), "-t", "site:built"]).code,
+        0
+    );
+    assert_eq!(run(&t, &["bucket", "create", "site"]).code, 0);
+    assert_eq!(
+        run(
+            &t,
+            &["bucket", "put", "site", ctx.join("files").to_str().unwrap()]
+        )
+        .code,
+        0
+    );
+    let r = run(
+        &t,
+        &[
+            "bucket",
+            "snapshot",
+            "site",
+            "-t",
+            "site:snap",
+            "-t",
+            "site:latest",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("Tagged site:snap ") && lines[0].ends_with(" (3 files)"),
+        "{}",
+        r.stdout
+    );
+    assert!(
+        lines[1].starts_with("Tagged site:latest ") && lines[1].ends_with(" (3 files)"),
+        "{}",
+        r.stdout
+    );
+    let list = run(&t, &["images", "--digests"]).stdout;
+    let id_of = |tag: &str| -> String {
+        list.lines()
+            .find(|l| l.split_whitespace().take(2).collect::<Vec<_>>() == ["site", tag])
+            .and_then(|l| l.split_whitespace().nth(3))
+            .unwrap_or_else(|| panic!("no {tag} in {list}"))
+            .to_string()
+    };
+    assert_eq!(id_of("snap"), id_of("built"), "the same image ID");
+    assert_eq!(id_of("latest"), id_of("built"));
+    // Serve the bucket and the image: the same bytes for every path (detached servers: Unix only).
+    #[cfg(unix)]
+    {
+        let a = port_of(&run(&t, &["serve", "-d", "bucket:site"]).stdout);
+        let b = port_of(&run(&t, &["serve", "-d", "site:snap"]).stdout);
+        for p in ["/", "/blog/post.html", "/app.js", "/missing"] {
+            let (xs, _, xb) = get(a, p);
+            let (ys, _, yb) = get(b, p);
+            assert_eq!((xs, xb), (ys, yb), "{p}");
+        }
+    }
+    // Changing the bucket afterwards does not change the image.
+    put(&t, "site/index.html", "<h1>new</h1>");
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "site", "-t", "site:2"]).code,
+        0
+    );
+    let list = run(&t, &["images", "--digests"]).stdout;
+    assert!(list.contains("site        snap"), "{list}");
+}
+
+#[test]
+fn snapshot_needs_a_tag_applies_labels_warns_about_hidden_files_and_leaks_nothing() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "x");
+    put(&t, "b/.env", "TOKEN=1");
+    put(&t, "b/.well-known/security.txt", "c");
+    let r = run(&t, &["bucket", "snapshot", "b"]);
+    assert_eq!(r.code, 2);
+    assert_eq!(
+        r.stderr,
+        "error: snapshot requires -t <name[:tag]>\nRun 'sitefile --help' for usage.\n"
+    );
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "nope", "-t", "x:1"]).stderr,
+        "error[E_NOT_FOUND]: no such bucket: nope\n"
+    );
+    let r = run(
+        &t,
+        &[
+            "bucket",
+            "snapshot",
+            "b",
+            "-t",
+            "b:1",
+            "--label",
+            "org.example.k=v",
+            "--oci-root",
+            "/www",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stderr, "warning: the snapshot holds a hidden file (/.env); a bucket does not serve hidden files, but an image does\n");
+    let info = run(&t, &["image", "inspect", "b:1", "--json"]).stdout;
+    assert!(
+        info.contains("\"root\": \"/www\"") || info.contains("\"/www\""),
+        "{info}"
+    );
+    assert!(info.contains("\"org.example.k\": \"v\""), "{info}");
+    assert!(
+        info.contains("\"org.opencontainers.image.title\": \"b\""),
+        "{info}"
+    );
+    let home = t.home().display().to_string();
+    for e in fs::read_dir(t.home().join("blobs/sha256"))
+        .unwrap()
+        .flatten()
+    {
+        let bytes = fs::read(e.path()).unwrap();
+        let text: String = bytes.iter().map(|&b| b as char).collect();
+        assert!(
+            !text.contains(&home) && !text.contains("buckets/"),
+            "{:?}",
+            e.file_name()
+        );
+    }
+    assert!(!exists(&t.home().join("cache")));
+    let mut top: Vec<String> = fs::read_dir(t.home())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    top.sort();
+    assert_eq!(top, ["blobs", "buckets", "index.json", "oci-layout"]);
+}
+
+#[test]
+fn restore_refuses_different_content_first_and_delete_makes_the_bucket_equal_the_image() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "src"]);
+    put(&t, "src/index.html", "v1");
+    put(&t, "src/css/a.css", "a");
+    run(&t, &["bucket", "snapshot", "src", "-t", "img:1"]);
+    let r = run(&t, &["bucket", "restore", "img:1", "dst"]);
+    assert!(
+        r.stdout.starts_with("Created bucket dst\nRestored ")
+            && r.stdout
+                .ends_with(" into dst: 2 written, 0 unchanged, 0 removed\n"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        on_disk(&t, "dst"),
+        files(&[("/css/a.css", "a"), ("/index.html", "v1")])
+    );
+    assert!(run(&t, &["bucket", "restore", "img:1", "dst"])
+        .stdout
+        .ends_with(": 0 written, 2 unchanged, 0 removed\n"));
+    put(&t, "dst/index.html", "edited");
+    fs::remove_dir_all(t.home().join("buckets/dst/css")).unwrap();
+    let r = run(&t, &["bucket", "restore", "img:1", "dst"]);
+    assert_eq!(r.stderr, "error[E_CONFLICT]: '/index.html' in bucket 'dst' already holds different content; use --overwrite to replace it\n");
+    assert_eq!(on_disk(&t, "dst"), files(&[("/index.html", "edited")]));
+    put(&t, "dst/extra.txt", "extra");
+    let r = run(&t, &["bucket", "restore", "img:1", "dst", "--overwrite"]);
+    assert!(
+        r.stdout.ends_with(": 2 written, 0 unchanged, 0 removed\n"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        on_disk(&t, "dst"),
+        files(&[
+            ("/css/a.css", "a"),
+            ("/extra.txt", "extra"),
+            ("/index.html", "v1")
+        ])
+    );
+    let r = run(
+        &t,
+        &["bucket", "restore", "img:1", "dst", "--delete", "--batch"],
+    );
+    assert!(
+        r.stdout.ends_with(": 0 written, 2 unchanged, 1 removed\n"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(
+        on_disk(&t, "dst"),
+        files(&[("/css/a.css", "a"), ("/index.html", "v1")])
+    );
+    assert_eq!(
+        run(&t, &["bucket", "restore", "nope:1", "dst"]).stderr,
+        "error[E_NOT_FOUND]: no such image: nope:1\n"
+    );
+    fs::remove_dir_all(t.home().join("buckets/dst/css")).unwrap();
+    put(&t, "dst/css", "a file");
+    let r = run(&t, &["bucket", "restore", "img:1", "dst", "--overwrite"]);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr
+            .starts_with("error[E_CONFLICT]: cannot write '/css/a.css': '/css' is a file"),
+        "{}",
+        r.stderr
+    );
+}
+
+// ---------------------------------------------------------------- serving
+
+#[cfg(unix)]
+#[test]
+fn serve_bucket_honours_site_files_hides_hidden_files_follows_changes_and_keeps_the_last_good_copy()
+{
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "site"]);
+    put(&t, "site/index.html", "v1");
+    put(&t, "site/_redirects", "/old /new.html 301\n");
+    put(&t, "site/_headers", "/*\n  X-From: bucket\n");
+    put(&t, "site/new.html", "new");
+    put(&t, "site/.env", "SECRET");
+    put(&t, "site/.well-known/security.txt", "contact");
+    put(&t, "site/docs/index.html", "docs home");
+    let r = run(&t, &["serve", "-d", "--name", "bs", "bucket:site"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.starts_with("Started bs ("), "{}", r.stdout);
+    assert!(
+        r.stdout.contains(") serving bucket:site at http:"),
+        "{}",
+        r.stdout
+    );
+    let port = port_of(&r.stdout);
+    let (s, h, b) = get(port, "/");
+    assert_eq!((s, b.as_str()), (200, "v1"));
+    assert!(h.contains("x-from: bucket"), "{h}");
+    assert!(h.contains("last-modified: "), "{h}");
+    let (s, h, _) = get(port, "/old");
+    assert_eq!(s, 301);
+    assert!(h.contains("location: /new.html"), "{h}");
+    assert_eq!(get(port, "/.env").0, 404);
+    assert_eq!(get(port, "/.well-known/security.txt").2, "contact");
+    let listed = run(&t, &["servers", "--json"]).stdout;
+    assert!(listed.contains("\"site\": \"bucket:site\""), "{listed}");
+    let id = listed
+        .split("\"id\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let rec = fs::read_to_string(t.home().join(format!("servers/{id}.json"))).unwrap();
+    assert!(
+        rec.contains("\"source\": {\n    \"kind\": \"bucket\",\n    \"name\": \"site\"\n  }"),
+        "{rec}"
+    );
+
+    put(&t, "site/index.html", "v2");
+    until(port, "/", |_, b| b == "v2");
+    put(&t, "site/fresh.html", "fresh");
+    until(port, "/fresh.html", |s, b| s == 200 && b == "fresh");
+    assert_eq!(run(&t, &["bucket", "rm", "site/fresh.html"]).code, 0);
+    until(port, "/fresh.html", |s, _| s == 404);
+
+    let p = run(&t, &["serve", "-d", "bucket:site/docs/"]);
+    assert!(
+        p.stdout.contains("serving bucket:site/docs at "),
+        "{}",
+        p.stdout
+    );
+    let pp = port_of(&p.stdout);
+    assert_eq!(get(pp, "/").2, "docs home");
+    assert_eq!(get(pp, "/new.html").0, 404);
+    assert!(run(&t, &["serve", "-d", "bucket:site/nope"])
+        .stderr
+        .contains("E_NOT_FOUND"));
+    assert_eq!(
+        run(&t, &["serve", "-d", "bucket:nope"]).stderr,
+        "error[E_NOT_FOUND]: no such bucket: nope\n"
+    );
+    assert_eq!(run(&t, &["serve", "-d", "bucket:Bad"]).code, 2);
+
+    #[cfg(unix)]
+    {
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+        std::os::unix::fs::symlink(&outside, t.home().join("buckets/site/planted")).unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(get(port, "/").2, "v2");
+        assert_eq!(get(port, "/planted/secret.txt").0, 404);
+        let logs = run(&t, &["server", "logs", "bs"]).stdout;
+        assert!(logs.contains("warning: error[E_PATH_ESCAPE]: 'bucket:site/planted' is a symbolic link; a bucket never follows symbolic links; serving the last good copy"), "{logs}");
+        fs::remove_file(t.home().join("buckets/site/planted")).unwrap();
+        put(&t, "site/index.html", "v3");
+        until(port, "/", |_, b| b == "v3");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_on_a_bucket_is_live_reload_and_no_other_watch_flag_applies() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "app"]);
+    put(
+        &t,
+        "app/index.html",
+        "<html><head><title>app</title></head><body>app</body></html>",
+    );
+    let r = run(&t, &["serve", "--watch", "--poll", "bucket:app"]);
+    assert_eq!(r.code, 2);
+    assert!(
+        r.stderr
+            .starts_with("error: --poll does not apply to a bucket"),
+        "{}",
+        r.stderr
+    );
+    let r = run(
+        &t,
+        &[
+            "serve",
+            "-d",
+            "--watch",
+            "--spa",
+            "--base",
+            "/x/",
+            "bucket:app",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let port = port_of(&r.stdout);
+    assert!(get(port, "/x/").2.contains("__sitefile/reload.js"));
+    assert_eq!(
+        get(port, "/x/deep/link").0,
+        200,
+        "--spa falls back to index.html"
+    );
+    let listed = run(&t, &["servers", "--json"]).stdout;
+    let id = listed
+        .split("\"id\": \"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string();
+    let rec = fs::read_to_string(t.home().join(format!("servers/{id}.json"))).unwrap();
+    assert!(rec.contains("\"reload\": \"morph\""), "{rec}");
+    assert!(!rec.contains("\"watch\""), "{rec}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_servers_file_serves_a_bucket_by_name() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "docs"]);
+    put(&t, "docs/index.html", "from the file");
+    let dir = t.path().join("proj");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("sitefile.servers.yaml"),
+        "servers:\n  docs:\n    source: bucket:docs\n  missing:\n    source: bucket:nope\n",
+    )
+    .unwrap();
+    let r = run_in(&t, &["up"], None, &dir);
+    assert_eq!(r.code, 1);
+    assert!(
+        r.stderr.starts_with("error[E_NOT_FOUND]: ")
+            && r.stderr.contains("server 'missing': no such bucket: nope"),
+        "{}",
+        r.stderr
+    );
+    fs::write(
+        dir.join("sitefile.servers.yaml"),
+        "servers:\n  docs:\n    source: bucket:docs\n",
+    )
+    .unwrap();
+    let r = run_in(&t, &["up"], None, &dir);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(r.stdout.starts_with("Started docs ("), "{}", r.stdout);
+    assert!(
+        r.stdout.contains(") serving bucket:docs at http:"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(get(port_of(&r.stdout), "/").2, "from the file");
+    let r = run_in(&t, &["up"], None, &dir);
+    assert!(r.stdout.starts_with("docs ("), "{}", r.stdout);
+    assert!(
+        r.stdout.contains(") is up to date at http:"),
+        "{}",
+        r.stdout
+    );
+    let r = run_in(&t, &["ps", "--json"], None, &dir);
+    assert!(
+        r.stdout.contains("\"site\": \"bucket:docs\""),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(run_in(&t, &["down"], None, &dir).code, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_bucket_needs_f_for_files_or_a_running_server() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "last copy");
+    let r = run(&t, &["bucket", "rm", "b"]);
+    assert_eq!(
+        r.stderr,
+        "error[E_CONFLICT]: bucket 'b' holds 1 file; use -f to remove it and them\n"
+    );
+    let r = run(&t, &["serve", "-d", "--name", "web", "bucket:b"]);
+    let port = port_of(&r.stdout);
+    let id = r
+        .stdout
+        .split("Started web (")
+        .nth(1)
+        .unwrap()
+        .split(')')
+        .next()
+        .unwrap()
+        .to_string();
+    let r = run(&t, &["bucket", "rm", "b"]);
+    assert_eq!(r.stderr, format!("error[E_SERVER]: bucket 'b' is served by web ({id}); stop it first (\"sitefile server rm web\"), or use -f to remove the bucket anyway\n"));
+    assert_eq!(get(port, "/").2, "last copy");
+    assert_eq!(run(&t, &["bucket", "rm", "-r", "b"]).code, 2);
+    let r = run(&t, &["bucket", "rm", "-f", "b"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(r.stdout, "Removed bucket b (1 file)\n");
+    assert_eq!(r.stderr, format!("warning: web ({id}) serves bucket 'b': it keeps its last copy, and cannot be restarted until the bucket exists again\n"));
+    assert!(!exists(&t.home().join("buckets/b")));
+    assert!(!exists(&t.home().join("buckets/.meta/b.json")));
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(get(port, "/").2, "last copy");
+    let r = run(&t, &["server", "restart", "web"]);
+    assert_eq!(r.code, 1);
+    assert!(r.stderr.contains("no such bucket: b"), "{}", r.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exited_server_does_not_stop_a_bucket_from_being_removed() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    assert_eq!(
+        run(&t, &["serve", "-d", "--name", "web", "bucket:b"]).code,
+        0
+    );
+    assert_eq!(run(&t, &["server", "stop", "web"]).code, 0);
+    assert_eq!(
+        run(&t, &["bucket", "rm", "b"]).stdout,
+        "Removed bucket b (0 files)\n"
+    );
+}
+
+// ---------------------------------------------------------------- the store's rules
+
+#[test]
+fn a_put_waits_for_the_store_lock_and_readers_never_see_half_a_file() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let s2 = store.clone();
+    let holder = std::thread::spawn(move || {
+        s2.with_lock(|| {
+            held_tx.send(()).unwrap();
+            let _ = rx.recv();
+            Ok(())
+        })
+        .unwrap();
+    });
+    held_rx.recv().unwrap();
+    let home = t.home();
+    let putter = std::thread::spawn(move || {
+        Command::new(BIN)
+            .args(["bucket", "put", "b/x.txt"])
+            .env("SITEFILE_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map(|mut c| {
+                drop(c.stdin.take());
+                c.wait_with_output().unwrap()
+            })
+            .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(
+        !exists(&t.home().join("buckets/b/x.txt")),
+        "put waits for the lock"
+    );
+    tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(putter.join().unwrap().status.success());
+
+    // Large content replaced repeatedly while this process reads it: every read is wholly old or new.
+    let a = "a".repeat(300_000);
+    let b = "b".repeat(300_000);
+    put(&t, "b/big.txt", &a);
+    let home = t.home();
+    let (a2, b2) = (a.clone(), b.clone());
+    let writer = std::thread::spawn(move || {
+        for i in 0..12 {
+            let mut c = Command::new(BIN)
+                .args(["bucket", "put", "b/big.txt"])
+                .env("SITEFILE_HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut si = c.stdin.take().unwrap();
+            let _ = si.write_all(if i % 2 == 1 {
+                a2.as_bytes()
+            } else {
+                b2.as_bytes()
+            });
+            drop(si);
+            let _ = c.wait();
+        }
+    });
+    let file = t.home().join("buckets/b/big.txt");
+    for _ in 0..300 {
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text == a || text == b, "a reader saw a mix");
+    }
+    writer.join().unwrap();
+    assert_eq!(
+        fs::read_dir(t.home().join("buckets/.tmp")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn buckets_are_left_alone_by_the_image_commands() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "keep me");
+    assert_eq!(run(&t, &["bucket", "snapshot", "b", "-t", "b:1"]).code, 0);
+    assert_eq!(run(&t, &["rmi", "b:1"]).code, 0);
+    assert_eq!(run(&t, &["image", "prune"]).code, 0);
+    assert_eq!(run(&t, &["cache", "prune", "--max-size", "1B"]).code, 0);
+    assert_eq!(on_disk(&t, "b"), files(&[("/index.html", "keep me")]));
+    assert_eq!(run(&t, &["images", "-q"]).stdout, "");
+    // cache du reports the buckets (the file and its metadata) and never offers them for eviction.
+    let du: serde_json::Value =
+        serde_json::from_str(&run(&t, &["cache", "du", "--json"]).stdout).unwrap();
+    let row = du["caches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "buckets")
+        .unwrap();
+    assert_eq!(
+        (row["items"].as_u64(), row["evictable"].as_u64()),
+        (Some(2), Some(0))
+    );
+    assert!(row["bytes"].as_u64().unwrap() >= 7);
+}

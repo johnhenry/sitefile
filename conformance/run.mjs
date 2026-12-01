@@ -92,6 +92,7 @@ function cases() {
   const ex = (name, extra = {}) => ({ name: `example/${name}${extra.suffix ?? ''}`, context: path.join(root, 'examples', name), args: [], ...extra });
   const list = [
     ex('hello'),
+    ex('buckets'),
     ex('hello', { suffix: ':build-arg', args: ['--build-arg', 'TITLE=Tom & <Jerry>'] }),
     ex('inline'),
     ex('multistage'),
@@ -176,13 +177,16 @@ async function caseDirs() {
   return out;
 }
 
-function run(cmd, argv, env, cwd = root) {
+function run(cmd, argv, env, cwd = root, stdin = undefined) {
   return new Promise((resolve) => {
     const start = process.hrtime.bigint();
-    execFile(cmd[0], [...cmd.slice(1), ...argv], { cwd, env: { ...process.env, ...env }, maxBuffer: 64 << 20 }, (err, stdout, stderr) => {
+    const child = execFile(cmd[0], [...cmd.slice(1), ...argv], { cwd, env: { ...process.env, ...env }, maxBuffer: 64 << 20 }, (err, stdout, stderr) => {
       const ms = Number(process.hrtime.bigint() - start) / 1e6;
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr, ms, spawnError: err && typeof err.code === 'string' ? err.message : undefined });
     });
+    // A step may feed the command's standard input (conformance/network.mjs, `stdin`).
+    child.stdin.on('error', () => undefined);
+    child.stdin.end(stdin ?? '');
   });
 }
 

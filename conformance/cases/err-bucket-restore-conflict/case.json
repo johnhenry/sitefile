@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "create", "b"], { "args": ["bucket", "put", "b/index.html"], "stdin": "one" }, ["bucket", "snapshot", "b", "-t", "s:1"], { "args": ["bucket", "put", "b/index.html"], "stdin": "two" }, ["bucket", "restore", "s:1", "b"]] }

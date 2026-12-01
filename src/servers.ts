@@ -14,6 +14,7 @@ import { LocalContext } from './resources/local.js';
 import { DEFAULT_ARCHIVE_LIMITS, type ArchiveLimits } from './resources/types.js';
 import { Store } from './store.js';
 import { Tree } from './tree.js';
+import { bucketLabel, Buckets, scanDirectory } from './bucket.js';
 import type { CachePreview } from './server.js';
 import type { AuthEntry } from './serve-auth.js';
 
@@ -53,7 +54,9 @@ export interface ServerState {
     | { readonly kind: 'image'; readonly imageId: string }
     | { readonly kind: 'dir'; readonly path: string }
     /** zip, tar, tar.gz/tgz, a Web Bundle or an OCI image archive; read again on every start, as a directory is. */
-    | { readonly kind: 'archive'; readonly path: string };
+    | { readonly kind: 'archive'; readonly path: string }
+    /** A bucket of the store (and a directory of it), read by name; the server follows its changes. */
+    | { readonly kind: 'bucket'; readonly name: string; readonly prefix?: string };
   readonly spa: boolean;
   /** `--spa-exclude`: request paths that never fall back (absent: none). */
   readonly spaExclude?: readonly string[];
@@ -436,6 +439,8 @@ export async function loadServedTree(store: Store, source: ServerState['source']
       return loadDirectoryTree(source.path, options);
     case 'archive':
       return loadArchiveTree(source.path, DEFAULT_ARCHIVE_LIMITS, options);
+    case 'bucket':
+      return served(await Buckets.open(store).loadTree(source.name, source.prefix === undefined ? [] : source.prefix.split('/')), bucketLabel(source.name, source.prefix), options);
   }
 }
 
@@ -482,6 +487,19 @@ export async function servedLastModified(store: Store, source: ServerState['sour
         }
       };
       await walk(source.path);
+      return newest;
+    }
+    case 'bucket': {
+      const b = Buckets.open(store);
+      const prefix = source.prefix === undefined ? [] : source.prefix.split('/');
+      const dir = await b.resolveDirectory(source.name, prefix).catch(() => undefined);
+      if (dir === undefined) return undefined;
+      let newest: number | undefined;
+      for (const f of await scanDirectory(dir, bucketLabel(source.name), prefix, false).catch(() => [])) {
+        if (f.path.split('/').some((seg) => seg.startsWith('.') && seg !== '.well-known')) continue;
+        const st = await fs.lstat(path.join(dir, ...f.path.slice(1).split('/'))).catch(() => undefined);
+        if (st?.isFile()) newest = Math.max(newest ?? 0, secs(st.mtimeMs));
+      }
       return newest;
     }
   }

@@ -24,6 +24,7 @@
 //! grace period and fail. When the starting process exits first (the CLI),
 //! the worker is re-parented and keeps running.
 
+use crate::bucket::{bucket_label, parse_bucket_source, scan_directory, Buckets};
 use crate::digest::sha256;
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::export::exporter::random_hex;
@@ -61,6 +62,12 @@ pub enum ServerSource {
     /// image archive (`.oci.tar`). Read again on every start, as a directory is.
     Archive {
         path: String,
+    },
+    /// A bucket of the store (and a directory of it), read by name; the server follows its changes.
+    Bucket {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<String>,
     },
 }
 
@@ -951,7 +958,19 @@ pub fn load_served_tree_with(
         ServerSource::Archive { path } => {
             load_archive_tree_opts(Path::new(path), &DEFAULT_ARCHIVE_LIMITS, options)
         }
+        ServerSource::Bucket { name, prefix } => {
+            let segs = bucket_prefix_segments(prefix.as_deref());
+            let tree = Buckets::open(store).load_tree(name, &segs)?;
+            served(tree, &bucket_label(name, prefix.as_deref()), options)
+        }
     }
+}
+
+/// The segments of a bucket source's prefix (`docs/en`), none for the whole bucket.
+pub fn bucket_prefix_segments(prefix: Option<&str>) -> Vec<String> {
+    prefix
+        .map(|p| p.split('/').map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// When a server's files last changed, in Unix seconds (`Last-Modified`): for an image, when it
@@ -999,6 +1018,31 @@ pub fn served_last_modified(store: &Store, source: &ServerSource) -> Option<i64>
         ServerSource::Dir { path } => {
             let mut newest = None;
             walk(Path::new(path), &mut newest);
+            newest
+        }
+        ServerSource::Bucket { name, prefix } => {
+            let segs = bucket_prefix_segments(prefix.as_deref());
+            let dir = Buckets::open(store).resolve_directory(name, &segs).ok()?;
+            let mut newest = None;
+            let files =
+                scan_directory(&dir, &format!("bucket:{name}"), &segs, false).unwrap_or_default();
+            for f in files {
+                if f.path
+                    .split('/')
+                    .any(|s| s.starts_with('.') && s != ".well-known")
+                {
+                    continue;
+                }
+                let p = f.path[1..].split('/').fold(dir.clone(), |a, s| a.join(s));
+                if let Some(t) = fs::symlink_metadata(&p)
+                    .ok()
+                    .filter(|m| m.is_file())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(secs)
+                {
+                    newest = Some(newest.map_or(t, |n: i64| n.max(t)));
+                }
+            }
             newest
         }
     }
@@ -1101,6 +1145,14 @@ pub fn is_regular_file(p: &str) -> bool {
 /// write `./name`. Whether a file is an archive is checked when it is loaded
 /// ([`load_served_tree`]).
 pub fn resolve_source(store: &Store, arg: &str) -> Result<(String, ServerSource)> {
+    if let Some((name, prefix)) = parse_bucket_source(arg)? {
+        Buckets::open(store)
+            .resolve_directory(&name, &bucket_prefix_segments(prefix.as_deref()))?;
+        return Ok((
+            bucket_label(&name, prefix.as_deref()),
+            ServerSource::Bucket { name, prefix },
+        ));
+    }
     if looks_like_dir(arg) {
         let dir = crate::export::exporter::resolve_path(Path::new(arg));
         if is_regular_file(&dir.display().to_string()) {

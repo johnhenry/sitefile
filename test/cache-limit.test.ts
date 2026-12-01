@@ -155,7 +155,7 @@ test('CLI: SITEFILE_CACHE_MAX evicts after a build, cache du reports, bad values
   assert.equal(du.code, 0, du.stderr);
   const j = JSON.parse(du.stdout) as { limit: number; evictable: number; caches: Array<{ name: string; items: number }> };
   assert.equal(j.limit, 3072);
-  assert.equal(j.caches.map((x) => x.name).join(), 'transform,wasm,store,servers');
+  assert.equal(j.caches.map((x) => x.name).join(), 'transform,wasm,store,servers,buckets');
   assert.equal(j.caches[0]?.items, 2);
   const text = await runCli(home, ['cache', 'ls'], ctx, { SITEFILE_CACHE_MAX: '3K' });
   assert.match(text.stdout, /^CACHE +ITEMS +SIZE +EVICTABLE +PATH\ntransform +2 /);

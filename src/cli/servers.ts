@@ -16,6 +16,8 @@ import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry }
 import type { Plan } from '../planner.js';
 import { Store } from '../store.js';
 import { Tree } from '../tree.js';
+import { bucketLabel, Buckets, parseBucketSource } from '../bucket.js';
+import { followBucket } from '../bucket-follow.js';
 import { transformCacheDir } from './cache.js';
 import { requireArgs, str, strs, table, usage, usageError, type Command, type ParsedValues } from './common.js';
 import { watchMemo } from '../memo.js';
@@ -126,6 +128,12 @@ export async function archiveSource(arg: string): Promise<{ label: string; sourc
  * archive file by that name (`site.zip`). Whether a file is an archive is checked when it is loaded.
  */
 export async function resolveSource(store: Store, arg: string): Promise<{ label: string; source: ServerState['source'] }> {
+  const bucket = parseBucketSource(arg);
+  if (bucket) {
+    const buckets = Buckets.open(store);
+    await buckets.resolveDirectory(bucket.name, bucket.prefix === undefined ? [] : bucket.prefix.split('/'));
+    return { label: bucketLabel(bucket.name, bucket.prefix), source: { kind: 'bucket', name: bucket.name, ...(bucket.prefix !== undefined ? { prefix: bucket.prefix } : {}) } };
+  }
   if (/^(\.\.?|~.*|\.\.?\/.*|\/.*|.*\/)$/.test(arg)) {
     const dir = path.resolve(arg);
     if (await isFile(dir)) return archiveSource(arg);
@@ -177,10 +185,10 @@ async function startDetached(reg: ServerRegistry, state: ServerState): Promise<S
 
 const run: Command = {
   name: 'serve',
-  summary: 'serve an image, directory or archive file over HTTP',
-  usage: 'serve [--name n] [-p [host:]port] [-d] [--spa] <ref|id|./dir|file>  |  serve [-d] --watch [options] [context]',
+  summary: 'serve an image, directory, archive file or bucket over HTTP',
+  usage: 'serve [--name n] [-p [host:]port] [-d] [--spa] <ref|id|./dir|file|bucket:name[/prefix]>  |  serve [-d] --watch [options] [context]',
   description:
-    'Serve an image from the local store, a directory (paths starting with ./, ../ or /), or an archive file over HTTP:\nzip, tar, tar.gz, wbn, or an OCI archive as build -o x.oci.tar and save write it (the format is read from the\nbytes). A directory or archive is a snapshot read at start. GET and HEAD only; no directory listings.\nBinds 127.0.0.1 on a free port unless -p is given;\n0.0.0.0 is bound only when you pass it explicitly. Foreground by default (Ctrl-C stops it); -d detaches and\nrecords the server for servers, server stop, rm, logs and restart.\n\nWith --watch the argument is a build context (default .): its Sitefile is built in memory and served, rebuilt\nwhen the context, the Sitefile or a --build-arg-file changes, and open pages reload after each good rebuild\n(page loads get a small script, /__sitefile/reload.js). A failed rebuild keeps serving the last\ngood build. Nothing is written to the context except Sitefile.lock. A directory with no Sitefile (and no -f,\n--target or --build-arg*) is served as it is and re-read on change. When only stylesheets changed, pages\nswap them in place. With -d the detached server does the same (a build context or a plain directory) and keeps\nthe build and page options in its record; pages left open across server restart reload once it is back.',
+    'Serve an image from the local store, a directory (paths starting with ./, ../ or /), or an archive file over HTTP:\nzip, tar, tar.gz, wbn, or an OCI archive as build -o x.oci.tar and save write it (the format is read from the\nbytes). A directory or archive is a snapshot read at start. A bucket (bucket:<name>[/prefix], see "sitefile bucket --help") is followed: a request made after its files change sees the new ones. GET and HEAD only; no directory listings.\nBinds 127.0.0.1 on a free port unless -p is given;\n0.0.0.0 is bound only when you pass it explicitly. Foreground by default (Ctrl-C stops it); -d detaches and\nrecords the server for servers, server stop, rm, logs and restart.\n\nWith --watch the argument is a build context (default .): its Sitefile is built in memory and served, rebuilt\nwhen the context, the Sitefile or a --build-arg-file changes, and open pages reload after each good rebuild\n(page loads get a small script, /__sitefile/reload.js). A failed rebuild keeps serving the last\ngood build. Nothing is written to the context except Sitefile.lock. A directory with no Sitefile (and no -f,\n--target or --build-arg*) is served as it is and re-read on change. When only stylesheets changed, pages\nswap them in place. With -d the detached server does the same (a build context or a plain directory) and keeps\nthe build and page options in its record; pages left open across server restart reload once it is back.',
   flags: [
     '--name <n>        name for the server (-d only; default site-<6 hex>)',
     '-p, --publish <[host:]port>  address to bind (default 127.0.0.1, a free port)',
@@ -314,13 +322,19 @@ const run: Command = {
   },
   async run(v, pos) {
     if (v['respond-stdin']) refuseWithRespondStdin(v);
+    // A bucket is followed on its own; `--watch` on one only adds live reload, as `--reload` does.
+    if (v.watch && pos[0]?.startsWith('bucket:')) {
+      for (const f of WATCH_ONLY) if (v[f] !== undefined && v[f] !== false) usage(`--${f} does not apply to a bucket: the server follows it on its own (--watch only turns on live reload, like --reload)`);
+      v.watch = false;
+      v.reload ??= '';
+    }
     if (v.watch && !v.detach) return serveWatch(v, pos);
     // `-d --watch`: a plain directory re-read on change, or a build context built and rebuilt on change,
     // by the detached worker (with live reload).
     const watchDetached = !!v.watch;
     if (!watchDetached) for (const f of WATCH_ONLY) if (v[f] !== undefined) usage(`--${f} needs --watch`);
     if (watchDetached) requireArgs(pos, 0, 1, 'a directory');
-    else requireArgs(pos, 1, 1, 'an image reference, ./directory or archive file');
+    else requireArgs(pos, 1, 1, 'an image reference, ./directory, archive file or bucket:name');
     const pollMs = watchDetached ? pollOption(!!v.poll, str(v['poll-interval'])) : undefined;
     const sync = watchDetached ? syncOf(v) : undefined;
     // `--reload` without --watch: the live-reload script and stream, so pages reload after a restart.
@@ -356,7 +370,7 @@ const run: Command = {
       const { tree, content, close } = await loadServedSite(store, source, { keepOsMetadata, warn });
       if (profile?.siteFiles !== false) checkSiteFiles(tree, strictSiteFiles, warn, content);
       warnSpaFallback(tree, spa.spaFallback, warn);
-      const modified = await servedLastModified(store, source);
+      let modified = await servedLastModified(store, source);
       let current = tree;
       const proxy = proxyOption(v);
       const live = reload !== undefined ? new LiveReload({ reload }) : undefined;
@@ -370,9 +384,25 @@ const run: Command = {
       const addr = await listen(server, bind.host, bind.port);
       if (logging.logFormat === 'json') process.stdout.write(`${startedLogLine(new Date().toISOString(), label, tree.size, siteUrl(addr.host, addr.port, base, tls.scheme))}\n`);
       else process.stdout.write(`Serving ${label} (${tree.size} files) at ${siteUrl(addr.host, addr.port, base, tls.scheme)}  (Ctrl-C to stop)\n${networkLines(addr.host, addr.port, base, tls.scheme)}${throttleLine(throttle?.spec)}`);
+      const unfollow =
+        source.kind === 'bucket'
+          ? followBucket(store, source, {
+              reload: async () => {
+                const next = await loadServedSite(store, source, { keepOsMetadata, warn });
+                if (next.tree.digest() === current.digest()) return;
+                if (profile?.siteFiles !== false) checkSiteFiles(next.tree, strictSiteFiles, warn, next.content);
+                const event = live ? (reloadEventFor(current, next.tree, true, false) ?? OK_EVENT) : undefined;
+                current = next.tree;
+                modified = await servedLastModified(store, source);
+                if (event !== undefined) live?.send(event);
+                process.stdout.write(`Re-read ${label} (${current.size} files)\n`);
+              },
+              onError: (e) => warn(`${label}: ${e instanceof SitefileError ? `error[${e.code}]: ${e.message}` : (e as Error).message}; serving the last good copy`),
+            })
+          : undefined;
       const quit = await terminal(v, addr, base, tls.scheme, warn, async () => {
         if (source.kind !== 'dir') {
-          process.stdout.write(`Nothing to re-read: ${label} is ${source.kind === 'image' ? 'an image' : 'an archive file'}; start serve again to read it again\n`);
+          process.stdout.write(`Nothing to re-read: ${label} is ${source.kind === 'image' ? 'an image' : source.kind === 'bucket' ? 'a bucket, followed on its own' : 'an archive file'}; ${source.kind === 'bucket' ? 'changes are picked up within a second' : 'start serve again to read it again'}\n`);
           return;
         }
         const next = await loadServedSite(store, source, { keepOsMetadata, warn });
@@ -386,6 +416,7 @@ const run: Command = {
       const why = await Promise.race([waitForSignal(), quit.promise.then(() => 'quit'), ...(timer ? [timer] : [])]);
       if (why === 'stop-after') process.stdout.write(`Stopping: --stop-after ${stop!.text} reached\n`);
       quit.stop();
+      unfollow?.();
       await closeServer(server);
       close();
       return 0;
