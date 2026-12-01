@@ -51,6 +51,7 @@ pub mod bucket;
 pub mod cache_limit;
 pub mod canonical;
 pub mod checklinks;
+pub mod compose_file;
 pub mod csp;
 pub mod export;
 pub mod export_for;

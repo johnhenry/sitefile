@@ -1,0 +1,8 @@
+services:
+  docs:
+    volumes: ["./docs:/site"]
+    depends_on: [app]
+  app:
+    image: nginx
+    depends_on:
+      docs: {}

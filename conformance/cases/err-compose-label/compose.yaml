@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site"]
+    labels:
+      dev.sitefile.serve.cors: "true"

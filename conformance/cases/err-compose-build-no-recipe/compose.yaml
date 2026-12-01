@@ -1,0 +1,8 @@
+services:
+  docs:
+    build:
+      context: ./docs
+      args:
+        - "1BAD"
+    labels:
+      dev.sitefile.site: "true"

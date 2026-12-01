@@ -1,0 +1,12 @@
+services:
+  db:
+    image: postgres:16
+  cache:
+    image: redis:7
+    labels:
+      dev.sitefile.site: "false"
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+  odd: {}

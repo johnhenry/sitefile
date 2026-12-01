@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site"]
+  gone:
+    volumes: ["./gone:/site"]

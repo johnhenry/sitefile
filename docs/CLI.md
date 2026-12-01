@@ -2015,13 +2015,16 @@ Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to ch
 ### Several servers: `up`, `down`, `ps`
 
 ```
-sitefile up   [-f sitefile.servers.yaml] [--time secs]
-sitefile down [-f sitefile.servers.yaml] [--time secs]
-sitefile ps   [-f sitefile.servers.yaml] [--json]
+sitefile up   [-f file] [--profile name] [--strict] [--export compose] [--time secs]
+sitefile down [-f file] [--time secs]
+sitefile ps   [-f file] [--json]
 ```
 
 A **servers file** describes several detached servers, like a Compose file. Without `-f`, the first of
-`sitefile.servers.yaml`, `sitefile.servers.yml` and `sitefile.servers.json` in the current directory is used.
+`sitefile.servers.yaml`, `sitefile.servers.yml` and `sitefile.servers.json` in the current directory is used,
+and when there is none, the first of `compose.yaml`, `compose.yml`, `docker-compose.yaml` and
+`docker-compose.yml` ([a Compose file](#a-compose-file)). Which of the two a file is comes from its content
+(a `services` key and no `servers` key is a Compose file), not from its name.
 
 ```yaml
 servers:
@@ -2064,3 +2067,87 @@ servers:
   `[{"name", "site", "url", "status", "id", "listed"}]`.
 - Not yet: watch-mode servers (`serve -d --watch` watches a directory or builds a context, but a servers file cannot ask for it), and parked folders
   (`<name>.localhost` for every subfolder, which needs host-name routing). See johnhenry/sitefile#223.
+
+#### A Compose file
+
+`up`, `down` and `ps` also read a Compose file: the subset of Compose that means something for a site
+(johnhenry/sitefile#344). One file can describe a project that has both sites and containers; sitefile brings
+up the sites and says which services it left.
+
+```yaml
+services:
+  docs:
+    image: docs:1                         # a site image from the local store
+    ports: ["8081:80"]                    # the server's port: 127.0.0.1:8081
+    labels:
+      dev.sitefile.serve.spa: "true"      # as serve --spa
+  app:
+    build: ./app                          # a context with a Sitefile: built, served, rebuilt on change
+    depends_on: [docs]                    # started after docs
+  notes:
+    image: nginx                          # what a container engine would run; sitefile serves the folder
+    volumes: ["./notes:/usr/share/nginx/html:ro"]
+    labels:
+      dev.sitefile.site: "true"
+  db:
+    image: postgres:16                    # not a site: left for a container engine
+```
+
+```
+$ sitefile up -f compose.yaml
+Started docs (3f2a…) serving docs:1 at http://127.0.0.1:8081/
+Started app (9c41…) serving /work/app at http://127.0.0.1:52144/
+Started notes (b07e…) serving /work/notes at http://127.0.0.1:52145/
+Left for a container engine: db (image postgres:16)
+```
+
+| Compose | Meaning here |
+| --- | --- |
+| `services.<name>` | the server's name (as `serve -d --name`; the same rules as in a servers file) |
+| `image` | the image to serve, from the local store. `up` does not pull: `sitefile pull` it first |
+| `build` | a context with a recipe, as a path or `{ context, dockerfile, target, args }` (`dockerfile` is the recipe file, relative to the context; `args` are build args, a mapping or a list of `NAME=value`, a bare `NAME` or a null value taken from the environment). The server is the one `serve -d --watch <context>` starts: built in memory, rebuilt when the context changes, with live reload. Nothing is stored or tagged |
+| `ports` | one entry, `[host:][published:]target` or `{ published, host_ip }`. The server listens on `published` on `host`, by default `127.0.0.1` (Compose's default is every interface; write `0.0.0.0:8081:80` for that). A target alone (`"80"`, `80`) or an empty published port means a free port. The target port means nothing for a site. Ranges, `/udp` and more than one entry are `E_DATA` |
+| `volumes` | one bind mount of a folder (or archive file), `./folder:/path[:ro]` or `{ type: bind, source: ./folder, target }`: the folder is what is served, relative to the Compose file, and the path inside the container means nothing. Named and anonymous volumes and more than one entry are `E_DATA` on a site |
+| `labels` | a mapping or a list of `name=value`. `dev.sitefile.site`, and the serve options below; other labels are not read (a host application can read them from the same file); another name under `dev.sitefile.` is `E_DATA` |
+| `profiles` | a service with profiles is started only when one is active: `up --profile <name>` (repeatable; `*` for all) or `COMPOSE_PROFILES=a,b` |
+| `depends_on` | a list or a mapping of services of the file (anything else is `E_DATA`, and so is a cycle): a site starts after the sites it depends on, and is not started when one of them failed to start. A dependency that is not a site, or not selected, is skipped |
+
+The source of a site is its folder under `volumes` when it has one, else its `build`, else its `image`.
+
+Labels, with the prefix of the image annotations (`dev.sitefile.*`):
+
+| Label | Values | As |
+| --- | --- | --- |
+| `dev.sitefile.site` | `true`, `false` | whether the service is a site (below) |
+| `dev.sitefile.serve.spa` | `true`, `false` | `serve --spa` |
+| `dev.sitefile.serve.isolate` | `true` or `require-corp`, `credentialless`, `false` | `serve --isolate [--coep …]` |
+| `dev.sitefile.serve.reload` | `true` or `morph`, `full`, `false` | `serve --reload […]` |
+
+- **Which services are sites.** The `dev.sitefile.site` label decides when it is there. Without it, a service
+  is a site when its `image` is a site image of the local store (its manifest has the site layer the
+  `dev.sitefile.*` annotations describe; nothing is pulled to find out), when its `build` context holds a
+  recipe (and `build.dockerfile` names no other file), or when it has neither `image` nor `build` and lists a
+  volume. So an image that is not in the store yet needs the label to count, and `image: nginx` with a folder
+  mounted needs it too.
+- **Everything else is left for a container engine.** `up` prints one line after the servers,
+  `Left for a container engine: db (image postgres:16), worker (build ./worker)`, and exits 0; a file with no
+  site at all prints only that line. Such a service is read no further than its name, labels, profiles and
+  dependencies, so its ports and volumes can be anything. `up --strict` makes it an error before anything
+  starts: `error[E_DATA]: compose.yaml: --strict: not a site: db (image postgres:16)`. `ps` lists these
+  services too, with the status `left for a container engine`.
+- **Keys that are not read are reported once, by name**, on standard error by `up` and `ps`:
+  `warning: compose.yaml: ignored (no meaning for a site): restart, environment, build.cache_from`. That covers
+  the keys of site services and unknown top-level keys. `name`, `version`, the top-level `volumes`,
+  `networks`, `configs` and `secrets`, and `x-` extension fields are not reported.
+- Errors are `E_DATA` naming the file and the service, and nothing starts. Idempotence, `down`, `ps` and the
+  project are as for a servers file; a changed label, port or build argument replaces the server. `down`
+  removes every server the file started, whatever its profile.
+- `sitefile up --export compose [-f sitefile.servers.yaml]` prints the servers file as a Compose file and
+  starts nothing. A path becomes a folder under `volumes` (mounted read-only at `/site`), anything else an
+  `image`; `publish` becomes one `ports` entry; every service carries `dev.sitefile.site: "true"`, and `spa`
+  its label. Paths stay relative, so save the output next to the servers file. `up` reads the result back as
+  the same servers. It has no `image` for a folder, which `docker compose` requires. A `source: bucket:<name>`
+  is written as an `image`, which a Compose file does not serve (below).
+- Not read: anchors, aliases and `<<` merge keys (the YAML reader has none; such a file is `E_DATA` naming
+  the line), variable interpolation (`${VAR}`), `include`, `extends`, `env_file`, and service names on the
+  command line. A bucket as a volume source is left for a follow-up.

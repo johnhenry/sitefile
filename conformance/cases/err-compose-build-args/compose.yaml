@@ -1,0 +1,9 @@
+services:
+  docs:
+    build:
+      context: ./docs
+      dockerfile: recipe.txt
+      args:
+        - "1BAD"
+    labels:
+      dev.sitefile.site: "true"

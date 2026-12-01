@@ -1,0 +1,5 @@
+services:
+  docs:
+    image: docs:1
+    labels:
+      dev.sitefile.site: "true"

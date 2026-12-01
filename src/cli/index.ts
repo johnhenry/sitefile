@@ -91,7 +91,7 @@ Serving sites (detached servers are tracked by name):
   sitefile serve --watch [-p [host:]port] [ctx]    build in memory, serve, rebuild + live reload
   sitefile servers [-a] [--json]                   list servers (alias: server ls)
   sitefile server stop|rm [-f]|restart|logs [-f] <name|id>
-  sitefile up [-f sitefile.servers.yaml]           start every server of a servers file (detached, idempotent)
+  sitefile up [-f file]                            start every server of a servers file or Compose file (detached, idempotent)
   sitefile down [-f file]                          stop and remove the servers it started
   sitefile ps [-f file] [--json]                   list them: running, exited or not created
 

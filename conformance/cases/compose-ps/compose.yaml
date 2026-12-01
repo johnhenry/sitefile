@@ -1,0 +1,50 @@
+# sitefile up/down/ps on a Compose file (issue #344)
+name: demo
+x-defaults:
+  note: extension fields are not read
+services:
+  docs:
+    restart: unless-stopped
+    image: theme:1
+    ports:
+      - "127.0.0.1:0:80"
+    labels:
+      dev.sitefile.serve.isolate: "credentialless"
+    depends_on:
+      - app
+  app:
+    volumes:
+      - ./app:/usr/share/nginx/html:ro
+    labels:
+      - dev.sitefile.serve.spa=true
+      - com.example.team=web
+  built:
+    build:
+      context: ./theme
+      cache_from:
+        - theme:cache
+    depends_on:
+      docs:
+        condition: service_started
+  extra:
+    volumes:
+      - type: bind
+        source: ./docs
+        target: /site
+    profiles: [extra]
+  nginx:
+    image: nginx:1.27
+    volumes:
+      - ./docs:/usr/share/nginx/html:ro
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: example
+    ports: ["5432:5432", "5433:5433"]
+    volumes:
+      - dbdata:/var/lib/postgresql/data
+  worker:
+    build: ./docs
+    depends_on: [db]
+volumes:
+  dbdata: {}
