@@ -546,8 +546,16 @@ pub static CRASH: Mutex<Option<fn(&str) -> bool>> = Mutex::new(None);
 #[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub const SWAP_CRASH: &str = "simulated crash (test seam)";
+
+/// Whether `e` is what the crash seam returns (never, without the feature: the shipped binary holds no such string).
+#[cfg(feature = "test-seams")]
+fn is_crash(e: &SitefileError) -> bool {
+    e.detail == SWAP_CRASH
+}
 #[cfg(not(feature = "test-seams"))]
-const SWAP_CRASH: &str = "simulated crash (test seam)";
+fn is_crash(_e: &SitefileError) -> bool {
+    false
+}
 
 #[cfg(feature = "test-seams")]
 fn crash_point(point: &str) -> Result<()> {
@@ -1231,7 +1239,7 @@ impl Buckets {
                 )
             };
             if let Err(e) = fsync_dir(&self.root).and_then(|()| crash_point("rm-displaced")) {
-                if e.detail == SWAP_CRASH {
+                if is_crash(&e) {
                     return Err(e);
                 }
                 return Err(left("the removal may not be durable yet (the parent directory could not be flushed)".to_string(), e));
@@ -1795,7 +1803,7 @@ impl Buckets {
             Ok(())
         })();
         // A flush or a rename that failed before the new tree was in place leaves the bucket as it was.
-        let crashed = r.as_ref().is_err_and(|e| e.detail == SWAP_CRASH);
+        let crashed = r.as_ref().is_err_and(is_crash);
         let mut r = r;
         if r.is_err() && !crashed && journaled && !placed {
             if displaced && lstat_opt(dir)?.is_none() {
