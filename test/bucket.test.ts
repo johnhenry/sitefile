@@ -1003,6 +1003,7 @@ test('a file that vanishes while the bucket is read is looked at again, and a fo
     },
     onError: (e) => errors.push(e),
   });
+  for (let i = 0; i < 100 && calls < 1; i++) await new Promise((ok) => setTimeout(ok, 20)); // the first look has been made
   await fs.writeFile(path.join(home, 'buckets', 'b', 'a'), 'changed'); // a change: the second call, which fails
   for (let i = 0; i < 100 && calls < 3; i++) await new Promise((ok) => setTimeout(ok, 30));
   stop();

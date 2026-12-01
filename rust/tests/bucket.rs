@@ -1470,9 +1470,10 @@ fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
             &[("SITEFILE_TEST_CRASH", point)],
         );
         assert_eq!(crashed.code, 86, "{point}: {}", crashed.stderr);
+        // (Windows cannot open a directory to set its time.)
         for d in [".tmp", ".staging", ".swap"] {
             if let Ok(rd) = fs::read_dir(t.home().join("buckets").join(d)) {
-                for e in rd.flatten() {
+                for e in rd.flatten().filter(|_| cfg!(unix)) {
                     set_mtime_old(&e.path());
                 }
             }
@@ -1913,8 +1914,14 @@ fn max_bytes_caps_serve_snapshot_and_restore() {
         .stderr,
         big
     );
+    // (Detached servers are Unix-only; the load, and so the cap, is the same in the foreground.)
     assert_eq!(
-        run(&t, &["serve", "-d", "--max-bytes", "5", "bucket:b"]).stderr,
+        run_stdin(
+            &t,
+            &["serve", "--max-bytes", "5", "bucket:b", "--respond-stdin"],
+            "[]"
+        )
+        .stderr,
         big
     );
     assert_eq!(
