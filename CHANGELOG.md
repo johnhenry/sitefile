@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #PRNUM): the
+- **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #357): the
   subset of Compose that means something for a site. `services.<name>.image` is the image to serve, `build` a
   context with a recipe (the server `serve -d --watch` starts: built in memory, rebuilt on change), `ports` the
   server's port (one entry; `127.0.0.1` unless a host is written), `volumes` a folder as the source (one bind
