@@ -1,0 +1,67 @@
+{
+  "network": true,
+  "steps": [
+    {
+      "args": [
+        "build",
+        "${CTX}",
+        "-o",
+        "${OUT}/dist",
+        "--allow-private-network"
+      ],
+      "env": {
+        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+      }
+    },
+    {
+      "args": [
+        "inspect",
+        "${CTX}",
+        "--allow-private-network"
+      ],
+      "env": {
+        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+      }
+    },
+    {
+      "args": [
+        "vendor",
+        "${CTX}",
+        "--allow-private-network"
+      ],
+      "env": {
+        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+      }
+    },
+    {
+      "args": [
+        "build",
+        "${CTX}",
+        "-o",
+        "${OUT}/dist2",
+        "--frozen-lockfile",
+        "--strict-pins",
+        "--allow-private-network"
+      ],
+      "env": {
+        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+      }
+    }
+  ],
+  "outputs": [
+    [
+      "dist",
+      "tree"
+    ],
+    [
+      "dist2",
+      "tree"
+    ],
+    [
+      "ctx:vendor/sitefile",
+      "tree"
+    ]
+  ],
+  "stdout": true,
+  "lock": true
+}
