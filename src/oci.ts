@@ -76,6 +76,11 @@ export interface OciOptions {
    * The base's blobs must already be in the store (see base-image.ts).
    */
   readonly base?: BaseImage | undefined;
+  /**
+   * The base per platform for a multi-platform build ({@link buildOciIndex}): each platform's manifest
+   * builds on its own entry; a platform with no entry uses `base`.
+   */
+  readonly bases?: ReadonlyMap<string, BaseImage> | undefined;
   /** Site layer encoding: gzip (default, `tar+gzip`) or none (plain `tar`). Base layers are kept as they are. */
   readonly compression?: OciCompression | undefined;
   /**
@@ -145,6 +150,20 @@ export function parsePlatform(p: string | undefined): { os: string; arch: string
   return { os: m[1] as string, arch: m[2] as string };
 }
 
+/**
+ * `--platform` as a list: `os/arch[,os/arch...]`, each element checked like {@link parsePlatform}, duplicates
+ * dropped, sorted (so the order on the command line never changes the image). Nothing given: an empty list.
+ * One platform is the image it has always been; two or more make an image index ({@link buildOciIndex}).
+ */
+export function parsePlatforms(p: string | undefined): string[] {
+  if (p === undefined) return [];
+  const list = p.split(',').map((x) => {
+    const { os, arch } = parsePlatform(x);
+    return `${os}/${arch}`;
+  });
+  return [...new Set(list)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /** Validate an in-image root path (absolute, no `..`); returns the normalized form. */
 export function normalizeOciRoot(raw: string | undefined): string {
   return normalizeVirtual(raw ?? DEFAULT_OCI_ROOT, undefined, 'OCI root').path;
@@ -154,10 +173,16 @@ function isoOf(epoch: number | undefined): string {
   return epoch === undefined ? EPOCH_ISO : new Date(epoch * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-/** Build the single-layer image for `tree` (the site's files, rooted at `/`). */
-export function buildOciImage(tree: Tree, options: OciOptions = {}): OciImage {
+/** The site's layers (see {@link buildSiteLayers}): the same bytes whatever the platform. */
+interface SiteLayers {
+  readonly root: string;
+  readonly uncompressed: boolean;
+  readonly n: number;
+  readonly layers: ReadonlyArray<{ readonly bytes: Uint8Array; readonly diffId: string; readonly digest: string }>;
+}
+
+function buildSiteLayers(tree: Tree, options: OciOptions): SiteLayers {
   const root = normalizeOciRoot(options.root);
-  const { os, arch } = parsePlatform(options.platform);
   const segs = root === '/' ? [] : root.slice(1).split('/');
   const dirs = segs.map((_, i) => segs.slice(0, i + 1).join('/'));
   const uncompressed = options.compression === 'none';
@@ -166,12 +191,23 @@ export function buildOciImage(tree: Tree, options: OciOptions = {}): OciImage {
   // Every layer carries the root's parent directories; with one layer this is the image it always was.
   const parts: Array<Array<[string, FileNode]>> = Array.from({ length: n }, () => []);
   for (const [p, f] of tree.entries()) parts[layerOf(p, n)]!.push([p, f]);
-  const site = parts.map((files) => {
+  const layers = parts.map((files) => {
     const tar = writeTar(Tree.fromFiles(Tree.fromFiles(files).mountedAt(root)), { epoch: options.epoch ?? 0, dirs });
     const bytes = uncompressed ? tar : gzipTar(tar);
     const diffId = sha256(tar);
     return { bytes, diffId, digest: uncompressed ? diffId : sha256(bytes) };
   });
+  return { root, uncompressed, n, layers };
+}
+
+/** Build the single-layer image for `tree` (the site's files, rooted at `/`). */
+export function buildOciImage(tree: Tree, options: OciOptions = {}, prebuilt?: SiteLayers): OciImage {
+  if (!prebuilt) normalizeOciRoot(options.root); // errors come in the order they always did: root, platform, layers
+  // A list that names one platform (twice, say) is that platform; two or more are an index (buildOciIndex).
+  const platforms = parsePlatforms(options.platform);
+  if (platforms.length > 1) throw new SitefileError('E_USAGE', 'internal: buildOciImage builds one platform; use buildOciIndex');
+  const { os, arch } = parsePlatform(platforms[0]);
+  const { root, uncompressed, n, layers: site } = prebuilt ?? buildSiteLayers(tree, options);
   const { bytes: layerBytes, diffId, digest: layerDigest } = site[0]!;
   const size = tree.entries().reduce((n, [, f]) => n + f.bytes.byteLength, 0);
 
@@ -230,6 +266,65 @@ export function buildOciImage(tree: Tree, options: OciOptions = {}): OciImage {
   return { manifestBytes, manifestDigest: sha256(manifestBytes), configBytes, configDigest, layerBytes, layerDigest, diffId, root, baseLayers, ...(extraLayers ? { extraLayers } : {}) };
 }
 
+/** A multi-platform image: one image index over one manifest per platform. */
+export interface OciIndexImage {
+  readonly indexBytes: Uint8Array;
+  /** The image ID of a multi-platform image. */
+  readonly indexDigest: string;
+  /** One image per platform, in index order (sorted by `os/arch`). */
+  readonly images: ReadonlyArray<{ readonly platform: string; readonly image: OciImage }>;
+}
+
+/**
+ * Build the image for every platform in `options.platform` (`os/arch,os/arch...`, two or more): the site layers
+ * are built once and shared by every manifest, each manifest builds on that platform's base
+ * (`options.bases`, else `options.base`), and one image index lists them sorted by `os/arch`. The index is
+ * canonical JSON like every other hashed document, so the bytes are the same in both implementations.
+ */
+export function buildOciIndex(tree: Tree, options: OciOptions = {}): OciIndexImage {
+  const platforms = parsePlatforms(options.platform);
+  if (platforms.length < 2) throw new SitefileError('E_USAGE', 'internal: buildOciIndex needs two or more platforms');
+  normalizeOciRoot(options.root);
+  const site = buildSiteLayers(tree, options);
+  const images = platforms.map((platform) => ({ platform, image: buildOciImage(tree, { ...options, platform, base: options.bases?.get(platform) ?? options.base }, site) }));
+  const size = tree.entries().reduce((n, [, f]) => n + f.bytes.byteLength, 0);
+  const annotations: Record<string, string> = { [ANN.files]: String(tree.size), [ANN.size]: String(size) };
+  if (options.title) annotations[ANN.title] = options.title;
+  const indexBytes = enc.encode(
+    canonicalJson({
+      schemaVersion: 2,
+      mediaType: MEDIA.index,
+      manifests: images.map(({ platform, image }) => {
+        const { os, arch } = parsePlatform(platform);
+        return { mediaType: MEDIA.manifest, digest: image.manifestDigest, size: image.manifestBytes.byteLength, platform: { architecture: arch, os } };
+      }),
+      annotations,
+    }),
+  );
+  return { indexBytes, indexDigest: sha256(indexBytes), images };
+}
+
+export interface ParsedIndex {
+  /** The platform manifests, in index order. */
+  readonly manifests: ReadonlyArray<{ readonly digest: string; readonly size: number; readonly platform: string }>;
+  readonly annotations: Readonly<Record<string, string>>;
+}
+
+/** Read an image index (OCI) or manifest list (Docker): each child's digest, size and `os/arch[/variant]`. */
+export function parseIndex(bytes: Uint8Array): ParsedIndex {
+  const j = JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string, unknown>;
+  if (j.schemaVersion !== 2 || (j.mediaType !== undefined && j.mediaType !== MEDIA.index && j.mediaType !== MEDIA.dockerList) || !Array.isArray(j.manifests)) throw new Error('not an image index');
+  const manifests = (j.manifests as Array<Record<string, unknown>>).map((m) => {
+    if (typeof m?.digest !== 'string' || !SHA.test(m.digest) || typeof m.size !== 'number' || !Number.isSafeInteger(m.size) || m.size < 0) throw new Error('bad index entry');
+    const p = (m.platform ?? {}) as Record<string, unknown>;
+    const platform = `${String(p.os ?? '')}/${String(p.architecture ?? '')}${typeof p.variant === 'string' && p.variant !== '' ? `/${p.variant}` : ''}`;
+    return { digest: m.digest, size: m.size, platform };
+  });
+  const annotations: Record<string, string> = {};
+  for (const [k, v] of Object.entries((j.annotations ?? {}) as Record<string, unknown>)) if (typeof v === 'string') annotations[k] = v;
+  return { manifests, annotations };
+}
+
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
@@ -241,6 +336,8 @@ function normalizeLayer(d: Descriptor): Descriptor {
 }
 
 export interface IndexEntry {
+  /** The entry's media type: absent means an image manifest; an image index (multi-platform image) is {@link MEDIA.index}. */
+  readonly mediaType?: string | undefined;
   readonly digest: string;
   readonly size: number;
   readonly refName?: string | undefined;
@@ -274,7 +371,7 @@ export function encodeIndex(entries: readonly IndexEntry[]): Uint8Array {
     if (e.refName) annotations[ANN.refName] = e.refName;
     if (e.stored) annotations[ANN.stored] = e.stored;
     Object.assign(annotations, e.extra);
-    return { mediaType: MEDIA.manifest, digest: e.digest, size: e.size, artifactType: e.artifactType, ...(Object.keys(annotations).length ? { annotations } : {}) };
+    return { mediaType: e.mediaType ?? MEDIA.manifest, digest: e.digest, size: e.size, artifactType: e.artifactType, ...(Object.keys(annotations).length ? { annotations } : {}) };
   });
   return enc.encode(canonicalJson({ schemaVersion: 2, mediaType: MEDIA.index, manifests }));
 }
@@ -291,7 +388,7 @@ export function decodeIndex(bytes: Uint8Array): IndexEntry[] {
     const a = (m.annotations ?? {}) as Record<string, unknown>;
     const ref = a[ANN.refName];
     const stored = a[ANN.stored];
-    return { digest: m.digest, size: m.size, refName: typeof ref === 'string' ? ref : undefined, stored: typeof stored === 'string' ? stored : undefined };
+    return { ...(m.mediaType === MEDIA.index ? { mediaType: MEDIA.index } : {}), digest: m.digest, size: m.size, refName: typeof ref === 'string' ? ref : undefined, stored: typeof stored === 'string' ? stored : undefined };
   });
 }
 
@@ -312,16 +409,41 @@ export function layoutTree(
   baseBlobs: ReadonlyMap<string, Uint8Array> = new Map(),
   referrers: readonly Referrer[] = [],
 ): Tree {
+  const blobs = new Map<string, Uint8Array>([[img.manifestDigest, img.manifestBytes], [img.configDigest, img.configBytes], [img.layerDigest, img.layerBytes], ...(img.extraLayers ?? []), ...baseBlobs]);
+  return layoutFromBlobs(img.manifestDigest, img.manifestBytes.byteLength, undefined, blobs, refName, referrers);
+}
+
+/**
+ * The layout of a multi-platform image: index.json names the image index, and the blobs hold the index,
+ * every platform's manifest and config, and every layer (the site layers once). `baseBlobs` are the layers
+ * below the site layers, of every platform.
+ */
+export function layoutTreeIndex(
+  img: Pick<OciIndexImage, 'indexBytes' | 'indexDigest' | 'images'>,
+  refName?: string,
+  baseBlobs: ReadonlyMap<string, Uint8Array> = new Map(),
+  referrers: readonly Referrer[] = [],
+): Tree {
+  const blobs = new Map<string, Uint8Array>([[img.indexDigest, img.indexBytes]]);
+  for (const { image: i } of img.images) {
+    for (const [d, b] of [[i.manifestDigest, i.manifestBytes], [i.configDigest, i.configBytes], [i.layerDigest, i.layerBytes], ...(i.extraLayers ?? [])] as const) blobs.set(d, b);
+  }
+  for (const [d, b] of baseBlobs) blobs.set(d, b);
+  return layoutFromBlobs(img.indexDigest, img.indexBytes.byteLength, MEDIA.index, blobs, refName, referrers);
+}
+
+/** index.json naming the root (image or index), `oci-layout`, and the blobs. */
+export function layoutFromBlobs(rootDigest: string, rootSize: number, rootType: string | undefined, blobs: ReadonlyMap<string, Uint8Array>, refName: string | undefined, referrers: readonly Referrer[]): Tree {
   const entries: IndexEntry[] = [
-    { digest: img.manifestDigest, size: img.manifestBytes.byteLength, ...(refName ? { extra: exportNameAnnotations(refName) } : {}) },
+    { ...(rootType ? { mediaType: rootType } : {}), digest: rootDigest, size: rootSize, ...(refName ? { extra: exportNameAnnotations(refName) } : {}) },
     ...referrers.map((r) => ({ digest: r.descriptor.digest, size: r.descriptor.size, artifactType: r.descriptor.artifactType, extra: r.descriptor.annotations })),
   ];
-  const blobs = new Map<string, Uint8Array>([[img.manifestDigest, img.manifestBytes], [img.configDigest, img.configBytes], [img.layerDigest, img.layerBytes], ...(img.extraLayers ?? []), ...baseBlobs]);
-  for (const r of referrers) for (const [d, b] of r.blobs) blobs.set(d, b);
+  const all = new Map(blobs);
+  for (const r of referrers) for (const [d, b] of r.blobs) all.set(d, b);
   const files: Array<[string, FileNode]> = [
     ['/oci-layout', makeFile(OCI_LAYOUT_BYTES, 'oci')],
     ['/index.json', makeFile(encodeIndex(entries), 'oci')],
-    ...[...blobs].map(([d, b]) => [blobPathOf(d), makeFile(b, 'oci')] as [string, FileNode]),
+    ...[...all].map(([d, b]) => [blobPathOf(d), makeFile(b, 'oci')] as [string, FileNode]),
   ];
   return Tree.fromFiles(files);
 }
@@ -335,6 +457,17 @@ export function ociArchive(
   referrers: readonly Referrer[] = [],
 ): Uint8Array {
   return writeTar(layoutTree(img, refName, baseBlobs, referrers), { epoch: epoch ?? 0 });
+}
+
+/** Deterministic tar of {@link layoutTreeIndex}. */
+export function ociIndexArchive(
+  img: Parameters<typeof layoutTreeIndex>[0],
+  refName: string | undefined,
+  epoch: number | undefined,
+  baseBlobs?: ReadonlyMap<string, Uint8Array>,
+  referrers: readonly Referrer[] = [],
+): Uint8Array {
+  return writeTar(layoutTreeIndex(img, refName, baseBlobs, referrers), { epoch: epoch ?? 0 });
 }
 
 export interface ParsedManifest {

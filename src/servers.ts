@@ -8,7 +8,7 @@ import { sha256 } from './digest.js';
 import { SitefileError } from './errors.js';
 import { siteFileWarnings } from './serve-rules.js';
 import type { SiteContent } from './server.js';
-import { blobPathOf, decodeIndex, extractImageFiles, MEDIA, parseConfig, parseManifest, siteLayerIndices } from './oci.js';
+import { blobPathOf, decodeIndex, extractImageFiles, MEDIA, parseConfig, parseIndex, parseManifest, siteLayerIndices } from './oci.js';
 import { extractArchive, openZipFile, osMetadataWarning, withoutOsMetadata } from './resources/archive.js';
 import { LocalContext } from './resources/local.js';
 import { DEFAULT_ARCHIVE_LIMITS, type ArchiveLimits } from './resources/types.js';
@@ -402,7 +402,18 @@ async function ociArchiveTree(layout: Tree, origin: string, limits: ArchiveLimit
   }
   const first = entries[0];
   if (!first) throw bad('OCI archive holds no image');
-  const manifestBytes = blob(first.digest, first.size);
+  let manifestBytes = blob(first.digest, first.size);
+  // A multi-platform image: the files are the same in every platform's manifest, so the first one is read.
+  if (first.mediaType === MEDIA.index) {
+    let child;
+    try {
+      child = parseIndex(manifestBytes).manifests[0];
+    } catch {
+      throw bad("OCI archive's image index is corrupt");
+    }
+    if (!child) throw bad("OCI archive's image index lists no platform");
+    manifestBytes = blob(child.digest, child.size);
+  }
   let m;
   try {
     m = parseManifest(manifestBytes);

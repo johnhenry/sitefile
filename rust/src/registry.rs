@@ -2189,95 +2189,135 @@ pub fn push_image(
             format!("the reference pins {d} but the local image is {id}"),
         ));
     }
-    let manifest_bytes = store.read_blob(id, None)?;
-    let parsed = parse_manifest(&manifest_bytes)
-        .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?;
-    // Layers of the BASE image can be mounted from its repository when it lives on this registry.
-    let mut mount_from: Option<String> = None;
-    let mut base_layers: Vec<String> = Vec::new();
-    if let Some(a) = parsed.annotations.get(crate::export::oci::ann::BASE_NAME) {
-        if let Ok(b) = parse_ref(a).map(|b| with_default_registry(&b)) {
-            if b.registry.as_deref() == Some(client.registry.as_str()) && b.name != repo {
-                mount_from = Some(b.name);
-                // Every layer but the site layers (`--oci-layers` may give several).
-                let config = store
-                    .read_blob(&parsed.config.digest, None)
-                    .ok()
-                    .and_then(|c| crate::export::oci::parse_config(&c).ok());
-                if let Some(cfg) = config {
-                    let site = crate::export::oci::site_layer_indices(&parsed, &cfg);
-                    base_layers = parsed
-                        .layers
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !site.contains(i))
-                        .map(|(_, l)| l.digest.clone())
-                        .collect();
-                }
-            }
-        }
-    }
-    client.ping()?;
-    let mut counts = PushResult::default();
-    let mut seen = std::collections::HashSet::new();
-    for d in std::iter::once(&parsed.config).chain(parsed.layers.iter()) {
-        if !seen.insert(d.digest.clone()) {
-            continue;
-        }
-        if client.has_blob(repo, &d.digest)? {
-            counts.existing += 1;
-            say(&format!("{}: layer already exists", short_id(&d.digest)));
-            continue;
-        }
-        if !store.has_blob(&d.digest, Some(d.size)) {
-            return Err(SitefileError::plain(
-                E_STORE,
-                format!(
-                    "blob {} is missing from the local store; cannot push",
-                    d.digest
-                ),
-            ));
-        }
-        let digest = d.digest.clone();
-        let open =
-            move || -> Result<Box<dyn Read + Send>> { Ok(Box::new(store.blob_reader(&digest)?)) };
-        let body = Body::Stream {
-            length: d.size,
-            open: &open,
-        };
-        let mount = if base_layers.contains(&d.digest) {
-            mount_from.as_deref()
-        } else {
-            None
-        };
-        match client.push_blob(repo, d, &body, mount)? {
-            BlobPush::Mounted => {
-                counts.mounted += 1;
-                say(&format!(
-                    "{}: mounted from {} ({} bytes)",
-                    short_id(&d.digest),
-                    mount.unwrap_or(""),
-                    d.size
-                ));
-            }
-            BlobPush::Uploaded => {
-                counts.uploaded += 1;
-                say(&format!(
-                    "{}: pushed ({} bytes)",
-                    short_id(&d.digest),
-                    d.size
-                ));
-            }
-        }
-    }
-    let media_type = serde_json::from_slice::<Value>(&manifest_bytes)
+    let root_bytes = store.read_blob(id, None)?;
+    let root_type = serde_json::from_slice::<Value>(&root_bytes)
         .ok()
         .and_then(|j| {
             j.get("mediaType")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-        })
-        .unwrap_or_else(|| media::MANIFEST.to_string());
+        });
+    // A multi-platform image (an image index) pushes every platform's blobs and manifest (by digest, the shared
+    // site layers once), then the index under the tag.
+    let children = if root_type.as_deref() == Some(media::INDEX) {
+        Some(
+            crate::export::oci::parse_index(&root_bytes)
+                .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?
+                .manifests,
+        )
+    } else {
+        // a corrupt image fails before any request
+        parse_manifest(&root_bytes)
+            .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?;
+        None
+    };
+    client.ping()?;
+    let mut counts = PushResult::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut push_blobs_of = |manifest_bytes: &[u8]| -> Result<()> {
+        let parsed = parse_manifest(manifest_bytes)
+            .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?;
+        // Layers of the BASE image can be mounted from its repository when it lives on this registry.
+        let mut mount_from: Option<String> = None;
+        let mut base_layers: Vec<String> = Vec::new();
+        if let Some(a) = parsed.annotations.get(crate::export::oci::ann::BASE_NAME) {
+            if let Ok(b) = parse_ref(a).map(|b| with_default_registry(&b)) {
+                if b.registry.as_deref() == Some(client.registry.as_str()) && b.name != repo {
+                    mount_from = Some(b.name);
+                    // Every layer but the site layers (`--oci-layers` may give several).
+                    let config = store
+                        .read_blob(&parsed.config.digest, None)
+                        .ok()
+                        .and_then(|c| crate::export::oci::parse_config(&c).ok());
+                    if let Some(cfg) = config {
+                        let site = crate::export::oci::site_layer_indices(&parsed, &cfg);
+                        base_layers = parsed
+                            .layers
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| !site.contains(i))
+                            .map(|(_, l)| l.digest.clone())
+                            .collect();
+                    }
+                }
+            }
+        }
+        for d in std::iter::once(&parsed.config).chain(parsed.layers.iter()) {
+            if !seen.insert(d.digest.clone()) {
+                continue;
+            }
+            if client.has_blob(repo, &d.digest)? {
+                counts.existing += 1;
+                say(&format!("{}: layer already exists", short_id(&d.digest)));
+                continue;
+            }
+            if !store.has_blob(&d.digest, Some(d.size)) {
+                return Err(SitefileError::plain(
+                    E_STORE,
+                    format!(
+                        "blob {} is missing from the local store; cannot push",
+                        d.digest
+                    ),
+                ));
+            }
+            let digest = d.digest.clone();
+            let open = move || -> Result<Box<dyn Read + Send>> {
+                Ok(Box::new(store.blob_reader(&digest)?))
+            };
+            let body = Body::Stream {
+                length: d.size,
+                open: &open,
+            };
+            let mount = if base_layers.contains(&d.digest) {
+                mount_from.as_deref()
+            } else {
+                None
+            };
+            match client.push_blob(repo, d, &body, mount)? {
+                BlobPush::Mounted => {
+                    counts.mounted += 1;
+                    say(&format!(
+                        "{}: mounted from {} ({} bytes)",
+                        short_id(&d.digest),
+                        mount.unwrap_or(""),
+                        d.size
+                    ));
+                }
+                BlobPush::Uploaded => {
+                    counts.uploaded += 1;
+                    say(&format!(
+                        "{}: pushed ({} bytes)",
+                        short_id(&d.digest),
+                        d.size
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    let manifest_bytes = root_bytes;
+    match &children {
+        Some(children) => {
+            for c in children {
+                let bytes = store.read_blob(&c.digest, Some(c.size))?;
+                push_blobs_of(&bytes)?;
+                let put = client.put_manifest(repo, &c.digest, &bytes, media::MANIFEST)?;
+                if put != c.digest {
+                    return Err(SitefileError::plain(
+                        E_INTEGRITY,
+                        format!("the registry reports digest {put}, expected {}", c.digest),
+                    ));
+                }
+                say(&format!(
+                    "{}: {} manifest pushed",
+                    short_id(&c.digest),
+                    c.platform
+                ));
+            }
+        }
+        None => push_blobs_of(&manifest_bytes)?,
+    }
+    let media_type = root_type.unwrap_or_else(|| media::MANIFEST.to_string());
     let reference = r
         .tag
         .clone()
@@ -3445,8 +3485,8 @@ mod tests {
         use crate::export::attest::{attestation_referrer, CYCLONEDX, SLSA};
         let size = store.read_blob(id, None).unwrap().len() as u64;
         let refs = vec![
-            attestation_referrer(id, size, SLSA, json!({ "p": 1 })),
-            attestation_referrer(id, size, CYCLONEDX, json!({ "s": 1 })),
+            attestation_referrer(id, size, None, SLSA, json!({ "p": 1 })),
+            attestation_referrer(id, size, None, CYCLONEDX, json!({ "s": 1 })),
         ];
         store.put_referrers(id, &refs).unwrap();
         refs.iter().map(|r| r.descriptor.digest.clone()).collect()
@@ -3741,6 +3781,86 @@ mod tests {
         };
         let (c, m) = code(pull(&new_store(), &format!("{}/lib/app:1", reg.host), &o));
         assert_eq!(c, E_TOO_LARGE, "{m}");
+    }
+
+    #[test]
+    fn push_sends_the_index_and_the_shared_layer_once_and_pull_narrows() {
+        use crate::export::oci::parse_index;
+        let reg = MockRegistry::start(MockOptions::default());
+        let store1 = new_store();
+        let id = store1
+            .add_image(
+                &blog_tree(),
+                &OciOptions {
+                    platform: Some("linux/amd64,linux/arm64".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id;
+        let remote = format!("{}/team/blog:1", reg.host);
+        store1.tag(&id, &parse_local_ref(&remote).unwrap()).unwrap();
+        let idx = parse_index(&store1.read_blob(&id, None).unwrap()).unwrap();
+        let p = push_with(&store1, &remote, clean_env()).unwrap();
+        assert!(
+            p.lines
+                .last()
+                .unwrap()
+                .starts_with(&format!("1: digest: {id} size: ")),
+            "{:?}",
+            p.lines.last()
+        );
+        // the tag holds the index; each platform manifest is there by digest; the layer is shared
+        assert_eq!(sha256(&reg.manifest("team/blog:1").unwrap()), id);
+        for m in &idx.manifests {
+            assert!(
+                reg.has_manifest(&format!("team/blog@{}", m.digest)),
+                "{}",
+                m.platform
+            );
+        }
+        assert_eq!(p.uploaded, 3, "one layer and a config per platform");
+        let puts = || reg.requests().iter().filter(|r| r.method == "PUT").count();
+        let posts = || reg.requests().iter().filter(|r| r.method == "POST").count();
+        let (before_puts, before_posts) = (puts(), posts());
+        let p2 = push_with(&store1, &remote, clean_env()).unwrap();
+        assert_eq!(p2.existing, 3);
+        assert_eq!(posts(), before_posts, "no blob is uploaded twice");
+        assert_eq!(puts() - before_puts, 3, "two manifests and the index");
+
+        // pull gets the default platform; --platform picks the other; both read the same files
+        let store2 = new_store();
+        pull_with(&store2, &remote, clean_env()).unwrap();
+        let amd = store2.resolve(&remote).unwrap();
+        assert_eq!(amd, idx.manifests[0].digest);
+        assert_eq!(store2.details(&amd).unwrap().platforms, ["linux/amd64"]);
+        pull(
+            &store2,
+            &remote,
+            &PullOptions {
+                env: Some(clean_env()),
+                platform: Some("linux/arm64".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let arm = store2.resolve(&remote).unwrap();
+        assert_eq!(arm, idx.manifests[1].digest);
+        assert_eq!(
+            store2.load_tree(&arm).unwrap().digest(),
+            store2.load_tree(&amd).unwrap().digest()
+        );
+        let o = PullOptions {
+            env: Some(clean_env()),
+            platform: Some("linux/riscv64".into()),
+            ..Default::default()
+        };
+        let (c, m) = code(pull(&new_store(), &remote, &o));
+        assert_eq!(c, E_REGISTRY);
+        assert!(
+            m.contains("no linux/riscv64 variant (available: linux/amd64, linux/arm64)"),
+            "{m}"
+        );
     }
 
     #[test]

@@ -43,6 +43,11 @@ export interface MockRegistry {
   /** Mutable: swap behaviour mid-test. */
   options: MockOptions;
   seedImage(repo: string, tag: string, img: SeedImage): SeededImage;
+  /**
+   * Publish an image index (a multi-platform tag) over images already seeded in `repo` (any tag): one
+   * descriptor per entry, with its `os/arch` platform. Returns the index digest.
+   */
+  seedIndex(repo: string, tag: string, entries: ReadonlyArray<{ readonly os?: string; readonly arch: string; readonly image: SeededImage }>): { digest: string; bytes: Buffer };
   close(): Promise<void>;
 }
 
@@ -242,6 +247,23 @@ export async function startMockRegistry(options: MockOptions = {}): Promise<Mock
       manifests.set(`${repo}@${sha(manifestBytes)}`, manifestBytes);
       manifests.set(`${repo}:${tag}`, manifestBytes);
       return { manifestDigest: sha(manifestBytes), manifestBytes, configDigest: sha(config), layerDigests, diffIds };
+    },
+    seedIndex(repo, tag, entries) {
+      const bytes = Buffer.from(
+        canonicalJson({
+          schemaVersion: 2,
+          mediaType: 'application/vnd.oci.image.index.v1+json',
+          manifests: entries.map((e) => ({
+            mediaType: 'application/vnd.oci.image.manifest.v1+json',
+            digest: e.image.manifestDigest,
+            size: e.image.manifestBytes.length,
+            platform: { architecture: e.arch, os: e.os ?? 'linux' },
+          })),
+        }),
+      );
+      manifests.set(`${repo}@${sha(bytes)}`, bytes);
+      manifests.set(`${repo}:${tag}`, bytes);
+      return { digest: sha(bytes), bytes };
     },
     close: () => new Promise((r) => server.close(() => r())),
   };

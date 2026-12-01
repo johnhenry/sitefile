@@ -23,7 +23,8 @@ use crate::export::exporter::{
 };
 use crate::export::formats::{encode_tree, is_archive_format, EncodeOptions};
 use crate::export::oci::{
-    build_oci_image, image_meta, layout_tree, oci_archive, BaseImage, OciOptions,
+    build_oci_image, build_oci_index, image_meta, layout_tree, layout_tree_index, oci_archive,
+    oci_index_archive, parse_platforms, BaseImage, OciOptions,
 };
 use crate::fingerprint::{compose_renames, fingerprint, FingerprintOp};
 use crate::hreflang::{alternates, is_language_tag, Languages, Translation};
@@ -307,6 +308,8 @@ pub struct BuildResult {
     pub lockfile_written: bool,
     /// The resolved BASE image.
     pub base: Option<BaseImage>,
+    /// With two or more `--platform`s: each platform's resolved BASE (`base` is the first platform's).
+    pub bases: BTreeMap<String, BaseImage>,
     pub tools: Vec<ResolvedTool>,
     pub transform_stats: TransformStats,
     /// With `memo`: how many steps were reused and how many ran.
@@ -998,7 +1001,11 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
             }
         };
         let o = ResolveBaseOptions {
-            platform: options.platform.clone(),
+            // Only the files are read, the same for every platform: a list narrows an index to its first platform.
+            platform: match parse_platforms(options.platform.as_deref()) {
+                Ok(l) => l.into_iter().next().or_else(|| options.platform.clone()),
+                Err(_) => options.platform.clone(),
+            },
             frozen: options.frozen_lockfile,
             update: options.update_lock,
             vendor: vendor.as_ref().map(|v| (v, &local)),
@@ -1308,27 +1315,42 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
         Some(r) => begin(prof, || format!("BASE {r}"), "import", Vec::new),
         None => crate::profile::Span::none(),
     };
+    // Several platforms (`--platform a,b`): the BASE is resolved for each, one after the other (the tag is
+    // resolved and recorded once), and each platform's manifest builds on its own.
+    let mut bases: BTreeMap<String, BaseImage> = BTreeMap::new();
     let base = match base_ref {
         Some(r) => {
             options.check_cancelled()?;
+            // The flag is checked only here, where a BASE needs it (a directory export with no BASE ignores it).
+            let base_platforms = parse_platforms(options.platform.as_deref())?;
             let store = options.open_store()?;
             let w = warn.clone();
             let warn_fn = move |m: &str| w(m);
-            let o = ResolveBaseOptions {
-                platform: options.platform.clone(),
-                frozen: options.frozen_lockfile,
-                update: options.update_lock,
-                vendor: vendor.as_ref().map(|v| (v, &local)),
-                registry: RegistryOptions {
-                    insecure_registries: options.insecure_registries.clone(),
-                    allow_private_network: options.fetch_policy.allow_private_network,
-                    network: options.fetch_policy.network.clone(),
-                    ..Default::default()
-                },
-                warn: Some(&warn_fn),
-                ..ResolveBaseOptions::new(&store)
+            let mut resolve_for = |platform: Option<String>| -> Result<BaseImage> {
+                let o = ResolveBaseOptions {
+                    platform,
+                    frozen: options.frozen_lockfile,
+                    update: options.update_lock,
+                    vendor: vendor.as_ref().map(|v| (v, &local)),
+                    registry: RegistryOptions {
+                        insecure_registries: options.insecure_registries.clone(),
+                        allow_private_network: options.fetch_policy.allow_private_network,
+                        network: options.fetch_policy.network.clone(),
+                        ..Default::default()
+                    },
+                    warn: Some(&warn_fn),
+                    ..ResolveBaseOptions::new(&store)
+                };
+                resolve_base(&r, lock.as_mut(), &o)
             };
-            Some(resolve_base(&r, lock.as_mut(), &o)?)
+            if base_platforms.len() > 1 {
+                for platform in &base_platforms {
+                    bases.insert(platform.clone(), resolve_for(Some(platform.clone()))?);
+                }
+                bases.get(&base_platforms[0]).cloned()
+            } else {
+                Some(resolve_for(options.platform.clone())?)
+            }
         }
         None => None,
     };
@@ -1352,6 +1374,7 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
         warnings,
         lockfile_written,
         base,
+        bases,
         tools,
         transform_stats: stats,
         steps,
@@ -1645,6 +1668,7 @@ pub fn image_attestations(
     manifest_bytes: &[u8],
     config_bytes: &[u8],
     root: &str,
+    media_type: Option<&str>,
     options: &BuildOptions,
     request: crate::export::attest::AttestRequest,
 ) -> Result<Vec<crate::export::attest::Referrer>> {
@@ -1670,6 +1694,7 @@ pub fn image_attestations(
     let subject = AttestSubject {
         digest: manifest_digest,
         size: manifest_bytes.len() as u64,
+        media_type,
         files: &result.output,
         root,
         title,
@@ -1714,6 +1739,7 @@ pub fn oci_options(
         revision: meta.revision,
         labels: meta.labels,
         base: result.base.clone(),
+        bases: result.bases.clone(),
         compression: compression
             .or(sitefile_compression(&result.plan, ExportFormat::Oci))
             .unwrap_or_default(),
@@ -1810,6 +1836,8 @@ pub fn store_build_as_image(
             &manifest_bytes,
             &config_bytes,
             &d.root,
+            // A multi-platform image is attested as the index (its image ID); the config is the first platform's.
+            (d.platforms.len() > 1).then_some(crate::export::oci::media::INDEX),
             build_options,
             info.attest,
         )?;
@@ -1894,19 +1922,90 @@ fn export_build_inner(
             target.git_labels,
         )?;
         opts.layers = target.oci_layers;
+        let ref_name = target.oci_ref_name.as_deref();
+        // Two or more platforms: one image index over a manifest per platform, the site layers shared.
+        if parse_platforms(options.platform.as_deref())?.len() > 1 {
+            let idx = build_oci_index(&result.output, &opts)?;
+            let base_blobs = match &result.base {
+                Some(_) => {
+                    let store = options.open_store()?;
+                    let mut all: Vec<(String, Vec<u8>)> = Vec::new();
+                    for (_, i) in &idx.images {
+                        for (d, b) in read_layer_blobs(&store, &i.base_layers)? {
+                            if !all.iter().any(|(x, _)| *x == d) {
+                                all.push((d, b));
+                            }
+                        }
+                    }
+                    all
+                }
+                None => Vec::new(),
+            };
+            let first = &idx.images[0].1;
+            let referrers = image_attestations(
+                &result,
+                &idx.index_digest,
+                &idx.index_bytes,
+                &first.config_bytes,
+                &first.root,
+                Some(crate::export::oci::media::INDEX),
+                options,
+                target.attest,
+            )?;
+            if out_dir.to_lowercase().ends_with(".tar") {
+                let data = oci_index_archive(
+                    &idx,
+                    ref_name,
+                    source_date_epoch()?,
+                    &base_blobs,
+                    &referrers,
+                )?;
+                let written = export_file(&data, out, &export_options)?;
+                let digest = sha256(&data);
+                return Ok(ExportedBuild {
+                    result,
+                    format,
+                    out_path: written.out_file,
+                    bytes: Some(written.bytes),
+                    file_digest: Some(digest),
+                    manifest_digest: Some(idx.index_digest.clone()),
+                    root_cid: None,
+                    web_bundle_id: None,
+                    incremental: None,
+                    dictionary_deltas: None,
+                });
+            }
+            let written = export_directory(
+                &layout_tree_index(&idx, ref_name, &base_blobs, &referrers)?,
+                out,
+                &export_options,
+            )?;
+            return Ok(ExportedBuild {
+                result,
+                format,
+                out_path: written.out_dir,
+                bytes: None,
+                file_digest: None,
+                manifest_digest: Some(idx.index_digest.clone()),
+                root_cid: None,
+                web_bundle_id: None,
+                incremental: None,
+                dictionary_deltas: None,
+            });
+        }
         let img = build_oci_image(&result.output, &opts)?;
         // An image built on a BASE carries the base's layers: copy them in so the export is self-contained.
         let base_blobs = match &result.base {
             Some(_) => read_layer_blobs(&options.open_store()?, &img.base_layers)?,
             None => Vec::new(),
         };
-        let ref_name = target.oci_ref_name.as_deref();
         let referrers = image_attestations(
             &result,
             &img.manifest_digest,
             &img.manifest_bytes,
             &img.config_bytes,
             &img.root,
+            None,
             options,
             target.attest,
         )?;

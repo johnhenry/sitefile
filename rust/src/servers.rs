@@ -29,7 +29,8 @@ use crate::digest::sha256;
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::export::exporter::random_hex;
 use crate::export::oci::{
-    blob_path_of, decode_index, media, parse_config, parse_manifest, site_layer_indices,
+    blob_path_of, decode_index, media, parse_config, parse_index, parse_manifest,
+    site_layer_indices,
 };
 use crate::platform::{DirBuilderExt, OpenOptionsExt};
 use crate::resources::archive::{
@@ -913,7 +914,17 @@ fn oci_archive_tree(layout: &Tree, origin: &str, limits: &ArchiveLimits) -> Resu
     let Some(first) = entries.first() else {
         return Err(bad("OCI archive holds no image".into()));
     };
-    let m = parse_manifest(&blob(&first.digest, first.size)?)
+    let mut manifest_bytes = blob(&first.digest, first.size)?;
+    // A multi-platform image: the files are the same in every platform's manifest, so the first one is read.
+    if first.media_type.as_deref() == Some(media::INDEX) {
+        let idx = parse_index(&manifest_bytes)
+            .map_err(|_| bad("OCI archive's image index is corrupt".into()))?;
+        let Some(child) = idx.manifests.first() else {
+            return Err(bad("OCI archive's image index lists no platform".into()));
+        };
+        manifest_bytes = blob(&child.digest, child.size)?;
+    }
+    let m = parse_manifest(&manifest_bytes)
         .map_err(|_| bad("OCI archive's first manifest is not an image manifest".into()))?;
     let cfg = parse_config(&blob(&m.config.digest, m.config.size)?)
         .map_err(|_| bad("OCI archive's image config is corrupt".into()))?;

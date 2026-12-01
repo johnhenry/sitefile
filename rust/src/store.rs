@@ -16,8 +16,13 @@
 //! lock                 advisory lock for mutations
 //! ```
 //!
-//! IMAGE ID = the manifest digest. All writes are temp file + rename,
-//! mutations hold the lock, and every blob is digest-verified when read.
+//! IMAGE ID = the manifest digest, or the image index digest for a multi-platform
+//! image (`build --platform linux/amd64,linux/arm64`): its index entry has mediaType
+//! application/vnd.oci.image.index.v1+json, the blobs hold the index and one manifest
+//! per platform, and the site layers are shared. Everything that reads an image's files
+//! reads them from the first platform's manifest (they are the same in every one).
+//! All writes are temp file + rename, mutations hold the lock, and every blob is
+//! digest-verified when read.
 
 use crate::digest::sha256;
 use crate::error::{ErrorCode::*, Result, SitefileError};
@@ -28,9 +33,10 @@ use crate::export::attest::{
 };
 use crate::export::exporter::random_hex;
 use crate::export::oci::{
-    ann, blob_path_of, build_oci_image, decode_index, encode_index, extract_site_layers,
-    layout_tree, parse_config, parse_manifest, site_layer_index, site_layer_indices, IndexEntry,
-    LayoutParts, OciOptions, ParsedConfig, ParsedManifest, OCI_LAYOUT_BYTES,
+    ann, blob_path_of, build_oci_image, build_oci_index, decode_index, encode_index,
+    extract_site_layers, layout_from_blobs, layout_tree, media, parse_config, parse_index,
+    parse_manifest, parse_platforms, site_layer_index, site_layer_indices, IndexEntry, LayoutParts,
+    OciOptions, ParsedConfig, ParsedIndex, ParsedManifest, OCI_LAYOUT_BYTES,
 };
 use crate::platform::{DirBuilderExt, OpenOptionsExt};
 use crate::refs::{looks_like_image_id, parse_local_ref, ref_key, ImageRef};
@@ -52,6 +58,8 @@ pub struct ImageSummary {
     pub files: u64,
     /// Total bytes of the site's files (uncompressed).
     pub size: u64,
+    /// `os/arch` of each platform: one for an image, several (sorted) for a multi-platform image.
+    pub platforms: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +69,8 @@ pub struct ImageDetails {
     pub created: String,
     pub files: u64,
     pub size: u64,
+    /// `os/arch` of each platform (see [`ImageSummary::platforms`]).
+    pub platforms: Vec<String>,
     pub manifest: ParsedManifest,
     pub config: ParsedConfig,
     pub root: String,
@@ -76,6 +86,7 @@ impl ImageDetails {
             created: self.created.clone(),
             files: self.files,
             size: self.size,
+            platforms: self.platforms.clone(),
         }
     }
 }
@@ -126,6 +137,27 @@ pub fn resolve_store_home_from(h: Option<&str>) -> PathBuf {
 
 fn store_error(msg: impl Into<String>) -> SitefileError {
     SitefileError::plain(E_STORE, msg)
+}
+
+/// An older sitefile does not know image indexes: its `tag`, `rmi` and `build -t` rewrite every entry of
+/// `index.json` as a plain manifest, so a multi-platform image they touched is listed as a single image whose
+/// blob is an index. Said plainly, with the way out, instead of as a generic corruption.
+fn refuse_index_as_image(id: &str, bytes: &[u8]) -> Result<()> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(());
+    };
+    let is_index = v.get("manifests").is_some_and(|m| m.is_array())
+        && v.get("mediaType")
+            .map_or(true, |m| m.as_str() == Some(media::INDEX));
+    if !is_index {
+        return Ok(());
+    }
+    Err(store_error(format!(
+        "image {} is a multi-platform image (an image index) but index.json lists it as a single-platform image: \
+         an older sitefile that ran tag, rmi or build -t on this store rewrote the entry. Rebuild it (sitefile build -t <name> --platform ...) or pull it again; \
+         'sitefile rmi' and 'image prune' remove the entry and its blobs",
+        short_id(id)
+    )))
 }
 
 pub fn short_id(id: &str) -> String {
@@ -553,6 +585,9 @@ impl Store {
         options: &OciOptions,
         now: SystemTime,
     ) -> Result<AddResult> {
+        if parse_platforms(options.platform.as_deref())?.len() > 1 {
+            return self.add_image_index(tree, options, now);
+        }
         let img = build_oci_image(tree, options)?;
         self.with_lock(|| {
             self.put_blob(&img.layer_digest, &img.layer_bytes)?;
@@ -583,7 +618,66 @@ impl Store {
         })
     }
 
-    /// Manifest and config of an image, digest-verified (not its layer).
+    /// Store a multi-platform image (`options.platform` lists two or more): the site layers once, a config and a
+    /// manifest per platform, and the image index, whose digest is the image ID.
+    fn add_image_index(
+        &self,
+        tree: &Tree,
+        options: &OciOptions,
+        now: SystemTime,
+    ) -> Result<AddResult> {
+        let idx = build_oci_index(tree, options)?;
+        self.with_lock(|| {
+            for (_, img) in &idx.images {
+                self.put_blob(&img.layer_digest, &img.layer_bytes)?;
+                for (d, b) in &img.extra_layers {
+                    self.put_blob(d, b)?;
+                }
+                self.put_blob(&img.config_digest, &img.config_bytes)?;
+                self.put_blob(&img.manifest_digest, &img.manifest_bytes)?;
+            }
+            self.put_blob(&idx.index_digest, &idx.index_bytes)?;
+            let mut entries = self.read_index()?;
+            if entries.iter().any(|e| e.digest == idx.index_digest) {
+                return Ok(AddResult {
+                    id: idx.index_digest.clone(),
+                    created: false,
+                });
+            }
+            let _ = fs::remove_file(self.referrers_file(&idx.index_digest)?);
+            entries.push(IndexEntry {
+                media_type: Some(media::INDEX.to_string()),
+                digest: idx.index_digest.clone(),
+                size: idx.index_bytes.len() as u64,
+                stored: Some(iso_of_time(now)),
+                ..Default::default()
+            });
+            self.write_index(entries)?;
+            Ok(AddResult {
+                id: idx.index_digest.clone(),
+                created: true,
+            })
+        })
+    }
+
+    /// The platform manifests of an image index in the store, in index order; `None` when the entry is an
+    /// ordinary image manifest.
+    fn index_children(&self, entry: &IndexEntry) -> Result<Option<ParsedIndex>> {
+        if entry.media_type.as_deref() != Some(media::INDEX) {
+            return Ok(None);
+        }
+        let bytes = self.read_blob(&entry.digest, Some(entry.size))?;
+        let corrupt =
+            |e: &str| store_error(format!("image {} is corrupt: {e}", short_id(&entry.digest)));
+        let idx = parse_index(&bytes).map_err(|e| corrupt(&e))?;
+        if idx.manifests.is_empty() {
+            return Err(corrupt("it lists no platform"));
+        }
+        Ok(Some(idx))
+    }
+
+    /// Manifest and config of an image, digest-verified (not its layer). For a multi-platform image these are the
+    /// first platform's (its site layers are every platform's), `id` stays the index digest, and `platforms` lists all.
     pub fn details(&self, id: &str) -> Result<ImageDetails> {
         let entries: Vec<IndexEntry> = self
             .read_index()?
@@ -596,12 +690,28 @@ impl Store {
                 format!("no such image: {}", short_id(id)),
             ));
         };
-        let manifest_bytes = self.read_blob(id, Some(first.size))?;
+        let children = self.index_children(first)?;
+        let manifest_bytes = match children.as_ref().map(|c| &c.manifests[0]) {
+            Some(c) => self.read_blob(&c.digest, Some(c.size))?,
+            None => {
+                let bytes = self.read_blob(id, Some(first.size))?;
+                refuse_index_as_image(id, &bytes)?;
+                bytes
+            }
+        };
         let corrupt = |e: String| store_error(format!("image {} is corrupt: {e}", short_id(id)));
         let manifest = parse_manifest(&manifest_bytes).map_err(corrupt)?;
         let config =
             parse_config(&self.read_blob(&manifest.config.digest, Some(manifest.config.size))?)
                 .map_err(corrupt)?;
+        let notes = children
+            .as_ref()
+            .map(|c| &c.annotations)
+            .unwrap_or(&manifest.annotations);
+        let platforms = match &children {
+            Some(c) => c.manifests.iter().map(|m| m.platform.clone()).collect(),
+            None => vec![format!("{}/{}", config.os, config.architecture)],
+        };
         let mut stored: Vec<&String> = entries
             .iter()
             .filter_map(|e| e.stored.as_ref().filter(|s| !s.is_empty()))
@@ -612,8 +722,7 @@ impl Store {
             .map(|s| s.to_string())
             .unwrap_or_else(|| config.created.clone());
         let num = |k: &str| {
-            manifest
-                .annotations
+            notes
                 .get(k)
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(0)
@@ -629,6 +738,7 @@ impl Store {
             created,
             files: num(ann::FILES),
             size: num(ann::SIZE),
+            platforms,
             root: config
                 .labels
                 .get(ann::ROOT)
@@ -677,6 +787,39 @@ impl Store {
     /// annotated with a tag. Includes every layer, so an image built on a BASE
     /// is self-contained.
     pub fn layout_of(&self, id: &str, ref_name: Option<&str>) -> Result<Tree> {
+        let first = self.read_index()?.into_iter().find(|e| e.digest == id);
+        if let Some(first) = &first {
+            if let Some(children) = self.index_children(first)? {
+                // A multi-platform image: the index, then every platform's manifest, config and layers.
+                let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+                blobs.insert(id.to_string(), self.read_blob(id, Some(first.size))?);
+                for c in &children.manifests {
+                    let bytes = self.read_blob(&c.digest, Some(c.size))?;
+                    let m = parse_manifest(&bytes).map_err(|e| {
+                        store_error(format!("image {} is corrupt: {e}", short_id(id)))
+                    })?;
+                    blobs.insert(c.digest.clone(), bytes);
+                    blobs.insert(
+                        m.config.digest.clone(),
+                        self.read_blob(&m.config.digest, Some(m.config.size))?,
+                    );
+                    for l in &m.layers {
+                        if !blobs.contains_key(&l.digest) {
+                            blobs
+                                .insert(l.digest.clone(), self.read_blob(&l.digest, Some(l.size))?);
+                        }
+                    }
+                }
+                return layout_from_blobs(
+                    id,
+                    first.size,
+                    Some(media::INDEX),
+                    blobs,
+                    ref_name,
+                    &self.referrers(id)?,
+                );
+            }
+        }
         let d = self.details(id)?;
         let Some(site) =
             site_layer_index(&d.manifest, &d.config).and_then(|i| d.manifest.layers.get(i))
@@ -925,6 +1068,7 @@ impl Store {
                 .find(|e| e.digest == id && e.stored.as_deref().is_some_and(|s| !s.is_empty()))
                 .and_then(|e| e.stored.clone());
             next.push(IndexEntry {
+                media_type: mine.media_type.clone(),
                 digest: id.to_string(),
                 size: mine.size,
                 ref_name: Some(key.clone()),
@@ -1004,6 +1148,36 @@ impl Store {
         })
     }
 
+    /// Blob hexes an image uses: its manifest, config and layers, and for a multi-platform image the index and
+    /// every platform's. An unreadable manifest is an error, so nothing is evicted on a guess.
+    fn image_blob_hexes(&self, id: &str, entries: &[IndexEntry]) -> Result<Vec<String>> {
+        let manifests_of = |digest: &str, size: Option<u64>| -> Result<Vec<String>> {
+            let bytes = self.read_blob(digest, size)?;
+            if digest == id {
+                refuse_index_as_image(id, &bytes)?;
+            }
+            let m = parse_manifest(&bytes)
+                .map_err(|e| store_error(format!("image {} is corrupt: {e}", short_id(id))))?;
+            Ok(std::iter::once(digest)
+                .chain(std::iter::once(m.config.digest.as_str()))
+                .chain(m.layers.iter().map(|l| l.digest.as_str()))
+                .map(|d| d[7..].to_string())
+                .collect())
+        };
+        let children = match entries.iter().find(|e| e.digest == id) {
+            Some(e) => self.index_children(e)?,
+            None => None,
+        };
+        let Some(children) = children else {
+            return manifests_of(id, None);
+        };
+        let mut out = vec![id[7..].to_string()];
+        for c in &children.manifests {
+            out.extend(manifests_of(&c.digest, Some(c.size))?);
+        }
+        Ok(out)
+    }
+
     /// Drop untagged images from the index, then delete every blob no remaining image uses.
     /// What the size limit may evict: the blob hexes of tagged images (never
     /// evicted), and each untagged image with the blobs it uses. An unreadable
@@ -1011,13 +1185,7 @@ impl Store {
     pub fn gc_view(&self) -> Result<GcView> {
         let entries = self.read_index()?;
         let blobs_of = |id: &str| -> Result<Vec<String>> {
-            let m = parse_manifest(&self.read_blob(id, None)?)
-                .map_err(|e| store_error(format!("image {} is corrupt: {e}", short_id(id))))?;
-            let mut v: Vec<String> = std::iter::once(id)
-                .chain(std::iter::once(m.config.digest.as_str()))
-                .chain(m.layers.iter().map(|l| l.digest.as_str()))
-                .map(|d| d[7..].to_string())
-                .collect();
+            let mut v = self.image_blob_hexes(id, &entries)?;
             v.extend(self.referrer_blob_hexes(id));
             Ok(v)
         };
@@ -1076,12 +1244,8 @@ impl Store {
             let mut live: BTreeSet<String> = BTreeSet::new();
             let ids: BTreeSet<String> = keep.iter().map(|e| e.digest.clone()).collect();
             for id in ids {
-                let d = self.details(&id)?;
-                live.insert(id[7..].to_string());
-                live.insert(d.manifest.config.digest[7..].to_string());
-                for l in &d.manifest.layers {
-                    live.insert(l.digest[7..].to_string());
-                }
+                self.details(&id)?; // a corrupt image stops the prune before anything is deleted
+                live.extend(self.image_blob_hexes(&id, &entries)?);
                 live.extend(self.referrer_blob_hexes(&id));
             }
             // Attestation lists of images that are gone.
@@ -1247,6 +1411,209 @@ mod tests {
             .add_image(&mk(&[("/index.html", "different")]), &title("x"))
             .unwrap();
         assert_ne!(c.id, a.id);
+    }
+
+    fn both() -> OciOptions {
+        OciOptions {
+            platform: Some("linux/amd64,linux/arm64".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_multi_platform_image_is_one_image_whose_id_is_the_index_digest() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi"), ("/a/b.html", "b")]);
+        let idx = crate::export::oci::build_oci_index(&t, &both()).unwrap();
+        let a = store.add_image(&t, &both()).unwrap();
+        assert_eq!(a.id, idx.index_digest);
+        assert!(a.created);
+        assert!(
+            !store
+                .add_image(
+                    &t,
+                    &OciOptions {
+                        platform: Some("linux/arm64,linux/amd64".into()),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+                .created
+        );
+        store.tag(&a.id, &lr("blog:1")).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1, "one row, not one per platform");
+        assert_eq!(list[0].platforms, ["linux/amd64", "linux/arm64"]);
+        assert_eq!(list[0].files, 2);
+        let det = store.details(&a.id).unwrap();
+        assert_eq!(det.tags, ["blog:1"]);
+        assert_eq!(store.load_tree(&a.id).unwrap().digest(), t.digest());
+        assert_eq!(store.resolve("blog:1").unwrap(), a.id);
+        // index.json names the index with its media type
+        let stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join("index.json")).unwrap()).unwrap();
+        assert_eq!(stored["manifests"][0]["mediaType"], media::INDEX);
+        assert_eq!(stored["manifests"][0]["digest"], a.id);
+        // one layer, two configs, two manifests and the index
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1);
+        // a single-platform image of the same files is the first platform's manifest
+        let one = store.add_image(&t, &OciOptions::default()).unwrap();
+        assert_eq!(one.id, idx.images[0].1.manifest_digest);
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1);
+        assert_eq!(store.details(&one.id).unwrap().platforms, ["linux/amd64"]);
+    }
+
+    #[test]
+    fn an_index_entry_an_older_sitefile_rewrote_as_a_plain_image_says_what_happened() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let a = store.add_image(&t, &both()).unwrap();
+        store.tag(&a.id, &lr("blog:1")).unwrap();
+        // what an older sitefile writes back after tag, rmi or build -t: every entry a plain manifest
+        let file = home.join("index.json");
+        let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for m in j["manifests"].as_array_mut().unwrap() {
+            m["mediaType"] = media::MANIFEST.into();
+        }
+        fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
+        for e in [
+            store.details(&a.id).map(|_| ()).unwrap_err(),
+            store.prune().map(|_| ()).unwrap_err(),
+        ] {
+            let m = e.to_string();
+            assert!(
+                m.contains("multi-platform image")
+                    && m.contains("older sitefile")
+                    && m.contains("Rebuild it")
+                    && m.contains("pull it again"),
+                "{m}"
+            );
+        }
+        assert!(
+            store.gc_view().is_err(),
+            "nothing may be evicted on a guess"
+        );
+    }
+
+    #[test]
+    fn removing_a_single_platform_image_that_shares_the_site_layer_leaves_the_index_serving() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let multi = store.add_image(&t, &both()).unwrap().id;
+        store.tag(&multi, &lr("blog:multi")).unwrap();
+        // the same files with another label: another manifest and config, the same site layer
+        let solo_options = OciOptions {
+            labels: [("v".to_string(), "1".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let solo = store.add_image(&t, &solo_options).unwrap().id;
+        store.tag(&solo, &lr("blog:solo")).unwrap();
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1 + 2);
+        store.remove_image("blog:solo", false).unwrap();
+        store.prune().unwrap();
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1, "the shared layer stayed");
+        assert_eq!(store.load_tree(&multi).unwrap().digest(), t.digest());
+        assert_eq!(store.details(&multi).unwrap().platforms.len(), 2);
+        // and the other way round: removing the index leaves the single-platform image whole
+        let solo = store.add_image(&t, &solo_options).unwrap().id;
+        store.tag(&solo, &lr("blog:solo")).unwrap();
+        store.remove_image("blog:multi", false).unwrap();
+        store.prune().unwrap();
+        assert_eq!(blob_count(home), 3, "manifest, config and the site layer");
+        assert_eq!(store.load_tree(&solo).unwrap().digest(), t.digest());
+    }
+
+    #[test]
+    fn index_images_are_kept_removed_and_saved_with_every_platform() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let id = store.add_image(&t, &both()).unwrap().id;
+        store.tag(&id, &lr("blog:1")).unwrap();
+        let before = blob_count(home);
+        let view = store.gc_view().unwrap();
+        assert_eq!(view.live.len(), 1 + 2 + 2 + 1);
+        assert!(view.live.contains(&id[7..].to_string()));
+        let p = store.prune().unwrap();
+        assert_eq!(
+            (p.manifests, p.blobs),
+            (0, 0),
+            "a tagged index image keeps all its blobs"
+        );
+        assert_eq!(blob_count(home), before);
+        // the layout is the stored image: index, every platform's manifest and config, the layer once
+        let layout = store.layout_of(&id, Some("blog:1")).unwrap();
+        let blobs = layout
+            .entries()
+            .filter(|(p, _)| p.starts_with("/blobs/"))
+            .count();
+        assert_eq!(blobs, 1 + 2 + 2 + 1);
+        let top: serde_json::Value =
+            serde_json::from_slice(&layout.get("/index.json").unwrap().bytes).unwrap();
+        assert_eq!(top["manifests"][0]["mediaType"], media::INDEX);
+        assert_eq!(top["manifests"][0]["digest"], id);
+        // rmi removes the image; prune reclaims every platform's blobs
+        let r = store.remove_image("blog:1", false).unwrap();
+        assert_eq!(r.deleted.as_deref(), Some(id.as_str()));
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(
+            store.prune().unwrap().blobs,
+            before,
+            "every platform's blobs go"
+        );
+        assert_eq!(blob_count(home), 0);
+        // an untagged index image is dropped by prune too, with all its blobs
+        store.add_image(&t, &both()).unwrap();
+        let p = store.prune().unwrap();
+        assert_eq!((p.manifests, p.blobs), (1, before));
+        assert_eq!(blob_count(home), 0);
+    }
+
+    #[test]
+    fn a_corrupt_index_is_a_store_error() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let id = store.add_image(&t, &both()).unwrap().id;
+        // an index that lists no platform, filed under its own digest
+        let empty = br#"{"manifests":[],"mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}"#;
+        let fake = store.put_small_blob(empty).unwrap();
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.join("index.json")).unwrap()).unwrap();
+        stored["manifests"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "mediaType": media::INDEX, "digest": fake, "size": empty.len()
+            }));
+        fs::write(home.join("index.json"), stored.to_string()).unwrap();
+        let e = store.details(&fake).unwrap_err();
+        assert_eq!(e.code, E_STORE);
+        assert!(e.to_string().contains("corrupt"), "{e}");
+        // a platform manifest changed on disk is caught by its digest
+        let idx = crate::export::oci::parse_index(&store.read_blob(&id, None).unwrap()).unwrap();
+        fs::write(
+            home.join("blobs/sha256")
+                .join(&idx.manifests[1].digest[7..]),
+            b"tampered",
+        )
+        .unwrap();
+        assert_eq!(
+            store.details(&id).unwrap().platforms.len(),
+            2,
+            "the first platform is intact"
+        );
+        let e = store.layout_of(&id, None).unwrap_err();
+        assert_eq!(e.code, E_STORE);
+        assert!(e.to_string().contains("corrupt"), "{e}");
     }
 
     #[test]
@@ -1421,13 +1788,13 @@ mod tests {
             .unwrap()
             .id;
         let size = store.read_blob(&id, None).unwrap().len() as u64;
-        let prov = attestation_referrer(&id, size, SLSA, serde_json::json!({ "v": 1 }));
-        let sbom = attestation_referrer(&id, size, CYCLONEDX, serde_json::json!({}));
+        let prov = attestation_referrer(&id, size, None, SLSA, serde_json::json!({ "v": 1 }));
+        let sbom = attestation_referrer(&id, size, None, CYCLONEDX, serde_json::json!({}));
         store
             .put_referrers(&id, &[prov.clone(), sbom.clone()])
             .unwrap();
         // a newer provenance replaces the old one; the SBOM stays
-        let prov2 = attestation_referrer(&id, size, SLSA, serde_json::json!({ "v": 2 }));
+        let prov2 = attestation_referrer(&id, size, None, SLSA, serde_json::json!({ "v": 2 }));
         store.put_referrers(&id, &[prov2.clone()]).unwrap();
         let list: Vec<String> = store
             .referrer_descriptors(&id)

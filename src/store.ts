@@ -13,15 +13,21 @@ import {
   decodeIndex,
   encodeIndex,
   extractImageFiles,
+  buildOciIndex,
+  layoutFromBlobs,
   layoutTree,
+  MEDIA,
   OCI_LAYOUT_BYTES,
   parseConfig,
+  parseIndex,
   parseManifest,
+  parsePlatforms,
   siteLayerIndex,
   siteLayerIndices,
   type IndexEntry,
   type OciOptions,
   type ParsedConfig,
+  type ParsedIndex,
   type ParsedManifest,
 } from './oci.js';
 import { looksLikeImageId, parseLocalRef, refKey, type ImageRef } from './ref.js';
@@ -41,7 +47,10 @@ import type { Tree } from './tree.js';
  *   servers/             site server state and logs (see servers.ts)
  *   lock                 advisory lock for mutations
  *
- * IMAGE ID = the manifest digest. All writes are temp file + rename, mutations hold the lock, and every
+ * IMAGE ID = the manifest digest, or the image index digest for a multi-platform image (`build --platform
+ * linux/amd64,linux/arm64`): its index entry has mediaType application/vnd.oci.image.index.v1+json, the blobs
+ * hold the index and one manifest per platform, and the site layers are shared. Everything that reads an image's
+ * files reads them from the first platform's manifest (they are the same in every one). All writes are temp file + rename, mutations hold the lock, and every
  * blob is digest-verified when read (corruption is E_STORE).
  */
 
@@ -54,6 +63,8 @@ export interface ImageSummary {
   readonly files: number;
   /** Total bytes of the site's files (uncompressed). */
   readonly size: number;
+  /** `os/arch` of each platform: one for an image, several (sorted) for a multi-platform image. */
+  readonly platforms: readonly string[];
 }
 
 export interface ImageDetails extends ImageSummary {
@@ -73,6 +84,27 @@ export function resolveStoreHome(env: NodeJS.ProcessEnv = process.env): string {
 
 function storeError(msg: string, cause?: unknown): SitefileError {
   return new SitefileError('E_STORE', msg, undefined, cause === undefined ? undefined : { cause });
+}
+
+/**
+ * An older sitefile does not know image indexes: its `tag`, `rmi` and `build -t` rewrite every entry of
+ * `index.json` as a plain manifest, so a multi-platform image they touched is listed as a single image whose
+ * blob is an index. Said plainly, with the way out, instead of as a generic corruption.
+ */
+function refuseIndexAsImage(id: string, bytes: Uint8Array): void {
+  let j: unknown;
+  try {
+    j = JSON.parse(Buffer.from(bytes).toString('utf8'));
+  } catch {
+    return;
+  }
+  const o = j as { manifests?: unknown; mediaType?: unknown } | null;
+  if (o === null || typeof o !== 'object' || !Array.isArray(o.manifests) || (o.mediaType !== undefined && o.mediaType !== MEDIA.index)) return;
+  throw storeError(
+    `image ${shortId(id)} is a multi-platform image (an image index) but index.json lists it as a single-platform image: ` +
+      `an older sitefile that ran tag, rmi or build -t on this store rewrote the entry. Rebuild it (sitefile build -t <name> --platform ...) or pull it again; ` +
+      `'sitefile rmi' and 'image prune' remove the entry and its blobs`,
+  );
 }
 
 function errCode(e: unknown): string | undefined {
@@ -319,6 +351,7 @@ export class Store {
 
   /** Store a tree as an OCI image (idempotent: identical content and options give the same ID). Untagged. */
   async addImage(tree: Tree, options: OciOptions = {}, now: Date = new Date()): Promise<{ id: string; created: boolean }> {
+    if (parsePlatforms(options.platform).length > 1) return this.addImageIndex(tree, options, now);
     const img = buildOciImage(tree, options);
     return this.withLock(async () => {
       await this.putBlob(img.layerDigest, img.layerBytes);
@@ -333,12 +366,56 @@ export class Store {
     });
   }
 
-  /** Manifest and config of an image, digest-verified (not its layer). */
+  /**
+   * Store a multi-platform image (`options.platform` lists two or more): the site layers once, a config and a
+   * manifest per platform, and the image index, whose digest is the image ID.
+   */
+  private async addImageIndex(tree: Tree, options: OciOptions, now: Date): Promise<{ id: string; created: boolean }> {
+    const idx = buildOciIndex(tree, options);
+    return this.withLock(async () => {
+      for (const { image: img } of idx.images) {
+        await this.putBlob(img.layerDigest, img.layerBytes);
+        for (const [d, b] of img.extraLayers ?? []) await this.putBlob(d, b);
+        await this.putBlob(img.configDigest, img.configBytes);
+        await this.putBlob(img.manifestDigest, img.manifestBytes);
+      }
+      await this.putBlob(idx.indexDigest, idx.indexBytes);
+      const entries = await this.readIndex();
+      if (entries.some((e) => e.digest === idx.indexDigest)) return { id: idx.indexDigest, created: false };
+      await fs.rm(this.referrersFile(idx.indexDigest), { force: true });
+      await this.writeIndex([...entries, { mediaType: MEDIA.index, digest: idx.indexDigest, size: idx.indexBytes.byteLength, stored: now.toISOString() }]);
+      return { id: idx.indexDigest, created: true };
+    });
+  }
+
+  /**
+   * The platform manifests of an image index in the store: `{digest, size, platform}`, in index order.
+   * Undefined when `id` is an ordinary image manifest.
+   */
+  private async indexChildren(entry: IndexEntry): Promise<ParsedIndex | undefined> {
+    if (entry.mediaType !== MEDIA.index) return undefined;
+    const bytes = await this.readBlob(entry.digest, entry.size);
+    try {
+      const idx = parseIndex(bytes);
+      if (idx.manifests.length === 0) throw new Error('it lists no platform');
+      return idx;
+    } catch (e) {
+      throw storeError(`image ${shortId(entry.digest)} is corrupt: ${(e as Error).message}`, e);
+    }
+  }
+
+  /**
+   * Manifest and config of an image, digest-verified (not its layer). For a multi-platform image these are the
+   * first platform's (its site layers are every platform's), `id` stays the index digest, and `platforms` lists all.
+   */
   async details(id: string): Promise<ImageDetails> {
     const entries = (await this.readIndex()).filter((e) => e.digest === id);
     const first = entries[0];
     if (!first) throw new SitefileError('E_NOT_FOUND', `no such image: ${shortId(id)}`);
-    const manifestBytes = await this.readBlob(id, first.size);
+    const children = await this.indexChildren(first);
+    const child = children?.manifests[0];
+    const manifestBytes = child ? await this.readBlob(child.digest, child.size) : await this.readBlob(id, first.size);
+    if (!child) refuseIndexAsImage(id, manifestBytes);
     let manifest: ParsedManifest;
     let config: ParsedConfig;
     try {
@@ -348,13 +425,15 @@ export class Store {
       if (e instanceof SitefileError) throw e;
       throw storeError(`image ${shortId(id)} is corrupt: ${(e as Error).message}`, e);
     }
+    const notes = children?.annotations ?? manifest.annotations;
     const stored = entries.map((e) => e.stored).filter((s): s is string => !!s).sort()[0] ?? config.created;
     return {
       id,
       tags: entries.flatMap((e) => (e.refName ? [e.refName] : [])),
       created: stored,
-      files: Number(manifest.annotations[ANN.files] ?? 0),
-      size: Number(manifest.annotations[ANN.size] ?? 0),
+      files: Number(notes[ANN.files] ?? 0),
+      size: Number(notes[ANN.size] ?? 0),
+      platforms: children ? children.manifests.map((m) => m.platform) : [`${config.os}/${config.architecture}`],
       manifest,
       config,
       root: config.labels[ANN.root] ?? '/',
@@ -381,6 +460,20 @@ export class Store {
    * Includes every layer, so an image built on a BASE is self-contained.
    */
   async layoutOf(id: string, refName?: string): Promise<Tree> {
+    const first = (await this.readIndex()).find((e) => e.digest === id);
+    const children = first ? await this.indexChildren(first) : undefined;
+    if (first && children) {
+      // A multi-platform image: the index, then every platform's manifest, config and layers.
+      const blobs = new Map<string, Uint8Array>([[id, await this.readBlob(id, first.size)]]);
+      for (const c of children.manifests) {
+        const bytes = await this.readBlob(c.digest, c.size);
+        blobs.set(c.digest, bytes);
+        const m = parseManifest(bytes);
+        blobs.set(m.config.digest, await this.readBlob(m.config.digest, m.config.size));
+        for (const l of m.layers) if (!blobs.has(l.digest)) blobs.set(l.digest, await this.readBlob(l.digest, l.size));
+      }
+      return layoutFromBlobs(id, first.size, MEDIA.index, blobs, refName, await this.referrers(id));
+    }
     const d = await this.details(id);
     const site = d.manifest.layers[siteLayerIndex(d.manifest, d.config)];
     if (!site) throw new SitefileError('E_STORE', `image ${shortId(id)} is not a Sitefile image and cannot be saved`);
@@ -479,8 +572,8 @@ export class Store {
   async list(): Promise<ImageSummary[]> {
     const out: ImageSummary[] = [];
     for (const id of [...new Set((await this.readIndex()).map((e) => e.digest))]) {
-      const { id: _i, tags, created, files, size } = await this.details(id);
-      out.push({ id, tags, created, files, size });
+      const { id: _i, tags, created, files, size, platforms } = await this.details(id);
+      out.push({ id, tags, created, files, size, platforms });
     }
     return out.sort((a, b) => (a.created < b.created ? 1 : a.created > b.created ? -1 : a.id < b.id ? -1 : 1));
   }
@@ -522,7 +615,7 @@ export class Store {
       // The old target stays as an untagged image if this was its last tag (writeIndex adds the dangling entry).
       if (previous && !next.some((e) => e.digest === previous.digest)) next.push({ ...previous, refName: undefined });
       const stored = entries.find((e) => e.digest === id && e.stored)?.stored;
-      next.push({ digest: id, size: mine.size, refName: key, stored });
+      next.push({ ...(mine.mediaType ? { mediaType: mine.mediaType } : {}), digest: id, size: mine.size, refName: key, stored });
       await this.writeIndex(next);
     });
     return key;
@@ -567,22 +660,38 @@ export class Store {
   }
 
   /**
+   * Blob hexes an image uses: its manifest, config and layers, and for a multi-platform image the index and
+   * every platform's. An unreadable manifest throws, so nothing is evicted on a guess.
+   */
+  private async imageBlobHexes(id: string, entries: readonly IndexEntry[]): Promise<string[]> {
+    const entry = entries.find((e) => e.digest === id);
+    const manifestsOf = async (digest: string, size?: number): Promise<string[]> => {
+      let m: ParsedManifest;
+      try {
+        const bytes = await this.readBlob(digest, size);
+        if (digest === id) refuseIndexAsImage(id, bytes);
+        m = parseManifest(bytes);
+      } catch (e) {
+        if (e instanceof SitefileError) throw e;
+        throw storeError(`image ${shortId(id)} is corrupt: ${(e as Error).message}`, e);
+      }
+      return [digest, m.config.digest, ...m.layers.map((l) => l.digest)].map((d) => d.slice(7));
+    };
+    const children = entry ? await this.indexChildren(entry) : undefined;
+    if (!children) return manifestsOf(id);
+    const out = [id.slice(7)];
+    for (const c of children.manifests) out.push(...(await manifestsOf(c.digest, c.size)));
+    return out;
+  }
+
+  /**
    * What the size limit may evict: `live` holds the blob hexes of tagged images (never evicted),
    * `untagged` each untagged image with the blobs it uses. An unreadable tagged manifest throws
    * (its blobs are unknown, so nothing may be evicted).
    */
   async gcView(): Promise<{ live: Set<string>; untagged: Array<{ id: string; blobs: string[] }> }> {
     const entries = await this.readIndex();
-    const blobsOf = async (id: string): Promise<string[]> => {
-      let m: ParsedManifest;
-      try {
-        m = parseManifest(await this.readBlob(id));
-      } catch (e) {
-        if (e instanceof SitefileError) throw e;
-        throw storeError(`image ${shortId(id)} is corrupt: ${(e as Error).message}`, e);
-      }
-      return [...[id, m.config.digest, ...m.layers.map((l) => l.digest)].map((d) => d.slice(7)), ...(await this.referrerBlobHexes(id))];
-    };
+    const blobsOf = async (id: string): Promise<string[]> => [...(await this.imageBlobHexes(id, entries)), ...(await this.referrerBlobHexes(id))];
     const live = new Set<string>();
     for (const id of new Set(entries.filter((e) => e.refName).map((e) => e.digest))) for (const h of await blobsOf(id)) live.add(h);
     const untagged: Array<{ id: string; blobs: string[] }> = [];
@@ -611,10 +720,8 @@ export class Store {
       await this.writeIndex(keep);
       const live = new Set<string>();
       for (const id of new Set(keep.map((e) => e.digest))) {
-        const d = await this.details(id);
-        live.add(id.slice(7));
-        live.add(d.manifest.config.digest.slice(7));
-        for (const l of d.manifest.layers) live.add(l.digest.slice(7));
+        await this.details(id); // a corrupt image stops the prune before anything is deleted
+        for (const h of await this.imageBlobHexes(id, entries)) live.add(h);
         for (const h of await this.referrerBlobHexes(id)) live.add(h);
       }
       // Attestation lists of images that are gone.

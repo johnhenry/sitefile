@@ -117,6 +117,9 @@ pub struct BuildFacts {
     pub platform: String,
     pub imports: Vec<ImportFact>,
     pub base: Option<(String, String)>,
+    /// With two or more platforms: each platform's BASE (platform, name, manifest digest), in platform
+    /// order. `base` is the first one's. Empty for a single-platform build.
+    pub bases: Vec<(String, String, String)>,
     /// `FROM image` stage bases, in stage order: (FROM line, image name, image digest, the qualified name of
     /// the imported Sitefile (IMPORT … AS sitefile) whose stage it is).
     pub images: Vec<(u32, String, String, Option<String>)>,
@@ -140,6 +143,8 @@ pub struct ImportFact {
 pub struct AttestSubject<'a> {
     pub digest: &'a str,
     pub size: u64,
+    /// The subject's media type: an image manifest (`None`) or, for a multi-platform image, an image index.
+    pub media_type: Option<&'a str>,
     pub files: &'a Tree,
     pub root: &'a str,
     pub title: Option<&'a str>,
@@ -258,12 +263,25 @@ pub fn build_facts_with(
         sitefile_digest: sha256(&bytes),
         args,
         redacted_args,
-        platform: platform.unwrap_or("linux/amd64").to_string(),
+        // A list is recorded sorted and without repeats, as the image index lists it.
+        platform: match platform {
+            None => "linux/amd64".to_string(),
+            Some(p) => crate::export::oci::parse_platforms(Some(p))?.join(","),
+        },
         imports,
         base: result
             .base
             .as_ref()
             .map(|b| (b.name.clone(), b.manifest_digest.clone())),
+        bases: if result.bases.len() > 1 {
+            result
+                .bases
+                .iter()
+                .map(|(p, b)| (p.clone(), b.name.clone(), b.manifest_digest.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        },
         images: result
             .images
             .iter()
@@ -276,6 +294,23 @@ pub fn build_facts_with(
             None => label_rel,
         },
     })
+}
+
+/// The BASE images of a build: one per platform when there are several (named `base:<os>/<arch>`), else the
+/// single `base` (no platform in its name, so a single-platform build's attestations are unchanged).
+fn base_entries(facts: &BuildFacts) -> Vec<(Option<&str>, &str, &str)> {
+    if !facts.bases.is_empty() {
+        return facts
+            .bases
+            .iter()
+            .map(|(p, n, d)| (Some(p.as_str()), n.as_str(), d.as_str()))
+            .collect();
+    }
+    facts
+        .base
+        .iter()
+        .map(|(n, d)| (None, n.as_str(), d.as_str()))
+        .collect()
 }
 
 fn hex(digest: &str) -> &str {
@@ -337,8 +372,12 @@ pub fn provenance_predicate(facts: &BuildFacts, epoch: Option<u64>) -> Value {
         }
         deps.push(d);
     }
-    if let Some((name, digest)) = &facts.base {
-        let mut d = json!({ "name": "base", "uri": name, "digest": { "sha256": hex(digest) } });
+    for (platform, name, digest) in base_entries(facts) {
+        let label = match platform {
+            None => "base".to_string(),
+            Some(p) => format!("base:{p}"),
+        };
+        let mut d = json!({ "name": label, "uri": name, "digest": { "sha256": hex(digest) } });
         if let Some(pin) = facts.pins.as_ref().and_then(|p| p.base) {
             d["annotations"] = json!({ "dev.sitefile.pin": pin });
         }
@@ -366,9 +405,13 @@ pub fn sbom_predicate(
         metadata["timestamp"] = Value::String(iso_of(Some(e)));
     }
     let mut components = Vec::new();
-    if let Some((name, digest)) = &facts.base {
+    for (platform, name, digest) in base_entries(facts) {
+        let bom_ref = match platform {
+            None => "base".to_string(),
+            Some(p) => format!("base:{p}"),
+        };
         components.push(
-            json!({ "type": "container", "bom-ref": "base", "name": name, "version": digest }),
+            json!({ "type": "container", "bom-ref": bom_ref, "name": name, "version": digest }),
         );
     }
     let prefix = format!("{}:", facts.label);
@@ -400,6 +443,7 @@ pub fn sbom_predicate(
 pub fn attestation_referrer(
     subject_digest: &str,
     subject_size: u64,
+    subject_media_type: Option<&str>,
     predicate_type: &str,
     predicate: Value,
 ) -> Referrer {
@@ -424,7 +468,7 @@ pub fn attestation_referrer(
         "artifactType": IN_TOTO,
         "config": { "mediaType": EMPTY_CONFIG, "digest": empty, "size": EMPTY_JSON.len() },
         "layers": [{ "mediaType": IN_TOTO, "digest": layer_digest, "size": statement.len(), "annotations": annotations }],
-        "subject": { "mediaType": media::MANIFEST, "digest": subject_digest, "size": subject_size },
+        "subject": { "mediaType": subject_media_type.unwrap_or(media::MANIFEST), "digest": subject_digest, "size": subject_size },
         "annotations": annotations,
     }))
     .into_bytes();
@@ -459,6 +503,7 @@ pub fn make_attestations(
         out.push(attestation_referrer(
             subject.digest,
             subject.size,
+            subject.media_type,
             SLSA,
             provenance_predicate(facts, epoch),
         ));
@@ -467,6 +512,7 @@ pub fn make_attestations(
         out.push(attestation_referrer(
             subject.digest,
             subject.size,
+            subject.media_type,
             CYCLONEDX,
             sbom_predicate(subject, facts, epoch),
         ));
@@ -562,10 +608,76 @@ mod tests {
                 git_commit: None,
             }],
             base: None,
+            bases: Vec::new(),
             images: Vec::new(),
             pins: None,
             label: "ctx/Sitefile".into(),
         }
+    }
+
+    #[test]
+    fn every_platforms_base_is_recorded_and_one_platform_keeps_its_one_base() {
+        let amd = (
+            "linux/amd64".to_string(),
+            "r.example/base:1".to_string(),
+            sha256(b"amd"),
+        );
+        let arm = (
+            "linux/arm64".to_string(),
+            "r.example/base:1".to_string(),
+            sha256(b"arm"),
+        );
+        let one = BuildFacts {
+            base: Some(("r.example/base:1".into(), amd.2.clone())),
+            ..facts()
+        };
+        let two = BuildFacts {
+            bases: vec![amd.clone(), arm.clone()],
+            ..one.clone()
+        };
+        let named = |f: &BuildFacts| -> Vec<(String, String)> {
+            provenance_predicate(f, None)["buildDefinition"]["resolvedDependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|d| d["name"].as_str().unwrap().starts_with("base"))
+                .map(|d| {
+                    (
+                        d["name"].as_str().unwrap().to_string(),
+                        d["digest"]["sha256"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(named(&one), [("base".to_string(), hex(&amd.2).to_string())]);
+        assert_eq!(
+            named(&two),
+            [
+                ("base:linux/amd64".to_string(), hex(&amd.2).to_string()),
+                ("base:linux/arm64".to_string(), hex(&arm.2).to_string())
+            ]
+        );
+        let sbom = |f: &BuildFacts| -> Vec<String> {
+            let tree = Tree::from_files(vec![]).unwrap();
+            let digest = sha256(b"i");
+            let subject = AttestSubject {
+                digest: &digest,
+                size: 1,
+                media_type: None,
+                files: &tree,
+                root: "/",
+                title: None,
+            };
+            sbom_predicate(&subject, f, None)["components"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["type"] == "container")
+                .map(|c| c["bom-ref"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(sbom(&one), ["base"]);
+        assert_eq!(sbom(&two), ["base:linux/amd64", "base:linux/arm64"]);
     }
 
     #[test]
@@ -656,6 +768,7 @@ mod tests {
         let subject = AttestSubject {
             digest: "sha256:00",
             size: 1,
+            media_type: None,
             files: &tree,
             root: "/srv/www",
             title: Some("ctx"),
@@ -671,7 +784,13 @@ mod tests {
 
     #[test]
     fn referrer_manifest_points_at_the_subject_and_round_trips() {
-        let r = attestation_referrer(&format!("sha256:{}", "c".repeat(64)), 509, SLSA, json!({}));
+        let r = attestation_referrer(
+            &format!("sha256:{}", "c".repeat(64)),
+            509,
+            None,
+            SLSA,
+            json!({}),
+        );
         let m: Value = serde_json::from_slice(&r.blobs[0].1).unwrap();
         assert_eq!(m["subject"]["size"], 509);
         assert_eq!(m["artifactType"], IN_TOTO);

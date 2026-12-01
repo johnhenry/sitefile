@@ -164,7 +164,9 @@ Options:
       --sbom                   attach an SBOM attestation (CycloneDX: every file with its SHA-256);
                                both are OCI 1.1 referrers of the image (its ID does not change),
                                written into the oci export and kept with -t images for push
-      --platform <os/arch>     oci image platform (default linux/amd64); with a BASE, the platform pulled
+      --platform <os/arch>     oci image platform (default linux/amd64); with a BASE, the platform pulled.
+                               A list (linux/amd64,linux/arm64) writes one image index over a manifest per
+                               platform, the site layer shared; its digest is the image ID
       --base <image>           build the oci image on <image> (runnable; overrides EXPORT ... AS oci BASE);
                                a bare name means Docker Hub. Pin it: nginx:alpine@sha256:...
       --insecure-registry <h>  allow plain http to registry host[:port] (repeatable; localhost always may)

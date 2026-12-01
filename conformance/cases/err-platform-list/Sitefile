@@ -1,0 +1,6 @@
+# An empty element in a --platform list is a usage error.
+FROM scratch
+COPY <<HTML /index.html
+<h1>hello</h1>
+HTML
+EXPORT / AS oci
