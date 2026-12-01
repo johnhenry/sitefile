@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #PR):
+- **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #351, commit 6a6102a0):
   `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
   `bucket snapshot <name> -t <tag>` (an image of the bucket's current files: the image `build -t` makes from a recipe
   that copies them, same ID) and `bucket restore <tag> <name>`. A bucket is plain files under
