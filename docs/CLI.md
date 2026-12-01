@@ -2146,7 +2146,8 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   starts nothing. A path becomes a folder under `volumes` (mounted read-only at `/site`), anything else an
   `image`; `publish` becomes one `ports` entry; every service carries `dev.sitefile.site: "true"`, and `spa`
   its label. Paths stay relative, so save the output next to the servers file. `up` reads the result back as
-  the same servers. It has no `image` for a folder, which `docker compose` requires.
+  the same servers. It has no `image` for a folder, which `docker compose` requires. A `source: bucket:<name>`
+  is written as an `image`, which a Compose file does not serve (below).
 - Not read: anchors, aliases and `<<` merge keys (the YAML reader has none; such a file is `E_DATA` naming
   the line), variable interpolation (`${VAR}`), `include`, `extends`, `env_file`, and service names on the
   command line. A bucket as a volume source is left for a follow-up.
