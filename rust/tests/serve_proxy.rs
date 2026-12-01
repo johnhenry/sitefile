@@ -4,7 +4,9 @@
 
 use sitefile::resources::network::NetworkSettings;
 use sitefile::resources::types::DEFAULT_FETCH_POLICY;
-use sitefile::server::{handle_request, ServeProxy, SiteServerOptions};
+use sitefile::server::{
+    check_options, handle_request, handle_site_request, ServeProxy, SiteServerOptions,
+};
 use sitefile::tree::{make_file, Tree};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -37,6 +39,12 @@ fn upstream() -> (String, Arc<Mutex<Vec<(String, Vec<String>)>>>) {
             s.lock().unwrap().push((line.trim().to_string(), headers));
             let reply = if path.contains("big") {
                 format!("HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\nconnection: close\r\ncontent-length: 2000\r\n\r\n{}", "x".repeat(2000))
+            } else if path.contains("nocontent") {
+                "HTTP/1.1 204 No Content\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc"
+                    .to_string()
+            } else if path.contains("notmod") {
+                "HTTP/1.1 304 Not Modified\r\ncontent-length: 3\r\nconnection: close\r\n\r\nabc"
+                    .to_string()
             } else if path.contains("moved") {
                 "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else {
@@ -209,4 +217,117 @@ fn auth_covers_proxied_paths_and_compress_leaves_them_alone() {
     assert_eq!(big.status, 200);
     assert_eq!(big.header("content-encoding"), None);
     assert_eq!(big.body, "x".repeat(2000).into_bytes());
+}
+
+const PROXY_FAILED: &str = "502 Bad Gateway: the request could not be proxied\n";
+
+#[test]
+fn the_library_handler_answers_a_failed_proxy_request_with_a_fixed_message_and_no_redirects_or_cookies(
+) {
+    let (origin, _) = upstream();
+    let rules = format!("/api/* {origin}/r/:splat 200\n/other/* http://localhost:1/:splat 200\n");
+    let t = tree(&[("/index.html", "home"), ("/_redirects", &rules)]);
+    let options = SiteServerOptions {
+        proxy: Some(proxy(vec![("/p".into(), origin.clone())], &["127.0.0.1"])),
+        ..Default::default()
+    };
+    let h = req(&[]);
+    // a refusal says nothing about why (the command-line server's adapter names the flag to add)
+    let refused = handle_site_request(&t, &options, "GET", "/other/z", &h);
+    assert_eq!(refused.status, 502);
+    assert_eq!(String::from_utf8_lossy(&refused.body), PROXY_FAILED);
+    let operator = handle_request(&t, &options, "GET", "/other/z", &h);
+    assert!(String::from_utf8_lossy(&operator.body).contains("E_HOST_BLOCKED"));
+    // an upstream redirect is an upstream error here, and passed on by the adapter
+    let moved = handle_site_request(&t, &options, "GET", "/p/moved", &h);
+    assert_eq!(moved.status, 502);
+    assert_eq!(moved.header("location"), None);
+    assert_eq!(String::from_utf8_lossy(&moved.body), PROXY_FAILED);
+    assert_eq!(
+        handle_request(&t, &options, "GET", "/p/moved", &h).status,
+        302
+    );
+    // the upstream's cookies are not set on this origin by the library; the adapter passes them on
+    let ok = handle_site_request(&t, &options, "GET", "/p/x", &h);
+    assert_eq!(ok.status, 201);
+    assert!(!ok.headers.iter().any(|(k, _)| k == "set-cookie"));
+    assert_eq!(ok.header("x-up"), Some("yes"));
+    assert!(handle_request(&t, &options, "GET", "/p/x", &h)
+        .headers
+        .iter()
+        .any(|(k, _)| k == "set-cookie"));
+    // no proxy at all: every rule is the same fixed 502
+    let none = handle_site_request(&t, &SiteServerOptions::default(), "GET", "/api/z", &h);
+    assert_eq!(
+        (none.status, String::from_utf8_lossy(&none.body).to_string()),
+        (502, PROXY_FAILED.to_string())
+    );
+}
+
+#[test]
+fn the_default_policy_never_connects_to_a_loopback_or_link_local_target() {
+    // a rule to a listener on this machine, and to the cloud metadata address: neither is connected to
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let port = l.local_addr().unwrap().port();
+    let rules = format!(
+        "/a http://127.0.0.1:{port}/ 200\n/b https://127.0.0.1:{port}/ 200\n/c http://169.254.169.254/latest 200\n"
+    );
+    let t = tree(&[("/index.html", "home"), ("/_redirects", &rules)]);
+    let with_policy = SiteServerOptions {
+        proxy: Some(ServeProxy {
+            routes: vec![],
+            policy: DEFAULT_FETCH_POLICY,
+        }),
+        ..Default::default()
+    };
+    for options in [SiteServerOptions::default(), with_policy] {
+        for p in ["/a", "/b", "/c"] {
+            let r = handle_site_request(&t, &options, "GET", p, &req(&[]));
+            assert_eq!(r.status, 502, "{p}");
+            assert_eq!(String::from_utf8_lossy(&r.body), PROXY_FAILED, "{p}");
+        }
+    }
+    assert!(l.accept().is_err(), "a connection reached the listener");
+}
+
+#[test]
+fn an_upstream_204_or_304_that_names_a_body_is_answered_without_one_not_a_crash() {
+    // The HTTP client drops a body the status cannot have (RFC 9110), so the handler never sees one: it answers the status
+    // with no body (the TypeScript handler's injected fetch can hand over bytes with such a status, which it answers 502).
+    let (origin, _) = upstream();
+    let t = tree(&[("/index.html", "home")]);
+    let options = SiteServerOptions {
+        proxy: Some(proxy(vec![("/p".into(), origin)], &["127.0.0.1"])),
+        ..Default::default()
+    };
+    for (p, status) in [("/p/nocontent", 204), ("/p/notmod", 304)] {
+        for r in [
+            handle_site_request(&t, &options, "GET", p, &req(&[])),
+            handle_request(&t, &options, "GET", p, &req(&[])),
+        ] {
+            assert_eq!(r.status, status, "{p}");
+            assert!(r.body.is_empty(), "{p}");
+        }
+    }
+}
+
+#[test]
+fn a_base_or_rewrite_base_that_cannot_be_normalized_is_refused_at_construction() {
+    let bad = SiteServerOptions {
+        base: Some(Arc::new(|| Some("/a/../b".to_string()))),
+        ..Default::default()
+    };
+    assert!(check_options(&bad).is_err());
+    let ok = SiteServerOptions {
+        base: Some(Arc::new(|| Some("secret".to_string()))),
+        rewrite_base: Some(Arc::new(|| Some("https://example.com/blog/".to_string()))),
+        ..Default::default()
+    };
+    assert!(check_options(&ok).is_ok());
+    let rewrite = SiteServerOptions {
+        rewrite_base: Some(Arc::new(|| Some("example.com".to_string()))),
+        ..Default::default()
+    };
+    assert!(check_options(&rewrite).is_err());
 }

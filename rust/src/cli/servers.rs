@@ -905,15 +905,25 @@ fn respond_stdin(shared: &crate::server::SharedTree, options: &SiteServerOptions
     std::io::stdin()
         .read_to_string(&mut text)
         .map_err(|e| SitefileError::plain(E_SERVER, format!("cannot read stdin: {e}")))?;
-    let requests: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| SitefileError::plain(E_SERVER, format!("stdin is not JSON: {e}")))?;
+    crate::server::check_options(options)?;
+    let bad = || {
+        SitefileError::plain(
+            E_USAGE,
+            "--respond-stdin expects a JSON array of requests ({ method, target, headers }) on stdin",
+        )
+    };
+    let requests: serde_json::Value = serde_json::from_str(&text).map_err(|_| bad())?;
+    let requests = match requests {
+        serde_json::Value::Array(a) if a.iter().all(serde_json::Value::is_object) => a,
+        _ => return Err(bad()),
+    };
     let tree = shared
         .read()
         .map_err(|_| SitefileError::plain(E_SERVER, "the tree lock is poisoned"))?
         .clone();
     let rules = crate::server::SiteRules::from_tree_with(&tree, options.content.as_deref());
     let mut answers = Vec::new();
-    for r in requests.as_array().map(Vec::as_slice).unwrap_or(&[]) {
+    for r in &requests {
         let method = r["method"].as_str().unwrap_or("GET");
         let target = r["target"].as_str().unwrap_or("/");
         let mut headers = std::collections::HashMap::new();
@@ -923,7 +933,8 @@ fn respond_stdin(shared: &crate::server::SharedTree, options: &SiteServerOptions
                 val.as_str().unwrap_or("").to_string(),
             );
         }
-        let res = crate::server::respond_site(&tree, &rules, options, method, target, &headers);
+        let res =
+            crate::server::respond_site_operator(&tree, &rules, options, method, target, &headers);
         answers.push(serde_json::json!({
             "status": res.status,
             "headers": res.headers,
@@ -934,7 +945,32 @@ fn respond_stdin(shared: &crate::server::SharedTree, options: &SiteServerOptions
     Ok(0)
 }
 
+/// `--respond-stdin` has no listener, so what belongs to one is a usage error, not something silently ignored (or,
+/// for `-d`, a real server): detaching, watching, a bind address, TLS and authentication. The same refusal as
+/// the TypeScript CLI's (`refuseWithRespondStdin` in src/cli/servers.ts).
+fn refuse_with_respond_stdin(v: &Parsed) -> Result<()> {
+    for (flag, shown) in [
+        ("detach", "-d"),
+        ("watch", "--watch"),
+        ("publish", "-p"),
+        ("tls-cert", "--tls-cert"),
+        ("tls-key", "--tls-key"),
+        ("auth", "--auth"),
+        ("auth-file", "--auth-file"),
+    ] {
+        if v.has(flag) {
+            return usage(format!(
+                "--respond-stdin answers without a listener: it takes no {shown}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_serve(v: &Parsed) -> Result<i32> {
+    if v.flag("respond-stdin") {
+        refuse_with_respond_stdin(v)?;
+    }
     if v.flag("watch") && !v.flag("detach") {
         return serve_watch(v);
     }
