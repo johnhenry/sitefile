@@ -12,4 +12,4 @@ export { Tree, makeFile, type FileNode, type ConflictPolicy } from './tree.js';
 export { DEFAULT_ARCHIVE_LIMITS, DEFAULT_FETCH_POLICY, type ArchiveLimits, type FetchPolicy, type Resource } from './resources/types.js';
 export { networkFromEnv, mergeNetwork, networkProblem, hostMatches, type NetworkSettings } from './resources/network.js';
 export { extractArchive } from './resources/archive.js';
-export { createSiteHandler, createSiteResponder, type SiteContent, type SiteFile, type SiteHandlerOptions, type SiteProxy, type SiteProxyResponse, type SiteReply, type SiteRequest, type SiteTree } from './site-handler.js';
+export { createSiteHandler, createSiteResponder, type CachePreview, type HtmlHandling, type RoutingProfile, type SiteContent, type SiteFile, type SiteHandlerOptions, type SiteProxy, type SiteProxyResponse, type SiteReply, type SiteRequest, type SiteTree } from './site-handler.js';

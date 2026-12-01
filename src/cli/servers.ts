@@ -320,6 +320,7 @@ const run: Command = {
     sync: { type: 'string' },
   },
   async run(v, pos) {
+    if (v['respond-stdin']) refuseWithRespondStdin(v);
     if (v.watch && !v.detach) return serveWatch(v, pos);
     // `-d --watch`: a plain directory re-read on change, or a build context built and rebuilt on change,
     // by the detached worker (with live reload).
@@ -407,6 +408,16 @@ const run: Command = {
 };
 
 /**
+ * `--respond-stdin` has no listener, so what belongs to one is a usage error, not something silently ignored (or, for `-d`,
+ * a real server): detaching, watching, a bind address, TLS and authentication. The same refusal as the Rust CLI's.
+ */
+function refuseWithRespondStdin(v: ParsedValues): void {
+  for (const [flag, shown] of [['detach', '-d'], ['watch', '--watch'], ['publish', '-p'], ['tls-cert', '--tls-cert'], ['tls-key', '--tls-key'], ['auth', '--auth'], ['auth-file', '--auth-file']] as const) {
+    if (v[flag] !== undefined && v[flag] !== false) usage(`--respond-stdin answers without a listener: it takes no ${shown}`);
+  }
+}
+
+/**
  * The hidden `serve --respond-stdin` (conformance, see conformance/servers.mjs): read a JSON array of requests
  * (`{ method, target, headers }`) from stdin, answer each with the site handler alone (no listener, no `Host`
  * check, no authentication) and print a JSON array of `{ status, headers: [[name, value]...], body: <base64> }`.
@@ -415,9 +426,17 @@ const run: Command = {
 async function respondStdin(site: () => Tree, options: SiteServerOptions): Promise<void> {
   let text = '';
   for await (const chunk of process.stdin) text += chunk;
+  const bad = (): never => usage('--respond-stdin expects a JSON array of requests ({ method, target, headers }) on stdin');
+  let requests: unknown;
+  try {
+    requests = JSON.parse(text);
+  } catch {
+    bad();
+  }
+  if (!Array.isArray(requests) || requests.some((r) => typeof r !== 'object' || r === null || Array.isArray(r))) bad();
   const respond = createSiteResponder(site, handlerOptionsOf(options));
   const answers: Array<{ status: number; headers: Array<[string, string]>; body: string }> = [];
-  for (const r of JSON.parse(text) as Array<{ method?: string; target?: string; headers?: Record<string, string> }>) {
+  for (const r of requests as Array<{ method?: string; target?: string; headers?: Record<string, string> }>) {
     const { response } = await respond({ method: r.method ?? 'GET', target: r.target ?? '/', headers: new Headers(r.headers ?? {}) });
     answers.push({ status: response.status, headers: [...response.headers], body: Buffer.from(await response.arrayBuffer()).toString('base64') });
   }

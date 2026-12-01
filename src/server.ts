@@ -18,17 +18,20 @@ import {
   ERROR_PAGE,
   FORBIDDEN_HOST_PAGE,
   FORBIDDEN_PAGE,
+  hostAllowed,
   originForm,
   RELOAD_PATH,
   RELOAD_SCRIPT,
   RELOAD_SCRIPT_PATH,
   siteBaseHeaders,
   UNAUTHORIZED_PAGE,
+  type SiteCoreOptions,
   type SiteHandlerOptions,
   type SiteProxy,
-} from './site-handler.js';
+} from './site-core.js';
 
-// The pure rules live in the site handler; the names `server.ts` always exported stay available from here.
+// The pure rules live in the site handler's implementation (`site-core.ts`); the names `server.ts` always exported
+// stay available from here.
 export {
   acceptsEncoding,
   acceptsGzip,
@@ -38,6 +41,7 @@ export {
   createSiteResponder,
   cspBlocksReload,
   gzipMember,
+  hostAllowed,
   hostProfile,
   HOST_PROFILES,
   HTML_HANDLINGS,
@@ -51,6 +55,7 @@ export {
   normalizeBase,
   normalizeProductionUrl,
   originForm,
+  parseAllowedHost,
   parseHttpDate,
   preflightHeaders,
   RELOAD_PATH,
@@ -67,12 +72,14 @@ export {
   type NearMiss,
   type RoutingProfile,
   type SiteContent,
+  type SiteCoreOptions,
+  type SiteCoreReply,
   type SiteHandlerOptions,
   type SiteProxy,
   type SiteReply,
   type SiteRequest,
   type SiteTree,
-} from './site-handler.js';
+} from './site-core.js';
 
 /** `serve`'s proxying (#172): `--proxy` routes and the fetch policy every proxied request follows. */
 export interface ServeProxy {
@@ -90,7 +97,7 @@ export interface ServeProxy {
  * Options of the Node server: the site handler's ({@link SiteHandlerOptions}, which decide what each
  * path answers) and the adapter's own, which need a socket or Node.
  */
-export interface SiteServerOptions extends Omit<SiteHandlerOptions, 'proxy' | 'injectReload'> {
+export interface SiteServerOptions extends Omit<SiteCoreOptions, 'proxy' | 'injectReload' | 'operator'> {
   /** Proxy rules (`_redirects` status 200 to a URL) and `--proxy` routes; without this every proxy rule is refused. */
   readonly proxy?: ServeProxy;
   /** One access-log line per request: `METHOD /path STATUS BYTES MSms`. */
@@ -767,35 +774,6 @@ function isIpv4(s: string): boolean {
   return parts.length === 4 && parts.every((p) => /^[0-9]{1,3}$/.test(p) && Number(p) <= 255);
 }
 
-/**
- * The DNS-rebinding guard of {@link SiteServerOptions.allowedHosts}: whether a `Host` header value
- * may be answered. Always allowed: no list, `*` in the list, no `Host`, an IP address (a rebinding
- * attack needs a name), `localhost` and `*.localhost`. Otherwise the name (ASCII lowercase, without
- * port and trailing dot) must equal an entry, or end with an entry that starts with `.` (or equal
- * it without the dot).
- */
-export function hostAllowed(allowed: readonly string[] | undefined, host: string | undefined): boolean {
-  if (allowed === undefined || allowed.includes('*') || host === undefined) return true;
-  const h = host.trim();
-  if (h === '') return true;
-  if (h.startsWith('[')) {
-    const close = h.indexOf(']');
-    return close > 1 && /^[0-9A-Fa-f:.]+$/.test(h.slice(1, close)) && /^(:[0-9]*)?$/.test(h.slice(close + 1));
-  }
-  const m = /^(.*?)(:[0-9]*)?$/.exec(h)!;
-  let name = m[1]!.replace(/[A-Z]/g, (c) => c.toLowerCase());
-  if (name.endsWith('.')) name = name.slice(0, -1);
-  if (isIpv4(name) || name === 'localhost' || name.endsWith('.localhost')) return true;
-  return allowed.some((e) => (e.startsWith('.') ? name === e.slice(1) || name.endsWith(e) : name === e));
-}
-
-/** An `--allowed-host` value, lowercased: `*`, or a host name (letters, digits, `-`, `.`; a leading `.` for subdomains). */
-export function parseAllowedHost(value: string): string | undefined {
-  const v = value.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
-  if (v === '*') return v;
-  return /^\.?[a-z0-9-]+(\.[a-z0-9-]+)*\.?$/.test(v) ? v.replace(/\.$/, '') : undefined;
-}
-
 /** A request header as one string (repeated headers joined with `, `). */
 function header(v: string | string[] | undefined): string | undefined {
   return Array.isArray(v) ? v.join(', ') : v;
@@ -841,7 +819,7 @@ function printable(s: string): string {
  * the server's fetch policy (https only, public addresses only, an allow-list of hosts; every proxy rule
  * is refused without `proxy`) and the reload script injected when there is a live-reload client.
  */
-export function handlerOptionsOf(options: SiteServerOptions): SiteHandlerOptions {
+export function handlerOptionsOf(options: SiteServerOptions): SiteCoreOptions {
   const policy = options.proxy?.policy ?? { ...DEFAULT_FETCH_POLICY, network: { strict: true } };
   const proxy: SiteProxy = {
     routes: options.proxy?.routes ?? [],
@@ -850,7 +828,9 @@ export function handlerOptionsOf(options: SiteServerOptions): SiteHandlerOptions
       return { ...(r.status !== undefined ? { status: r.status } : {}), ...(r.headers !== undefined ? { headers: r.headers } : {}), bytes: r.bytes };
     },
   };
-  return { ...options, proxy, injectReload: options.liveReload !== undefined };
+  // `operator`: the fetch above enforces the policy, so the handler's own is not applied (and its 502 bodies, which name the
+  // flag to add, are kept). `allowedHosts` is what the adapter has already checked: the handler reads the `Host` header.
+  return { ...options, proxy, injectReload: options.liveReload !== undefined, operator: true, allowedHosts: options.allowedHosts ?? ['*'] };
 }
 
 /**
@@ -895,19 +875,42 @@ export function createSiteServer(site: Tree | (() => Tree), options: SiteServerO
         const slice = Math.max(1, Math.floor(t.bytesPerSecond / 10));
         setTimeout(() => {
           void (async () => {
-            const whole = body === null ? undefined : body instanceof Uint8Array ? body : new Uint8Array(await new Response(body).arrayBuffer());
             res.writeHead(status, headers);
-            if (whole === undefined || whole.byteLength === 0) return void res.end();
-            let at = 0;
-            const next = (): void => {
-              if (res.destroyed) return;
-              const end = Math.min(whole.byteLength, at + slice);
-              res.write(whole.subarray(at, end));
-              at = end;
-              if (at >= whole.byteLength) res.end();
-              else setTimeout(next, 100);
+            if (body === null) return void res.end();
+            // The body is taken a slice at a time (views of the handler's chunks): a large file is never copied whole.
+            const reader = body instanceof Uint8Array ? undefined : body.getReader();
+            let held: Uint8Array = body instanceof Uint8Array ? body : new Uint8Array(0);
+            /** Read until a chunk is held (or the body is over: nothing held). */
+            const fill = async (): Promise<void> => {
+              while (held.byteLength === 0 && reader !== undefined) {
+                const next = await reader.read();
+                if (next.done) return;
+                held = next.value;
+              }
             };
-            next();
+            const take = async (): Promise<Uint8Array[]> => {
+              const parts: Uint8Array[] = [];
+              let have = 0;
+              while (have < slice) {
+                await fill();
+                if (held.byteLength === 0) break;
+                const part = held.subarray(0, slice - have);
+                held = held.subarray(part.byteLength);
+                parts.push(part);
+                have += part.byteLength;
+              }
+              return parts;
+            };
+            const next = async (): Promise<void> => {
+              if (res.destroyed) return void reader?.cancel().catch(() => undefined);
+              const parts = await take();
+              if (parts.length === 0) return void res.end();
+              for (const part of parts) res.write(part);
+              await fill();
+              if (held.byteLength === 0) res.end();
+              else setTimeout(() => void next(), 100);
+            };
+            await next();
           })();
         }, t.latencyMs);
       }

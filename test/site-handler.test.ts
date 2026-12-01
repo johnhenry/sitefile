@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { builtinModules } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createSiteHandler, createSiteResponder, RELOAD_SCRIPT, type SiteTree } from '../src/site-handler.js';
+import { createSiteHandler, createSiteResponder, type SiteTree } from '../src/site-handler.js';
+import { createSiteHandler as createCoreHandler, createSiteResponder as createCoreResponder, RELOAD_SCRIPT } from '../src/site-core.js';
 import { createSiteServer, closeServer, listen } from '../src/server.js';
 import { makeFile, Tree } from '../src/tree.js';
 import { gzip } from '../src/deflate.js';
@@ -176,7 +177,9 @@ test('the responder reports what answered and takes the target as received', asy
   const respond = createSiteResponder(site);
   const reply = await respond({ method: 'GET', target: '/old', headers: new Headers() });
   assert.equal(reply.response.status, 301);
-  assert.match(reply.note, /\(_redirects:1\)/);
+  // what answered (for the access log) is the adapters' business: the public reply has none
+  assert.deepEqual(Object.keys(reply).sort(), ['bytes', 'response']);
+  assert.match((await createCoreResponder(site)({ method: 'GET', target: '/old', headers: new Headers() })).note, /\(_redirects:1\)/);
   // a raw target a Request could never carry: traversal is refused, not normalized away
   assert.equal((await respond({ method: 'GET', target: '/a/../v.txt', headers: new Headers() })).response.status, 400);
   assert.equal((await respond({ method: 'GET', target: '/%2e%2e/v.txt', headers: new Headers() })).response.status, 400);
@@ -206,7 +209,7 @@ test('the handler and the server over a port answer the same bytes', async () =>
   const server = createSiteServer(site, options);
   const { port } = await listen(server, '127.0.0.1', 0);
   try {
-    const handler = createSiteResponder(site, { ...options, injectReload: false });
+    const handler = createCoreResponder(site, { ...options, operator: true, allowedHosts: ['*'] });
     const cases: Array<[string, string, Record<string, string>]> = [
       ['GET', '/', {}],
       ['GET', '/about', {}],
@@ -242,28 +245,78 @@ test('the handler and the server over a port answer the same bytes', async () =>
   }
 });
 
-test('the handler runs where Buffer does not exist (a browser, a service worker, an edge runtime)', async () => {
-  const handlerUrl = new URL('../src/site-handler.js', import.meta.url).href;
+test('the handler runs where Buffer does not exist (a browser, a service worker, an edge runtime): pages, ranges, gzip, .dcz deltas, zip entries, proxying', async () => {
+  const handlerUrl = new URL('../src/site-core.js', import.meta.url).href;
   const treeUrl = new URL('../src/tree.js', import.meta.url).href;
   // Tree is built first (it uses Node); then Buffer is removed, the handler is imported and driven.
   const code = `
     const { Tree, makeFile } = await import(${JSON.stringify(treeUrl)});
-    const text = new TextEncoder().encode('<h1>' + 'x'.repeat(300000) + '</h1>');
-    const tree = Tree.fromFiles([['/index.html', makeFile(text, 't')], ['/_redirects', makeFile(new TextEncoder().encode('/a /b 302\\n'), 't')]]);
+    const te = new TextEncoder();
+    const text = te.encode('<h1>' + 'x'.repeat(300000) + '</h1>');
+    const hash = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
+    const dcz = new Uint8Array(60); dcz.set(hash, 8);
+    const file = (s) => makeFile(typeof s === 'string' ? te.encode(s) : s, 't');
+    const tree = Tree.fromFiles([
+      ['/index.html', makeFile(text, 't')], ['/_redirects', file('/a /b 302\\n/p/* https://example.com/:splat 200\\n')],
+      ['/a.txt', file('y'.repeat(4000))], ['/v.txt', file('0123456789')], ['/big.bin', file(new Uint8Array(700000).fill(7))],
+      ['/a.js', file('js')], ['/a.js.dcz', file(dcz)], ['/z.txt', file('zip')], ['/br.js', file('x'.repeat(2000))], ['/br.js.br', file('BR')],
+    ]);
     new Request('https://warm.test'); new Response(new Uint8Array(1), { headers: { a: 'b' } }); // Node loads its fetch lazily, and that code uses Buffer
     delete globalThis.Buffer;
     const { createSiteHandler } = await import(${JSON.stringify(handlerUrl)});
-    const h = createSiteHandler(tree, { rewriteBase: 'https://prod.test', injectReload: true });
+    const h = createSiteHandler(tree, {
+      rewriteBase: 'https://prod.test', injectReload: true, compress: true,
+      content: { read: () => undefined, deflated: (p) => (p === '/z.txt' ? { deflate: new Uint8Array([3, 0]), crc: 0, size: 0 } : undefined) },
+      proxy: { fetch: async (target, request) => ({ status: 200, headers: [['content-type', ['text/plain']], ['x-target', [target + ' ' + request.redirect]]], bytes: te.encode('up') }) },
+    });
+    const bytesOf = async (r) => { const parts = []; let n = 0; if (r.body) for await (const c of r.body) { parts.push(c); n += c.length; } const out = new Uint8Array(n); let at = 0; for (const c of parts) { out.set(c, at); at += c.length; } return out; };
+    const textOf = async (r) => new TextDecoder().decode(await bytesOf(r));
+    const drain = async (r) => { let n = 0, tail = ''; if (r.body) for await (const c of r.body) { n += c.length; tail = (tail + new TextDecoder().decode(c)).slice(-60); } return { n, tail }; };
     const page = await h(new Request('https://local.test/', { headers: { 'sec-fetch-mode': 'navigate' } }));
-    let size = 0, tail = '';
-    for await (const chunk of page.body) { size += chunk.length; tail = (tail + new TextDecoder().decode(chunk)).slice(-60); }
+    const pageBody = await drain(page);
     const moved = await h(new Request('https://local.test/a'));
-    console.log(JSON.stringify({ gone: typeof Buffer, status: page.status, size, script: tail.endsWith('<script src="/__sitefile/reload.js"></script>'), moved: moved.status, to: moved.headers.get('location') }));
+    const gz = await h(new Request('https://local.test/a.txt', { headers: { 'accept-encoding': 'gzip' } }));
+    const gzBody = await bytesOf(gz);
+    const part = await h(new Request('https://local.test/v.txt', { headers: { range: 'bytes=2-4' } }));
+    const big = await h(new Request('https://local.test/big.bin', { headers: { range: 'bytes=100-600099' } }));
+    const bigBody = await drain(big);
+    const bad = await h(new Request('https://local.test/v.txt', { headers: { range: 'bytes=99-' } }));
+    const sidecar = await h(new Request('https://local.test/br.js', { headers: { 'accept-encoding': 'br' } }));
+    const delta = await h(new Request('https://local.test/a.js', { headers: { 'accept-encoding': 'dcz', 'available-dictionary': ':' + btoa(String.fromCharCode(...hash)) + ':' } }));
+    const zip = await h(new Request('https://local.test/z.txt', { headers: { 'accept-encoding': 'gzip' } }));
+    const zipBody = await bytesOf(zip);
+    const proxied = await h(new Request('https://local.test/p/a/b?q=1'));
+    console.log(JSON.stringify({
+      gone: typeof Buffer, status: page.status, size: pageBody.n, script: pageBody.tail.endsWith('<script src="/__sitefile/reload.js"></script>'), moved: moved.status, to: moved.headers.get('location'),
+      gzip: [gz.status, gz.headers.get('content-encoding'), gzBody[0], gzBody[1], gzBody.length < 400],
+      range: [part.status, part.headers.get('content-range'), await textOf(part)],
+      bigRange: [big.status, big.headers.get('content-range'), bigBody.n],
+      unsatisfiable: [bad.status, bad.headers.get('content-range')],
+      sidecar: [sidecar.status, sidecar.headers.get('content-encoding'), await textOf(sidecar)],
+      dcz: [delta.status, delta.headers.get('content-encoding'), (await bytesOf(delta)).byteLength],
+      zip: [zip.status, zip.headers.get('content-encoding'), zipBody.length, zipBody[0], zipBody[1]],
+      proxy: [proxied.status, await textOf(proxied), proxied.headers.get('x-target')],
+    }));
   `;
   const { execFile } = await import('node:child_process');
   const out = await new Promise<string>((resolve, reject) => execFile(process.execPath, ['--input-type=module', '-e', code], (e, stdout, stderr) => (e ? reject(new Error(stderr)) : resolve(stdout))));
   const r = JSON.parse(out) as Record<string, unknown>;
-  assert.deepEqual(r, { gone: 'undefined', status: 200, size: 300009 + RELOAD_SCRIPT.length, script: true, moved: 302, to: '/b' });
+  assert.deepEqual(r, {
+    gone: 'undefined',
+    status: 200,
+    size: 300009 + RELOAD_SCRIPT.length,
+    script: true,
+    moved: 302,
+    to: '/b',
+    gzip: [200, 'gzip', 0x1f, 0x8b, true],
+    range: [206, 'bytes 2-4/10', '234'],
+    bigRange: [206, 'bytes 100-600099/700000', 600000],
+    unsatisfiable: [416, 'bytes */10'],
+    sidecar: [200, 'br', 'BR'],
+    dcz: [200, 'dcz', 60],
+    zip: [200, 'gzip', 20, 0x1f, 0x8b],
+    proxy: [200, 'up', 'https://example.com/a/b?q=1 manual'],
+  });
 });
 
 test('the handler is a package subpath of its own and part of the main export', async () => {
