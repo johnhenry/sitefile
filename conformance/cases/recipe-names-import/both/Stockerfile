@@ -1,0 +1,5 @@
+STAGE assets
+RENDER <<TXT TO /which.txt
+Stockerfile
+TXT
+EXPORT /

@@ -1055,6 +1055,7 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
         from_image: &from_image_in,
         cancel: options.cancel.as_ref(),
         store_home: options.store_home.clone(),
+        recipe_names: crate::recipe::effective(options.recipe_names.as_deref()),
     };
     let root_id = if options.sitefile.is_none() {
         context_real.to_string_lossy().into_owned()
@@ -2983,8 +2984,60 @@ pub struct LabelScope {
 }
 
 /// The label an imported Sitefile's messages and file origins use.
-pub fn sitefile_label(scope: &LabelScope) -> String {
-    format!("{}{}", scope.prefix, join_path(&scope.dir, "Sitefile"))
+pub fn sitefile_label(scope: &LabelScope, name: &str) -> String {
+    format!("{}{}", scope.prefix, join_path(&scope.dir, name))
+}
+
+/// The recipe an `IMPORT … AS sitefile` reads from a directory (#334): the first of `names` that exists
+/// there, the same list as the build's own. A missing name and a directory of that name are skipped (as for
+/// the build's own recipe); a symlink escape or any other failure is an error.
+fn read_recipe_in(
+    local: &LocalContext,
+    names: &[String],
+    span: Option<&SourceSpan>,
+) -> Result<Option<(String, Vec<u8>)>> {
+    for name in names {
+        match local.stat(name, span) {
+            Ok(EntryKind::File) => {}
+            Ok(_) => continue,
+            Err(e) if e.code == E_NOT_FOUND => continue,
+            Err(e) => return Err(e),
+        }
+        match local.read_file(name, span)? {
+            Resource::File { bytes, .. } => return Ok(Some((name.clone(), bytes))),
+            _ => unreachable!("read_file returns a file"),
+        }
+    }
+    Ok(None)
+}
+
+/// The first of `names` that is a file of `tree` in directory `at` (`/` or `/dir`).
+fn find_recipe_in_tree(tree: &Tree, at: &str, names: &[String]) -> Option<(String, Vec<u8>)> {
+    names.iter().find_map(|name| {
+        let file = if at == "/" {
+            format!("/{name}")
+        } else {
+            format!("{at}/{name}")
+        };
+        if !tree.is_file(&file) {
+            return None;
+        }
+        tree.get(&file).map(|n| (name.clone(), n.bytes.to_vec()))
+    })
+}
+
+/// `IMPORT x: <dir> has no Sitefile` with the default list (its original text), else naming every name tried.
+fn no_recipe_in_import(spec: &ImportSpec, display: &str, names: &[String]) -> SitefileError {
+    let what = if crate::recipe::is_default(names) {
+        "has no Sitefile".to_string()
+    } else {
+        format!("has no recipe (tried: {})", names.join(", "))
+    };
+    SitefileError::at(
+        E_NOT_FOUND,
+        format!("IMPORT {}: {display} {what}", spec.name),
+        &spec.span,
+    )
 }
 
 /// `path.posix.dirname`.
@@ -3156,7 +3209,12 @@ impl ImportedSitefile {
         Resource::File {
             bytes: self.sitefile_bytes.clone(),
             mode: 0o644,
-            basename: "Sitefile".into(),
+            basename: self
+                .label
+                .rsplit('/')
+                .next()
+                .unwrap_or("Sitefile")
+                .to_string(),
             provenance: crate::resources::types::Provenance {
                 digest: self.digest.clone(),
                 ..self.provenance.clone()
@@ -3198,6 +3256,8 @@ struct UnitsEnv<'a> {
     cancel: Option<&'a CancelToken>,
     /// `BuildOptions::store_home` (the wasm module cache of imported Sitefiles' plugins).
     store_home: Option<PathBuf>,
+    /// The recipe names an imported directory is searched for (the build's list).
+    recipe_names: Vec<String>,
 }
 
 /// Who imports a Sitefile: the build's own Sitefile or another imported one.
@@ -3384,9 +3444,6 @@ fn load_sitefile_import(
         }
         ImportLocation::Remote { .. } => return Err(not_a_sitefile_url(spec)),
     };
-    let label = sitefile_label(&scope);
-    check_import_chain(spec, importer.chain, &id, &label)?;
-
     // Its context: the directory, sandboxed (its own .sitefileignore applies; what the build writes is skipped).
     let mut ignore = vec![".git".to_string()];
     for s in &env.skip {
@@ -3403,18 +3460,12 @@ fn load_sitefile_import(
             allow_hardlinks: env.allow_hardlinks,
         },
     )?;
-    let sitefile_bytes = match local.read_file("Sitefile", span) {
-        Ok(Resource::File { bytes, .. }) => bytes,
-        Ok(_) => unreachable!("read_file returns a file"),
-        Err(e) if e.code == E_NOT_FOUND => {
-            return Err(SitefileError::at(
-                E_NOT_FOUND,
-                format!("IMPORT {}: {display} has no Sitefile", spec.name),
-                &spec.span,
-            ));
-        }
-        Err(e) => return Err(e),
+    let Some((recipe_name, sitefile_bytes)) = read_recipe_in(&local, &env.recipe_names, span)?
+    else {
+        return Err(no_recipe_in_import(spec, &display, &env.recipe_names));
     };
+    let label = sitefile_label(&scope, &recipe_name);
+    check_import_chain(spec, importer.chain, &id, &label)?;
     let p = plan_imported_sitefile(
         spec,
         &String::from_utf8_lossy(&sitefile_bytes),
@@ -3724,12 +3775,14 @@ fn build_unit_stages(unit: &mut ImportedSitefile, upto: usize, env: &UnitsEnv<'_
 /// a local context, or a directory of a Git tree held in memory.
 pub enum SitefileSource {
     Local {
+        names: Vec<String>,
         local: LocalContext,
         scope: LabelScope,
         label: String,
         chain: Vec<(String, String)>,
     },
     Tree {
+        names: Vec<String>,
         tree: Tree,
         dir: String,
         scope: LabelScope,
@@ -3748,6 +3801,11 @@ impl SitefileSource {
         match self {
             SitefileSource::Local { scope, chain, .. }
             | SitefileSource::Tree { scope, chain, .. } => (scope, chain),
+        }
+    }
+    fn names(&self) -> &[String] {
+        match self {
+            SitefileSource::Local { names, .. } | SitefileSource::Tree { names, .. } => names,
         }
     }
 }
@@ -3778,6 +3836,7 @@ pub fn root_sitefile_source(
         realpath_loose(sitefile_path).to_string_lossy().into_owned()
     };
     Ok(SitefileSource::Local {
+        names: crate::recipe::effective(options.recipe_names.as_deref()),
         local,
         scope: root_scope(options, label),
         label: label.to_string(),
@@ -3796,6 +3855,7 @@ pub fn read_imported_sitefile(
 ) -> Result<(Plan, SitefileSource)> {
     let span = Some(&spec.span);
     let (from_scope, chain) = from.parts();
+    let names = from.names();
     enum Made {
         Local(LocalContext),
         Tree(Tree, String),
@@ -3817,7 +3877,7 @@ pub fn read_imported_sitefile(
                 dir: loc.path.clone(),
             };
             let id = format!("{}{}", scope.prefix, loc.path);
-            let bytes = tree.get("/Sitefile").map(|n| n.bytes.to_vec());
+            let bytes = find_recipe_in_tree(&tree, "/", names);
             (scope, id, display, bytes, Made::Tree(tree, String::new()))
         }
         ImportLocation::Local { path: rel } => {
@@ -3844,12 +3904,7 @@ pub fn read_imported_sitefile(
                             allow_hardlinks: false,
                         },
                     )?;
-                    let bytes = match local.read_file("Sitefile", span) {
-                        Ok(Resource::File { bytes, .. }) => Some(bytes),
-                        Ok(_) => None,
-                        Err(e) if e.code == E_NOT_FOUND => None,
-                        Err(e) => return Err(e),
-                    };
+                    let bytes = read_recipe_in(&local, names, span)?;
                     (
                         scope,
                         real.to_string_lossy().into_owned(),
@@ -3877,38 +3932,31 @@ pub fn read_imported_sitefile(
                         ));
                     }
                     let id = format!("{}{}", from_scope.prefix, scope.dir);
-                    let file = if at == "/" {
-                        "/Sitefile".to_string()
-                    } else {
-                        format!("{at}/Sitefile")
-                    };
-                    let bytes = tree.get(&file).map(|n| n.bytes.to_vec());
+                    let bytes = find_recipe_in_tree(tree, &at, names);
                     (scope, id, display, bytes, Made::Tree(tree.clone(), sub))
                 }
             }
         }
         ImportLocation::Remote { .. } => return Err(not_a_sitefile_url(spec)),
     };
-    let label = sitefile_label(&scope);
-    check_import_chain(spec, chain, &id, &label)?;
-    let Some(bytes) = bytes else {
-        return Err(SitefileError::at(
-            E_NOT_FOUND,
-            format!("IMPORT {}: {display} has no Sitefile", spec.name),
-            &spec.span,
-        ));
+    let Some((recipe_name, bytes)) = bytes else {
+        return Err(no_recipe_in_import(spec, &display, names));
     };
+    let label = sitefile_label(&scope, &recipe_name);
+    check_import_chain(spec, chain, &id, &label)?;
     let p = plan_imported_sitefile(spec, &String::from_utf8_lossy(&bytes), &label, refs)?;
     let mut chain = chain.to_vec();
     chain.push((id, label.clone()));
     let source = match made {
         Made::Local(local) => SitefileSource::Local {
+            names: names.to_vec(),
             local,
             scope,
             label,
             chain,
         },
         Made::Tree(tree, dir) => SitefileSource::Tree {
+            names: names.to_vec(),
             tree,
             dir,
             scope,

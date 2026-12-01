@@ -1,0 +1,6 @@
+IMPORT nested FROM ./nested AS sitefile
+STAGE assets FROM nested+leaf
+RENDER <<CSS TO /theme.css
+:root { --from: stockerfile; }
+CSS
+EXPORT /
