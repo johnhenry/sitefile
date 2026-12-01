@@ -49,7 +49,36 @@ const PROXY_REQUEST_HEADERS: [&str; 5] = [
     "range",
 ];
 
+/// The body of every refused or failed proxy request outside the command-line server: it never says why.
+const PROXY_FAILED: &str = "502 Bad Gateway: the request could not be proxied\n";
+
+/// `text` with URL credentials, queries and fragments removed and control characters and length bounded:
+/// safe for a log. TypeScript twin: `redactText` in `src/site-core.ts`.
+fn redact_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (before, tail) = rest.split_at(at + 3);
+        out.push_str(before);
+        let end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let (url, after) = tail.split_at(end);
+        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let (authority, path) = url.split_at(authority_end);
+        out.push_str(authority.rsplit('@').next().unwrap_or(authority));
+        out.push_str(path.split(['?', '#']).next().unwrap_or(path));
+        rest = after;
+    }
+    out.push_str(rest);
+    out.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect()
+}
+
 /// Answer from `target` (an http(s) URL) under the proxy policy; a refusal or a failed fetch is a 502.
+/// `operator` (the command-line server's adapter): the `502` body names the cause and an upstream
+/// redirect or `set-cookie` is passed on; otherwise the body is fixed, a redirect is an error and
+/// `set-cookie` is dropped.
 fn proxy_response(
     target: &str,
     from: &str,
@@ -57,9 +86,11 @@ fn proxy_response(
     request_headers: &HashMap<String, String>,
     base: &[(String, String)],
     proxy: Option<&ServeProxy>,
+    operator: bool,
+    log: Option<&LogFn>,
 ) -> Response {
     use crate::resources::https::{fetch_remote_with, redact_url, FetchRequest};
-    let mut note = format!(" \u{2192} {} (proxy, {from})", redact_url(target));
+    let note = format!(" \u{2192} {} (proxy, {from})", redact_url(target));
     let headers: Vec<(String, String)> = PROXY_REQUEST_HEADERS
         .iter()
         .filter_map(|k| request_headers.get(*k).map(|v| (k.to_string(), v.clone())))
@@ -78,15 +109,60 @@ fn proxy_response(
         headers,
         ..Default::default()
     };
+    let failed = |why: String, mut note: String| -> Response {
+        let text = if operator {
+            note.push_str(&format!(" {why}"));
+            format!("502 Bad Gateway: {why}\n")
+        } else {
+            let safe = redact_text(&why);
+            note.push_str(&format!(" {safe}"));
+            if let Some(log) = log {
+                log(&format!(
+                    "error: proxy {} ({from}): {safe}",
+                    redact_url(target)
+                ));
+            }
+            PROXY_FAILED.to_string()
+        };
+        let mut out: Vec<(String, String)> = base.to_vec();
+        out.push(("content-type".into(), "text/plain; charset=utf-8".into()));
+        out.push(("content-length".into(), text.len().to_string()));
+        Response {
+            status: 502,
+            headers: out,
+            body: if method == "HEAD" {
+                Body::empty()
+            } else {
+                text.into_bytes().into()
+            },
+            note: Some(note),
+        }
+    };
     match fetch_remote_with(target, &policy, None, &req) {
         Ok(r) => {
+            // A status a response cannot carry (1xx, outside 200-599), a body on 204/205/304 and (outside
+            // the command-line server) a redirect are the upstream's fault: a 502, not a crash.
+            if !(200..=599).contains(&r.status) {
+                return failed(format!("the upstream answered {}", r.status), note);
+            }
+            if [204, 205, 304].contains(&r.status) && !r.bytes.is_empty() {
+                return failed(
+                    format!("the upstream answered {} with a body", r.status),
+                    note,
+                );
+            }
+            if !operator && (300..400).contains(&r.status) && r.status != 304 {
+                return failed(format!("the upstream redirected ({})", r.status), note);
+            }
             let mut out: Vec<(String, String)> = base
                 .iter()
                 .filter(|(k, _)| !r.headers.iter().any(|(n, _)| n == k))
                 .cloned()
                 .collect();
             for (n, vs) in &r.headers {
-                if HOP_BY_HOP.contains(&n.as_str()) {
+                if HOP_BY_HOP.contains(&n.as_str())
+                    || (!operator && (n == "set-cookie" || n == "set-cookie2"))
+                {
                     continue;
                 }
                 for v in vs {
@@ -107,31 +183,14 @@ fn proxy_response(
                 status: r.status,
                 headers: out,
                 body: if method == "HEAD" {
-                    Vec::new()
+                    Body::empty()
                 } else {
-                    r.bytes
+                    r.bytes.into()
                 },
                 note: Some(note),
             }
         }
-        Err(e) => {
-            let why = format!("error[{}]: {}", e.code, e.detail);
-            note.push_str(&format!(" {why}"));
-            let text = format!("502 Bad Gateway: {why}\n");
-            let mut out: Vec<(String, String)> = base.to_vec();
-            out.push(("content-type".into(), "text/plain; charset=utf-8".into()));
-            out.push(("content-length".into(), text.len().to_string()));
-            Response {
-                status: 502,
-                headers: out,
-                body: if method == "HEAD" {
-                    Vec::new()
-                } else {
-                    text.into_bytes()
-                },
-                note: Some(note),
-            }
-        }
+        Err(e) => failed(format!("error[{}]: {}", e.code, e.detail), note),
     }
 }
 
@@ -887,7 +946,7 @@ impl LiveReload {
             Response {
                 status,
                 headers: h,
-                body: Vec::new(),
+                body: Body::empty(),
                 note: None,
             }
         };
@@ -1221,7 +1280,7 @@ fn empty_response(options: &SiteServerOptions, status: u16, extra: &[(&str, &str
     Response {
         status,
         headers,
-        body: Vec::new(),
+        body: Body::empty(),
         note: None,
     }
 }
@@ -1292,7 +1351,7 @@ fn clients_response(
         ],
     );
     if req.method == "GET" {
-        r.body = json.into_bytes();
+        r.body = json.into_bytes().into();
     }
     r
 }
@@ -2767,6 +2826,70 @@ pub fn rewrite_base_urls(body: &[u8], from: &str, to: &str) -> Vec<u8> {
 /// The `--base` of a server, read per request.
 pub type BaseFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
+/// `--base` as segments, normalized like the CLI does ([`normalize_base`]): none is empty; a value it cannot
+/// normalize is an error. TypeScript twin: `baseSegmentsOf` in `src/site-core.ts`.
+fn base_segments(base: Option<&BaseFn>) -> Result<Vec<String>> {
+    let Some(raw) = base.and_then(|f| f()) else {
+        return Ok(Vec::new());
+    };
+    let Some(n) = normalize_base(&raw) else {
+        return Err(SitefileError::plain(
+            E_USAGE,
+            format!("base expects a path such as /repo/, got '{raw}'"),
+        ));
+    };
+    Ok(safe_segments(&n).unwrap_or_default())
+}
+
+/// `--rewrite-base` as the normalized production URL; a value that is not an http(s) URL is an error.
+fn rewrite_base_of(rewrite: Option<&BaseFn>) -> Result<Option<String>> {
+    let Some(raw) = rewrite.and_then(|f| f()) else {
+        return Ok(None);
+    };
+    match normalize_production_url(&raw) {
+        Some(n) => Ok(Some(n)),
+        None => Err(SitefileError::plain(
+            E_USAGE,
+            format!(
+                "rewriteBase expects the production URL such as https://example.com/, got '{raw}'"
+            ),
+        )),
+    }
+}
+
+/// What a server or handler refuses at construction: a `base` or `rewrite_base` that cannot be normalized
+/// (it would otherwise serve the whole site at `/`). Called by [`listen_shared`] and `serve --respond-stdin`;
+/// a handler that is used without it answers `500` to every request instead.
+pub fn check_options(options: &SiteServerOptions) -> Result<()> {
+    base_segments(options.base.as_ref())?;
+    rewrite_base_of(options.rewrite_base.as_ref())?;
+    Ok(())
+}
+
+/// The origin `--rewrite-base` writes: `scheme://host`. The `Host` header when `use_host` (an allow-list is set,
+/// or this is the operator's adapter), else the absolute-form target's authority. The scheme is the target's,
+/// `http` when it has none; the operator's adapter always writes `http`. TypeScript twin: `originOf`.
+fn origin_of(target: &str, host: Option<&str>, use_host: bool, operator: bool) -> Option<String> {
+    let n = if operator { 0 } else { http_prefix(target) };
+    let authority = if use_host && host.is_some() {
+        host
+    } else if n > 0 {
+        let rest = &target[n..];
+        Some(&rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())])
+    } else {
+        None
+    }?;
+    if !is_safe_host(authority) {
+        return None;
+    }
+    let scheme = if n > 0 {
+        target[..n].trim_end_matches("://").to_ascii_lowercase()
+    } else {
+        "http".to_string()
+    };
+    Some(format!("{scheme}://{authority}"))
+}
+
 /// A `--base` value as `/a/b/` (segments percent-encoded like encodeURIComponent, NFC), `/` for
 /// none, or `None` when it is not a safe absolute path. The path of a URL
 /// (`https://user.github.io/repo/`) is taken as well (port of `normalizeBase`).
@@ -2815,13 +2938,105 @@ fn printable(s: &str) -> String {
     out.chars().take(512).collect()
 }
 
+/// A response body: owned bytes, or a window onto a file's bytes that the tree already holds. A
+/// whole file and a byte range are the second kind, so serving them copies nothing (the connection
+/// writes the window straight to the socket); only bodies the server builds (a rebased page, an
+/// injected page, gzip on the fly) are owned.
+#[derive(Debug, Clone)]
+pub enum Body {
+    Owned(Vec<u8>),
+    /// `bytes[start..end]`.
+    Shared {
+        bytes: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Body {
+    pub fn empty() -> Body {
+        Body::Owned(Vec::new())
+    }
+    /// The whole of `bytes`, shared.
+    pub fn shared(bytes: Arc<[u8]>) -> Body {
+        let end = bytes.len();
+        Body::Shared {
+            bytes,
+            start: 0,
+            end,
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Body::Owned(v) => v,
+            Body::Shared { bytes, start, end } => &bytes[*start..*end],
+        }
+    }
+    /// Bytes `start..=end` of this body (a byte range), sharing instead of copying when it can.
+    pub fn range(&self, start: usize, end: usize) -> Body {
+        match self {
+            Body::Owned(v) => Body::Owned(v[start..=end].to_vec()),
+            Body::Shared {
+                bytes, start: s, ..
+            } => Body::Shared {
+                bytes: bytes.clone(),
+                start: s + start,
+                end: s + end + 1,
+            },
+        }
+    }
+    /// Whether the bytes belong to the tree (shared) rather than to this response.
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Body::Shared { .. })
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Body) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Body {}
+
+impl PartialEq<Vec<u8>> for Body {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[u8]> for Body {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Body {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(v: Vec<u8>) -> Body {
+        Body::Owned(v)
+    }
+}
+
 /// A response before it is written. `body` is empty for HEAD and 304.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     /// Lowercase header names, in order.
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
     /// What answered, for the access log (` → /new (_redirects:3)`), when a rule did.
     pub note: Option<String>,
 }
@@ -3552,7 +3767,8 @@ fn rules_for(
     r
 }
 
-/// Answer one request (no I/O). `headers` are lowercase names; repeated ones joined with `, `.
+/// [`handle_site_request`] with the `Host` allow-list and authentication applied first, as the
+/// listener does (no I/O). `headers` are lowercase names; repeated ones joined with `, `.
 pub fn handle_request(
     tree: &Tree,
     options: &SiteServerOptions,
@@ -3570,11 +3786,191 @@ pub fn handle_request(
     )
 }
 
-/// [`handle_request`] with the tree's rules already parsed.
+/// Answer one request with the site handler alone ([`respond_site`]; no I/O), reading the tree's rules.
+pub fn handle_site_request(
+    tree: &Tree,
+    options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    respond_site(
+        tree,
+        &SiteRules::from_tree_with(tree, options.content.as_deref()),
+        options,
+        method,
+        url,
+        headers,
+    )
+}
+
+/// [`handle_request`] with the tree's rules already parsed: [`check_request`], then [`respond_site`].
 pub fn respond(
     tree: &Tree,
     rules: &SiteRules,
     options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    if let Some(refusal) = check_request(options, method, headers) {
+        return refusal;
+    }
+    if let Some(endpoint) = reload_endpoint(options, method, url) {
+        return endpoint;
+    }
+    respond_site_as(tree, rules, options, true, method, url, headers)
+}
+
+/// The live-reload endpoints the adapter answers itself, as a response (the GET event stream is streamed by
+/// the connection loop, so only its HEAD is answered here): [`RELOAD_PATH` (HEAD)] and [`RELOAD_SCRIPT_PATH`].
+/// The site handler knows neither (TypeScript twin: the adapter in `src/server.ts`).
+fn reload_endpoint(options: &SiteServerOptions, method: &str, url: &str) -> Option<Response> {
+    let live = options.live_reload.as_ref()?;
+    if method != "GET" && method != "HEAD" {
+        return None;
+    }
+    let url = origin_form(url);
+    let raw_path = raw_path_of(url.as_ref());
+    let (extra, body): (Vec<(String, String)>, Vec<u8>) = if raw_path == RELOAD_PATH {
+        (
+            STREAM_HEADERS
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            Vec::new(),
+        )
+    } else if raw_path == RELOAD_SCRIPT_PATH {
+        let js = live.script();
+        (
+            vec![
+                (
+                    "content-type".into(),
+                    "text/javascript; charset=utf-8".into(),
+                ),
+                ("content-length".into(), js.len().to_string()),
+            ],
+            js.as_bytes().to_vec(),
+        )
+    } else {
+        return None;
+    };
+    let mut headers = base_headers(options);
+    for (k, v) in extra {
+        headers.retain(|(h, _)| *h != k);
+        headers.push((k, v));
+    }
+    Some(Response {
+        status: 200,
+        headers,
+        body: if method == "HEAD" {
+            Body::empty()
+        } else {
+            body.into()
+        },
+        note: None,
+    })
+}
+
+/// A page the server answers itself (a refusal), with the base headers.
+fn refusal_page(
+    options: &SiteServerOptions,
+    method: &str,
+    status: u16,
+    html: &str,
+    extra: &[(&str, &str)],
+) -> Response {
+    let mut headers = base_headers(options);
+    headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
+    headers.push(("content-length".into(), html.len().to_string()));
+    for (k, v) in extra {
+        headers.retain(|(h, _)| h != k);
+        headers.push((k.to_string(), v.to_string()));
+    }
+    Response {
+        status,
+        headers,
+        body: if method == "HEAD" {
+            Body::empty()
+        } else {
+            html.as_bytes().to_vec().into()
+        },
+        note: None,
+    }
+}
+
+/// What the adapter refuses before the site is asked: a `Host` outside the allow-list (DNS
+/// rebinding; `403`) and missing or wrong basic-auth credentials (`401`). The site handler
+/// ([`respond_site`]) knows neither; the listener ([`serve_connection`]) and [`handle_request`]
+/// apply them first. `None`: carry on.
+pub fn check_request(
+    options: &SiteServerOptions,
+    method: &str,
+    headers: &HashMap<String, String>,
+) -> Option<Response> {
+    // DNS rebinding: a page on another name must not read this server (before anything else).
+    if !host_allowed(
+        options.allowed_hosts.as_deref(),
+        headers.get("host").map(String::as_str),
+    ) {
+        return Some(refusal_page(options, method, 403, FORBIDDEN_HOST_PAGE, &[]));
+    }
+    // Basic authentication covers everything, the live-reload endpoints too.
+    if let Some(a) = &options.auth {
+        if !a.allows(first_value(headers.get("authorization"))) {
+            return Some(refusal_page(
+                options,
+                method,
+                401,
+                UNAUTHORIZED_PAGE,
+                &[(
+                    "www-authenticate",
+                    "Basic realm=\"sitefile\", charset=\"UTF-8\"",
+                )],
+            ));
+        }
+    }
+    None
+}
+
+/// The site handler: what the serve rules answer for a request, with no listener, no `Host`
+/// check and no authentication (clean URLs, `404.html`, `_redirects`/`_headers`, ETags and ranges,
+/// precompressed sidecars, `--spa`, `--base`, profiles, CORS, isolation headers, proxy routes).
+/// TypeScript twin: `createSiteResponder` in `src/site-handler.ts`. `headers` are lowercase names,
+/// repeated ones joined with `, `. A whole file or a byte range is a [`Body::Shared`] window onto
+/// the tree's bytes, not a copy.
+pub fn respond_site(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    respond_site_as(tree, rules, options, false, method, url, headers)
+}
+
+/// [`respond_site`] for the command-line server (`operator`: what its adapter passes, and `serve
+/// --respond-stdin`): a failed proxy request's `502` body names the cause, an upstream redirect and
+/// `set-cookie` are passed on, and the `Host` header (with `http`) is always the origin that
+/// `--rewrite-base` writes, as the allow-list has been applied before. TypeScript twin: the `operator`
+/// option of `createSiteResponder` in `src/site-core.ts`.
+pub fn respond_site_operator(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    respond_site_as(tree, rules, options, true, method, url, headers)
+}
+
+fn respond_site_as(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    operator: bool,
     method: &str,
     url: &str,
     headers: &HashMap<String, String>,
@@ -3584,16 +3980,16 @@ pub fn respond(
     let no_rules = SiteRules::default();
     let rules = if site_files { rules } else { &no_rules };
     let base = base_headers(options);
-    let finish = |status: u16, extra: Vec<(String, String)>, body: Option<Vec<u8>>| -> Response {
+    let finish = |status: u16, extra: Vec<(String, String)>, body: Option<Body>| -> Response {
         let mut headers = base.clone();
         for (k, v) in extra {
             headers.retain(|(h, _)| *h != k);
             headers.push((k, v));
         }
         let body = if method != "HEAD" && status != 304 {
-            body.unwrap_or_default()
+            body.unwrap_or_else(Body::empty)
         } else {
-            Vec::new()
+            Body::empty()
         };
         Response {
             status,
@@ -3611,28 +4007,16 @@ pub fn respond(
             ("content-length", html.len().to_string()),
         ]);
         h.extend(extra);
-        finish(status, h, Some(html.as_bytes().to_vec()))
+        finish(status, h, Some(html.as_bytes().to_vec().into()))
     };
 
-    // DNS rebinding: a page on another name must not read this server (before anything else).
+    // DNS rebinding: a page on another name must not read this server (before anything else). Only a
+    // handler that reads the `Host` header (`allowed_hosts`, or the operator's adapter) has anything to check.
     if !host_allowed(
         options.allowed_hosts.as_deref(),
         headers.get("host").map(String::as_str),
     ) {
         return page(403, FORBIDDEN_HOST_PAGE, vec![]);
-    }
-    // Basic authentication covers everything, the live-reload endpoints too.
-    if let Some(a) = &options.auth {
-        if !a.allows(first_value(headers.get("authorization"))) {
-            return page(
-                401,
-                UNAUTHORIZED_PAGE,
-                vec![(
-                    "www-authenticate".into(),
-                    "Basic realm=\"sitefile\", charset=\"UTF-8\"".into(),
-                )],
-            );
-        }
     }
     if options.cors && method == "OPTIONS" {
         // A CORS preflight: any path, nothing is looked up.
@@ -3655,6 +4039,7 @@ pub fn respond(
         };
         return page(405, METHOD_PAGE, owned(vec![("allow", allow.into())]));
     }
+    let target_as_received = url;
     let url = origin_form(url);
     let url = url.as_ref();
     let q = url.find('?');
@@ -3666,47 +4051,29 @@ pub fn respond(
         (Some(q), Some(h)) if h > q => &url[q..h],
         (Some(q), _) => &url[q..],
     };
-    if options.live_reload.is_some() && raw_path == RELOAD_PATH {
-        // GET is streamed by the connection loop; HEAD only gets the headers.
-        return finish(
-            200,
-            owned(
-                STREAM_HEADERS
-                    .iter()
-                    .map(|(k, v)| (*k, v.to_string()))
-                    .collect(),
-            ),
-            None,
-        );
-    }
-    if let Some(lr) = options
-        .live_reload
-        .as_ref()
-        .filter(|_| raw_path == RELOAD_SCRIPT_PATH)
-    {
-        let js = lr.script();
-        return finish(
-            200,
-            owned(vec![
-                ("content-type", "text/javascript; charset=utf-8".into()),
-                ("content-length", js.len().to_string()),
-            ]),
-            Some(js.as_bytes().to_vec()),
-        );
-    }
+    // The origin `--rewrite-base` writes: the `Host` header's (with an allow-list, or for the operator's adapter, which
+    // has applied it; the scheme is the target's, `http` when it has none), else the absolute-form target's.
+    let origin = origin_of(
+        target_as_received,
+        headers.get("host").map(String::as_str),
+        options.allowed_hosts.is_some() || operator,
+        operator,
+    );
     let Some(all_segs) = safe_segments(raw_path) else {
         return page(400, BAD_REQUEST_PAGE, vec![]);
     };
     let trailing = raw_path.ends_with('/');
     // `--base`: the site lives under `mount`; requests outside it are 404 (or redirected into it).
-    let base_now = match &options.base {
-        Some(b) => b(),
-        None => None,
+    let base_segs = match base_segments(options.base.as_ref()) {
+        Ok(b) => b,
+        Err(e) => {
+            // A prefix the handler cannot normalize is never "serve everything at /".
+            if let Some(log) = &options.log {
+                log(&format!("error: {}", e.message()));
+            }
+            return page(500, ERROR_PAGE, vec![]);
+        }
     };
-    let base_segs = base_now
-        .as_deref()
-        .and_then(safe_segments)
-        .unwrap_or_default();
     // The `--base` prefix of generated `Location`s (`""` without one), percent-encoded.
     let mount = if base_segs.is_empty() {
         String::new()
@@ -3780,10 +4147,18 @@ pub fn respond(
                 .map(|(_, v)| v.as_str());
             lr.warn_csp(options.warn.as_ref(), served, csp);
         }
-        let prod_now = options.rewrite_base.as_ref().and_then(|f| f());
-        let rebase = match (prod_now, headers.get("host")) {
-            (Some(from), Some(host)) if is_rebased_type(mime) && is_safe_host(host) => {
-                Some((from, format!("http://{host}{mount}")))
+        let prod_now = match rewrite_base_of(options.rewrite_base.as_ref()) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(log) = &options.log {
+                    log(&format!("error: {}", e.message()));
+                }
+                return page(500, ERROR_PAGE, vec![]);
+            }
+        };
+        let rebase = match (prod_now, origin.as_deref()) {
+            (Some(from), Some(origin)) if is_rebased_type(mime) => {
+                Some((from, format!("{origin}{mount}")))
             }
             _ => None,
         };
@@ -3811,11 +4186,11 @@ pub fn respond(
         } else {
             None
         };
-        let read = match &deflated {
-            Some(d) => Ok(gzip_member(&d.deflate, d.crc, d.size)),
+        let read: Result<Body> = match &deflated {
+            Some(d) => Ok(Body::Owned(gzip_member(&d.deflate, d.crc, d.size))),
             None => match options.content.as_ref().and_then(|c| c.read(served)) {
-                Some(r) => r,
-                None => Ok(file.bytes.to_vec()),
+                Some(r) => r.map(Body::Owned),
+                None => Ok(Body::shared(file.bytes.clone())),
             },
         };
         let body = match read {
@@ -3828,11 +4203,11 @@ pub fn respond(
             }
         };
         let body = match &rebase {
-            Some((from, to)) => rewrite_base_urls(&body, from, to),
+            Some((from, to)) => Body::Owned(rewrite_base_urls(&body, from, to)),
             None => body,
         };
         let body = if live {
-            inject_reload_script(&body)
+            Body::Owned(inject_reload_script(&body))
         } else {
             body
         };
@@ -3851,14 +4226,14 @@ pub fn respond(
                 coding = Some("br");
                 body = tree
                     .get(&br_path)
-                    .map(|f| f.bytes.to_vec())
-                    .unwrap_or_default();
+                    .map(|f| Body::shared(f.bytes.clone()))
+                    .unwrap_or_else(Body::empty);
             } else if has_gz && accepts_encoding(ae, "gzip") {
                 coding = Some("gzip");
                 body = tree
                     .get(&gz_path)
-                    .map(|f| f.bytes.to_vec())
-                    .unwrap_or_default();
+                    .map(|f| Body::shared(f.bytes.clone()))
+                    .unwrap_or_else(Body::empty);
             } else if on_the_fly && accepts_encoding(ae, "gzip") {
                 coding = Some("gzip");
                 let mut cache = options.gzip_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -3873,7 +4248,7 @@ pub fn respond(
                         z
                     }
                 };
-                body = z.to_vec();
+                body = Body::Owned(z.to_vec());
             }
         }
         let vary_on = if dictionary_vary {
@@ -3963,7 +4338,7 @@ pub fn respond(
             h.push(("content-encoding".into(), "dcz".into()));
             h.push(("etag".into(), etag.clone()));
             h.extend(lm.iter().cloned());
-            return finish(200, h, Some(d.to_vec()));
+            return finish(200, h, Some(d.to_vec().into()));
         }
         h.push(("etag".into(), etag.clone()));
         h.extend(lm.iter().cloned());
@@ -3987,7 +4362,7 @@ pub fn respond(
                 finish(416, h, None)
             }
             Some(ByteRange::Bytes(start, end)) => {
-                let part = body[start..=end].to_vec();
+                let part = body.range(start, end);
                 h[1] = ("content-length".into(), part.len().to_string());
                 h.push((
                     "content-range".into(),
@@ -4047,6 +4422,8 @@ pub fn respond(
                 headers,
                 &base,
                 Some(p),
+                operator,
+                options.log.as_ref(),
             );
         }
     }
@@ -4077,6 +4454,8 @@ pub fn respond(
                     headers,
                     &base,
                     options.proxy.as_ref(),
+                    operator,
+                    options.log.as_ref(),
                 ));
             }
             if !is_rewrite_status(r.status) {
@@ -4520,9 +4899,9 @@ fn serve_connection(
                     status: 403,
                     headers,
                     body: if req.method == "HEAD" {
-                        Vec::new()
+                        Body::empty()
                     } else {
-                        FORBIDDEN_PAGE.as_bytes().to_vec()
+                        FORBIDDEN_PAGE.as_bytes().to_vec().into()
                     },
                     note: None,
                 }
@@ -4535,7 +4914,7 @@ fn serve_connection(
                 Response {
                     status: 503,
                     headers,
-                    body: Vec::new(),
+                    body: Body::empty(),
                     note: None,
                 }
             }
@@ -4690,6 +5069,7 @@ pub fn listen_shared(
     host: &str,
     port: u16,
 ) -> Result<ListeningServer> {
+    check_options(&options)?;
     let fail = |e: &io::Error| {
         let why = match e.kind() {
             io::ErrorKind::AddrInUse => format!("port {port} on {host} is already in use"),
@@ -7234,7 +7614,7 @@ mod tests {
         let tree = site();
         let r = handle_request(&tree, &opts, "GET", "/", &h);
         assert_eq!(
-            String::from_utf8(r.body.clone()).unwrap(),
+            String::from_utf8(r.body.to_vec()).unwrap(),
             format!("<h1>home</h1>{RELOAD_SCRIPT}")
         );
         assert_eq!(
@@ -7423,7 +7803,7 @@ mod tests {
         );
         assert_eq!(r.status, 404);
         assert_eq!(
-            String::from_utf8(r.body.clone()).unwrap(),
+            String::from_utf8(r.body.to_vec()).unwrap(),
             format!("<p>gone</p>{RELOAD_SCRIPT}</body>")
         );
         assert_eq!(
@@ -7438,5 +7818,405 @@ mod tests {
         let two = mk(&[("/index.html", "v2"), ("/_redirects", "/a /c 301\n")]);
         let r = respond(&two, &rules_for(&cache, &two, None), &opts, "GET", "/a", &h);
         assert_eq!((r.status, r.header("location")), (301, Some("/c")));
+    }
+    // ---- the site handler alone (respond_site), apart from the listener (#339)
+
+    fn handler_site() -> Arc<Tree> {
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("/index.html".into(), b"<h1>home</h1>".to_vec()),
+            ("/about.html".into(), b"<h1>about</h1>".to_vec()),
+            ("/docs/index.html".into(), b"<h1>docs</h1>".to_vec()),
+            ("/404.html".into(), b"<h1>gone</h1>".to_vec()),
+            ("/v.txt".into(), b"0123456789".to_vec()),
+            ("/big.bin".into(), big),
+            ("/p.js".into(), vec![b'x'; 2000]),
+            ("/p.js.br".into(), b"BR".to_vec()),
+            ("/_redirects".into(), b"/old /new 301\n".to_vec()),
+            ("/_headers".into(), b"/v.txt\n  X-Custom: yes\n".to_vec()),
+        ];
+        Arc::new(
+            Tree::from_files(
+                files
+                    .into_iter()
+                    .map(|(p, c)| (p, make_file(c, "t", 0o644))),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_site_handler_checks_host_only_with_an_allow_list_and_never_authenticates() {
+        let t = handler_site();
+        let opts = SiteServerOptions {
+            allowed_hosts: Some(Vec::new()),
+            auth: Some(Arc::new(crate::serve_auth::BasicAuth::new(vec![
+                crate::serve_auth::AuthEntry {
+                    user: "u".into(),
+                    verifier: crate::serve_auth::make_verifier("pw", None, 1000),
+                },
+            ]))),
+            ..Default::default()
+        };
+        let mut h = HashMap::new();
+        h.insert("host".to_string(), "evil.example".to_string());
+        // The listener's request path refuses both ...
+        assert_eq!(handle_request(&t, &opts, "GET", "/", &h).status, 403);
+        h.insert("host".to_string(), "127.0.0.1".to_string());
+        assert_eq!(handle_request(&t, &opts, "GET", "/", &h).status, 401);
+        // ... the site handler refuses the Host itself (it is the one that reads it), and has no authentication.
+        h.insert("host".to_string(), "evil.example".to_string());
+        let r = handle_site_request(&t, &opts, "GET", "/", &h);
+        assert_eq!(r.status, 403);
+        assert!(String::from_utf8_lossy(&r.body)
+            .contains("answers requests for localhost and IP addresses only"));
+        h.insert("host".to_string(), "127.0.0.1".to_string());
+        let r = handle_site_request(&t, &opts, "GET", "/", &h);
+        assert_eq!(
+            (r.status, r.body.to_vec()),
+            (200, b"<h1>home</h1>".to_vec())
+        );
+        // Without an allow-list the handler does not read the Host header at all.
+        h.insert("host".to_string(), "evil.example".to_string());
+        let open = SiteServerOptions::default();
+        assert_eq!(handle_site_request(&t, &open, "GET", "/", &h).status, 200);
+        assert_eq!(check_request(&opts, "GET", &h).map(|r| r.status), Some(403));
+    }
+
+    fn rewrite_site() -> Arc<Tree> {
+        Arc::new(
+            Tree::from_files(
+                [
+                    ("/index.html", "<a href=\"https://prod.test/x\">x</a>"),
+                    ("/style.css", "a{background:url(https://prod.test/i.png)}"),
+                ]
+                .into_iter()
+                .map(|(p, c)| (p.to_string(), make_file(c.as_bytes().to_vec(), "t", 0o644))),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn fixed(v: &str) -> BaseFn {
+        let v = v.to_string();
+        Arc::new(move || Some(v.clone()))
+    }
+
+    fn host_header(h: &str) -> HashMap<String, String> {
+        HashMap::from([("host".to_string(), h.to_string())])
+    }
+
+    #[test]
+    fn the_site_handler_writes_the_target_origin_and_reads_host_only_with_an_allow_list() {
+        let t = rewrite_site();
+        let library = SiteServerOptions {
+            rewrite_base: Some(fixed("https://prod.test")),
+            ..Default::default()
+        };
+        // no allow-list: the Host header is neither checked nor reflected; the origin is the target's
+        for host in ["evil.test", "evil.test:8080", "victim.test\"><script>"] {
+            let r = handle_site_request(
+                &t,
+                &library,
+                "GET",
+                "https://good.test:8443/",
+                &host_header(host),
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&r.body),
+                "<a href=\"https://good.test:8443/x\">x</a>",
+                "{host}"
+            );
+        }
+        // a target with no origin leaves pages as they are
+        let r = handle_site_request(&t, &library, "GET", "/", &host_header("evil.test"));
+        assert_eq!(
+            String::from_utf8_lossy(&r.body),
+            "<a href=\"https://prod.test/x\">x</a>"
+        );
+        // with an allow-list: checked, then written; the scheme is the target's, `http` without one
+        let listed = SiteServerOptions {
+            rewrite_base: Some(fixed("https://prod.test")),
+            allowed_hosts: Some(vec!["good.test".into(), ".dev.test".into()]),
+            ..Default::default()
+        };
+        let ok = handle_site_request(&t, &listed, "GET", "/", &host_header("good.test:9000"));
+        assert_eq!(
+            String::from_utf8_lossy(&ok.body),
+            "<a href=\"http://good.test:9000/x\">x</a>"
+        );
+        let tls = handle_site_request(
+            &t,
+            &listed,
+            "GET",
+            "https://good.test/",
+            &host_header("a.b.dev.test"),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&tls.body),
+            "<a href=\"https://a.b.dev.test/x\">x</a>"
+        );
+        for host in ["evil.test", "good.test.evil.test", "notdev.test"] {
+            let r = handle_site_request(&t, &listed, "GET", "/", &host_header(host));
+            assert_eq!(r.status, 403, "{host}");
+        }
+        let preflight = SiteServerOptions {
+            cors: true,
+            allowed_hosts: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(
+            handle_site_request(&t, &preflight, "OPTIONS", "/", &host_header("evil.test")).status,
+            403
+        );
+        // the command-line server's adapter always writes the Host header, with http
+        let via_adapter = handle_request(&t, &library, "GET", "/", &host_header("127.0.0.1:3000"));
+        assert_eq!(
+            String::from_utf8_lossy(&via_adapter.body),
+            "<a href=\"http://127.0.0.1:3000/x\">x</a>"
+        );
+    }
+
+    #[test]
+    fn base_and_rewrite_base_are_normalized_by_the_handler_and_refused_when_they_cannot_be() {
+        let t = rewrite_site();
+        let get =
+            |o: &SiteServerOptions, u: &str| handle_site_request(&t, o, "GET", u, &HashMap::new());
+        for base in [
+            "secret",
+            "/secret",
+            "/secret/",
+            "secret/",
+            "https://user.github.io/secret/",
+        ] {
+            let o = SiteServerOptions {
+                base: Some(fixed(base)),
+                hide_base: true,
+                ..Default::default()
+            };
+            assert!(check_options(&o).is_ok(), "{base}");
+            assert_eq!(get(&o, "/").status, 404, "{base}: / is hidden");
+            assert_eq!(get(&o, "/style.css").status, 404, "{base}");
+            assert_eq!(get(&o, "/secret/style.css").status, 200, "{base}");
+            let slash = get(&o, "/secret");
+            assert_eq!(
+                (slash.status, slash.header("location")),
+                (301, Some("/secret/")),
+                "{base}"
+            );
+        }
+        for base in ["/a/../b", "/a\\b", "/a/%2e%2e/b", "/%2F", "a\0b", "/%zz"] {
+            let o = SiteServerOptions {
+                base: Some(fixed(base)),
+                ..Default::default()
+            };
+            assert!(check_options(&o).is_err(), "{base:?}");
+            // used anyway, the handler answers 500 to everything, never the whole site
+            assert_eq!(get(&o, "/").status, 500, "{base:?}");
+            assert_eq!(get(&o, "/style.css").status, 500, "{base:?}");
+        }
+        for rewrite in [
+            "example.com",
+            "ftp://example.com/",
+            "//example.com",
+            "https://",
+            "/blog",
+        ] {
+            let o = SiteServerOptions {
+                rewrite_base: Some(fixed(rewrite)),
+                ..Default::default()
+            };
+            assert!(check_options(&o).is_err(), "{rewrite}");
+        }
+        assert!(check_options(&SiteServerOptions {
+            base: Some(fixed("")),
+            rewrite_base: Some(fixed("https://example.com/blog/")),
+            ..Default::default()
+        })
+        .is_ok());
+        // listening refuses them too
+        let o = SiteServerOptions {
+            base: Some(fixed("/a/../b")),
+            ..Default::default()
+        };
+        assert!(listen(t.clone(), o, "127.0.0.1", 0).is_err());
+    }
+
+    #[test]
+    fn the_live_reload_endpoints_are_the_adapters_not_the_handlers() {
+        let t = handler_site();
+        let opts = SiteServerOptions {
+            live_reload: Some(LiveReload::new()),
+            ..Default::default()
+        };
+        let none = HashMap::new();
+        for (method, path) in [
+            ("GET", RELOAD_SCRIPT_PATH),
+            ("HEAD", RELOAD_SCRIPT_PATH),
+            ("HEAD", RELOAD_PATH),
+            ("GET", RELOAD_PATH),
+        ] {
+            // the handler alone knows neither (as in the TypeScript handler) ...
+            assert_eq!(
+                handle_site_request(&t, &opts, method, path, &none).status,
+                404,
+                "{method} {path}"
+            );
+            // ... the adapter answers them
+            let r = handle_request(&t, &opts, method, path, &none);
+            assert_eq!(r.status, 200, "{method} {path}");
+        }
+        let script = handle_request(&t, &opts, "GET", RELOAD_SCRIPT_PATH, &none);
+        assert_eq!(
+            script.header("content-type"),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert!(!script.body.is_empty());
+        // and a refusal (here a Host outside the allow-list) comes before them
+        let guarded = SiteServerOptions {
+            allowed_hosts: Some(vec![]),
+            ..opts.clone()
+        };
+        let r = handle_request(
+            &t,
+            &guarded,
+            "GET",
+            RELOAD_SCRIPT_PATH,
+            &host_header("evil.test"),
+        );
+        assert_eq!(r.status, 403);
+    }
+
+    #[test]
+    fn with_no_proxy_a_proxy_rule_is_a_fixed_502_for_the_handler_and_names_the_cause_for_the_adapter(
+    ) {
+        let t = Arc::new(
+            Tree::from_files(
+                [
+                    ("/index.html", "home"),
+                    ("/_redirects", "/p https://169.254.169.254/latest 200\n"),
+                ]
+                .into_iter()
+                .map(|(p, c)| (p.to_string(), make_file(c.as_bytes().to_vec(), "t", 0o644))),
+            )
+            .unwrap(),
+        );
+        let opts = SiteServerOptions::default();
+        let lib = handle_site_request(&t, &opts, "GET", "/p", &HashMap::new());
+        assert_eq!(lib.status, 502);
+        assert_eq!(
+            String::from_utf8_lossy(&lib.body),
+            "502 Bad Gateway: the request could not be proxied\n"
+        );
+        let op = handle_request(&t, &opts, "GET", "/p", &HashMap::new());
+        assert_eq!(op.status, 502);
+        assert!(String::from_utf8_lossy(&op.body).starts_with("502 Bad Gateway: error["));
+    }
+
+    #[test]
+    fn redact_text_drops_credentials_queries_and_control_characters() {
+        let r = redact_text(
+            "connect https://admin:hunter2@db.example.com/x?token=abc#f failed\nat 10.0.0.9",
+        );
+        assert_eq!(r, "connect https://db.example.com/x failed at 10.0.0.9");
+        assert_eq!(redact_text("no url here"), "no url here");
+        assert_eq!(redact_text(&"x".repeat(500)).len(), 300);
+    }
+
+    #[test]
+    fn whole_files_and_byte_ranges_are_windows_onto_the_trees_bytes() {
+        let t = handler_site();
+        let file = t.get("/big.bin").unwrap().clone();
+        let none = HashMap::new();
+        let opts = SiteServerOptions::default();
+        let whole = handle_site_request(&t, &opts, "GET", "/big.bin", &none);
+        assert_eq!(whole.status, 200);
+        let Body::Shared { bytes, start, end } = &whole.body else {
+            panic!("a whole file is shared, not copied");
+        };
+        assert!(Arc::ptr_eq(bytes, &file.bytes));
+        assert_eq!((*start, *end), (0, 3_000_000));
+        let mut h = HashMap::new();
+        h.insert("range".to_string(), "bytes=1000000-2999999".to_string());
+        let part = handle_site_request(&t, &opts, "GET", "/big.bin", &h);
+        assert_eq!(part.status, 206);
+        assert_eq!(part.header("content-length"), Some("2000000"));
+        assert_eq!(
+            part.header("content-range"),
+            Some("bytes 1000000-2999999/3000000")
+        );
+        let Body::Shared { bytes, start, end } = &part.body else {
+            panic!("a range is shared, not copied");
+        };
+        assert!(Arc::ptr_eq(bytes, &file.bytes));
+        assert_eq!((*start, *end), (1_000_000, 3_000_000));
+        assert_eq!(&part.body[..300], &file.bytes[1_000_000..1_000_300]);
+        // A precompressed sidecar is shared too; a HEAD carries no body at all.
+        let mut br = HashMap::new();
+        br.insert("accept-encoding".to_string(), "br".to_string());
+        let r = handle_site_request(&t, &opts, "GET", "/p.js", &br);
+        assert_eq!(r.header("content-encoding"), Some("br"));
+        assert!(r.body.is_shared());
+        let head = handle_site_request(&t, &opts, "HEAD", "/big.bin", &none);
+        assert_eq!(head.header("content-length"), Some("3000000"));
+        assert!(head.body.is_empty());
+    }
+
+    #[test]
+    fn the_site_handler_and_the_listener_answer_the_same_bytes() {
+        let t = handler_site();
+        let opts = SiteServerOptions {
+            spa: true,
+            cors: true,
+            compress: true,
+            server_id: Some("same".into()),
+            cache: Some(CachePreview {
+                max_age: Some(60),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let srv = listen(t.clone(), opts.clone(), "127.0.0.1", 0).unwrap();
+        let cases: Vec<(&str, &str, Vec<(&str, &str)>)> = vec![
+            ("GET", "/", vec![]),
+            ("GET", "/about", vec![]),
+            ("GET", "/docs", vec![]),
+            ("GET", "/nope", vec![]),
+            ("GET", "/old", vec![]),
+            ("GET", "/v.txt", vec![("range", "bytes=3-5")]),
+            ("GET", "/v.txt", vec![("range", "bytes=99-")]),
+            ("HEAD", "/v.txt", vec![]),
+            ("GET", "/p.js", vec![("accept-encoding", "br")]),
+            ("GET", "/some/route", vec![("sec-fetch-mode", "navigate")]),
+            ("GET", "/%2e%2e/v.txt", vec![]),
+            ("GET", "/a\\b", vec![]),
+            ("GET", "http://x.test/about", vec![]),
+            (
+                "OPTIONS",
+                "/anything",
+                vec![("access-control-request-headers", "x-a")],
+            ),
+            ("DELETE", "/", vec![]),
+        ];
+        for (method, target, extra) in cases {
+            let over = req(srv.port, target, method, &extra);
+            let mut h = HashMap::new();
+            h.insert("host".to_string(), "127.0.0.1".to_string());
+            for (k, v) in &extra {
+                h.insert(k.to_string(), v.to_string());
+            }
+            let direct = handle_site_request(&t, &opts, method, target, &h);
+            let label = format!("{method} {target}");
+            assert_eq!(over.status, direct.status, "{label}");
+            let mut want: HashMap<String, String> = direct.headers.iter().cloned().collect();
+            let mut got = over.headers.clone();
+            for ignored in ["date", "connection", "keep-alive"] {
+                got.remove(ignored);
+                want.remove(ignored);
+            }
+            assert_eq!(got, want, "{label}");
+            assert_eq!(over.body.as_bytes(), &direct.body[..], "{label}");
+        }
+        srv.close();
     }
 }

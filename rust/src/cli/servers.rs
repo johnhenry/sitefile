@@ -688,6 +688,8 @@ const SERVE_OPTS: &[OptSpec] = &[
     flag("navigate-to-changed"),
     string("reload"),
     string("sync"),
+    // Hidden (conformance): answer the requests on stdin with the site handler and exit.
+    flag("respond-stdin"),
 ];
 /// serve flags that only mean something with --watch.
 const WATCH_ONLY: &[&str] = &[
@@ -891,7 +893,84 @@ fn watched_directory(arg: &str) -> Result<(String, crate::servers::ServerSource)
     ))
 }
 
+/// The hidden `serve --respond-stdin` (conformance, see conformance/servers.mjs): read a JSON array of
+/// requests (`{ method, target, headers }`) from stdin, answer each with the site handler alone (no
+/// listener, no `Host` check, no authentication) and print a JSON array of
+/// `{ status, headers: [[name, value]...], body: <base64> }`. The TypeScript twin is
+/// `respondStdin` in src/cli/servers.ts.
+fn respond_stdin(shared: &crate::server::SharedTree, options: &SiteServerOptions) -> Result<i32> {
+    use base64::Engine;
+    use std::io::Read;
+    let mut text = String::new();
+    std::io::stdin()
+        .read_to_string(&mut text)
+        .map_err(|e| SitefileError::plain(E_SERVER, format!("cannot read stdin: {e}")))?;
+    crate::server::check_options(options)?;
+    let bad = || {
+        SitefileError::plain(
+            E_USAGE,
+            "--respond-stdin expects a JSON array of requests ({ method, target, headers }) on stdin",
+        )
+    };
+    let requests: serde_json::Value = serde_json::from_str(&text).map_err(|_| bad())?;
+    let requests = match requests {
+        serde_json::Value::Array(a) if a.iter().all(serde_json::Value::is_object) => a,
+        _ => return Err(bad()),
+    };
+    let tree = shared
+        .read()
+        .map_err(|_| SitefileError::plain(E_SERVER, "the tree lock is poisoned"))?
+        .clone();
+    let rules = crate::server::SiteRules::from_tree_with(&tree, options.content.as_deref());
+    let mut answers = Vec::new();
+    for r in &requests {
+        let method = r["method"].as_str().unwrap_or("GET");
+        let target = r["target"].as_str().unwrap_or("/");
+        let mut headers = std::collections::HashMap::new();
+        for (k, val) in r["headers"].as_object().into_iter().flatten() {
+            headers.insert(
+                k.to_ascii_lowercase(),
+                val.as_str().unwrap_or("").to_string(),
+            );
+        }
+        let res =
+            crate::server::respond_site_operator(&tree, &rules, options, method, target, &headers);
+        answers.push(serde_json::json!({
+            "status": res.status,
+            "headers": res.headers,
+            "body": base64::engine::general_purpose::STANDARD.encode(&res.body[..]),
+        }));
+    }
+    out(&format!("{}\n", serde_json::Value::Array(answers)));
+    Ok(0)
+}
+
+/// `--respond-stdin` has no listener, so what belongs to one is a usage error, not something silently ignored (or,
+/// for `-d`, a real server): detaching, watching, a bind address, TLS and authentication. The same refusal as
+/// the TypeScript CLI's (`refuseWithRespondStdin` in src/cli/servers.ts).
+fn refuse_with_respond_stdin(v: &Parsed) -> Result<()> {
+    for (flag, shown) in [
+        ("detach", "-d"),
+        ("watch", "--watch"),
+        ("publish", "-p"),
+        ("tls-cert", "--tls-cert"),
+        ("tls-key", "--tls-key"),
+        ("auth", "--auth"),
+        ("auth-file", "--auth-file"),
+    ] {
+        if v.has(flag) {
+            return usage(format!(
+                "--respond-stdin answers without a listener: it takes no {shown}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_serve(v: &Parsed) -> Result<i32> {
+    if v.flag("respond-stdin") {
+        refuse_with_respond_stdin(v)?;
+    }
     if v.flag("watch") && !v.flag("detach") {
         return serve_watch(v);
     }
@@ -985,59 +1064,58 @@ fn run_serve(v: &Parsed) -> Result<i32> {
         let n = tree.len();
         catch_signals();
         let shared: crate::server::SharedTree = Arc::new(std::sync::RwLock::new(Arc::new(tree)));
-        let server = listen_shared(
-            shared.clone(),
-            SiteServerOptions {
-                log: Some(log_writer(log_json)),
-                spa,
-                spa_exclude,
-                spa_fallback,
-                base: base
-                    .clone()
-                    .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
-                rewrite_base: rewrite_base
-                    .clone()
-                    .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
-                profile,
-                dev_not_found: !is_wildcard(&bind.host),
-                country: country.clone(),
-                server_id: None,
-                live_reload: reload.map(|morph| {
-                    LiveReload::with_options(&crate::server::LiveReloadOptions {
-                        morph,
-                        ..Default::default()
-                    })
-                }),
-                last_modified: Some(Arc::new(move || modified)),
-                warn: reload.map(|_| -> crate::server::LogFn {
-                    Arc::new(|m: &str| err(&format!("warning: {m}\n")))
-                }),
-                allowed_hosts: Some(allowed_hosts.clone()),
-                proxy: Some(proxy_option(v)?),
-                cors: v.flag("cors"),
-                isolate: isolate.clone(),
-                cache: cache.clone(),
-                log_json,
-                log_ip,
-                quiet,
-                auth: auth.clone(),
-                max_connections_per_ip: per_ip,
-                limit_loopback: false,
-                hide_base: sharing.random_base.is_some(),
-                ip_rules: sharing.ip_rules.clone(),
-                noindex: sharing.noindex,
-                client_info: true,
-                tls: tls.clone(),
-                compress: v.flag("compress"),
-                gzip_cache: Default::default(),
-                throttle: throttle.as_ref().map(|t| t.1),
-                mime: mime.as_deref().map(mime_map),
-                content: site.content,
-                ..Default::default()
-            },
-            &bind.host,
-            bind.port,
-        )?;
+        let site_options = SiteServerOptions {
+            log: Some(log_writer(log_json)),
+            spa,
+            spa_exclude,
+            spa_fallback,
+            base: base
+                .clone()
+                .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
+            rewrite_base: rewrite_base
+                .clone()
+                .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
+            profile,
+            dev_not_found: !is_wildcard(&bind.host),
+            country: country.clone(),
+            server_id: None,
+            live_reload: reload.map(|morph| {
+                LiveReload::with_options(&crate::server::LiveReloadOptions {
+                    morph,
+                    ..Default::default()
+                })
+            }),
+            last_modified: Some(Arc::new(move || modified)),
+            warn: reload.map(|_| -> crate::server::LogFn {
+                Arc::new(|m: &str| err(&format!("warning: {m}\n")))
+            }),
+            allowed_hosts: Some(allowed_hosts.clone()),
+            proxy: Some(proxy_option(v)?),
+            cors: v.flag("cors"),
+            isolate: isolate.clone(),
+            cache: cache.clone(),
+            log_json,
+            log_ip,
+            quiet,
+            auth: auth.clone(),
+            max_connections_per_ip: per_ip,
+            limit_loopback: false,
+            hide_base: sharing.random_base.is_some(),
+            ip_rules: sharing.ip_rules.clone(),
+            noindex: sharing.noindex,
+            client_info: true,
+            tls: tls.clone(),
+            compress: v.flag("compress"),
+            gzip_cache: Default::default(),
+            throttle: throttle.as_ref().map(|t| t.1),
+            mime: mime.as_deref().map(mime_map),
+            content: site.content,
+            ..Default::default()
+        };
+        if v.flag("respond-stdin") {
+            return respond_stdin(&shared, &site_options);
+        }
+        let server = listen_shared(shared.clone(), site_options, &bind.host, bind.port)?;
         if log_json {
             out(&format!(
                 "{}\n",

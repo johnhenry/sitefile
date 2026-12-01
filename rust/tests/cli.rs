@@ -1127,3 +1127,89 @@ fn cache_prune_plugin_deletes_only_that_plugins_results() {
         conflict.stderr
     );
 }
+
+/// Run `sitefile <args>` with `input` on stdin.
+fn sitefile_stdin(work: &Tmp, args: &[&str], input: &str) -> Out {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(BIN)
+        .args(args)
+        .current_dir(repo_root())
+        .env("SITEFILE_HOME", work.path().join(".home"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run sitefile");
+    let mut stdin = child.stdin.take().unwrap();
+    let _ = stdin.write_all(input.as_bytes());
+    drop(stdin);
+    let o = child.wait_with_output().unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into(),
+        stderr: String::from_utf8_lossy(&o.stderr).into(),
+    }
+}
+
+#[test]
+fn serve_respond_stdin_is_refused_with_every_flag_that_needs_a_listener() {
+    let work = Tmp::new();
+    let site = work.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "home\n").unwrap();
+    let refused: [(&[&str], &str); 8] = [
+        (&["-d"], "-d"),
+        (&["--watch"], "--watch"),
+        (&["-p", "127.0.0.1:47190"], "-p"),
+        (&["--publish", "127.0.0.1:47190"], "-p"),
+        (&["--tls-cert", "x.pem", "--tls-key", "x.key"], "--tls-cert"),
+        (&["--tls-key", "x.key"], "--tls-key"),
+        (&["--auth", "u:p"], "--auth"),
+        (&["--auth-file", "users.htpasswd"], "--auth-file"),
+    ];
+    for (flags, shown) in refused {
+        let mut args = vec!["serve", "--respond-stdin"];
+        args.extend_from_slice(flags);
+        args.push(s(&site));
+        let r = sitefile_stdin(&work, &args, "[]");
+        assert_eq!(r.code, 2, "{flags:?}");
+        assert_eq!(r.stdout, "", "{flags:?}");
+        assert_eq!(
+            r.stderr,
+            format!("error: --respond-stdin answers without a listener: it takes no {shown}\nRun 'sitefile --help' for usage.\n"),
+            "{flags:?}"
+        );
+    }
+    assert!(!work.path().join(".home").join("servers").exists());
+}
+
+#[test]
+fn serve_respond_stdin_takes_a_json_array_of_request_objects_and_nothing_else() {
+    let work = Tmp::new();
+    let site = work.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    fs::write(site.join("index.html"), "home\n").unwrap();
+    let args = ["serve", "--respond-stdin", s(&site)];
+    let empty = sitefile_stdin(&work, &args, "[]");
+    assert_eq!((empty.code, empty.stdout.as_str()), (0, "[]\n"));
+    let one = sitefile_stdin(
+        &work,
+        &args,
+        r#"[{"target":"/","headers":{"host":"127.0.0.1"}}]"#,
+    );
+    assert_eq!(one.code, 0, "{}", one.stderr);
+    assert!(one.stdout.contains(r#""status":200"#), "{}", one.stdout);
+    for input in [
+        "{}", "\"x\"", "1", "null", "true", "[1]", "[[]]", "[null]", "not json", "",
+    ] {
+        let r = sitefile_stdin(&work, &args, input);
+        assert_eq!(r.code, 2, "{input:?}");
+        assert_eq!(r.stdout, "", "{input:?}");
+        assert_eq!(
+            r.stderr,
+            "error: --respond-stdin expects a JSON array of requests ({ method, target, headers }) on stdin\nRun 'sitefile --help' for usage.\n",
+            "{input:?}"
+        );
+    }
+}
