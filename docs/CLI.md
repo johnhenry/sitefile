@@ -1666,6 +1666,149 @@ on disk after the server started answers `500` for the entries that changed (`se
   `rm` refuses a running server unless `-f`. `restart` stops and starts it again with the same name and bind
   address, serving the same image ID (a directory or archive file is re-read). `logs -f` follows the log until Ctrl-C.
 
+### The site handler
+
+What `serve` answers for a path is a function of the tree, not of a socket, and it is exported as one
+(johnhenry/sitefile#339). Use it where `node:http` is not: a service worker or a page serving an image's files
+from browser storage, Deno, Bun and edge runtimes (they take a `(Request) => Response`), another HTTP server, or a
+test with no socket.
+
+```ts
+import { createSiteHandler } from '@johnhenry/sitefile';
+// or, where only the handler is wanted (no `node:` module in its graph at all):
+// import { createSiteHandler } from '@johnhenry/sitefile/site-handler';
+
+const handler = createSiteHandler(tree, { spa: true, cors: true }); // (request: Request) => Promise<Response>
+const response = await handler(new Request('https://site.test/about'));
+```
+
+`tree` is a `SiteTree` (`Tree` is one; anything with `get(path)`, `isFile(path)`, `isDirectory(path)` and
+`entries()` works: paths are absolute, NFC and case-sensitive, a file is `{ bytes, digest }`), or a function
+returning one, read per request (what `serve --watch` does with each good rebuild). The handler
+(`src/site-handler.ts`, over `src/site-core.ts`) and everything it imports are free of `node:` modules (a test fails
+when one appears) and of `Buffer`, so it runs in a browser with no bundler shims.
+
+**What is public.** `@johnhenry/sitefile/site-handler` (and the package's main export) has two functions,
+`createSiteHandler(tree, options)` and `createSiteResponder(tree, options)`, and the types of what they take and give:
+`SiteHandlerOptions`, `SiteTree`, `SiteFile`, `SiteContent`, `SiteProxy`, `SiteProxyResponse`, `SiteRequest`,
+`SiteReply`, `CachePreview`, `RoutingProfile` and `HtmlHandling`. Nothing else: the helpers (byte ranges, rewriting,
+gzip members, page texts, host profiles, near misses) and the hooks the Node server needs (`log`, `warn`,
+`injectReload`, the access-log `note`) live in `src/site-core.ts`, which is not a package entry point.
+`createSiteResponder` takes the request target exactly as received (`{ method, target, headers }`, so `/a/../b` is
+still a `400`) and returns `{ response, bytes }`; `createSiteHandler` takes a `Request`, whose URL the platform has
+already normalized.
+
+**The options** (`SiteHandlerOptions`) are the flags' fields, and a safe default is the absence of each:
+
+| Option | Meaning |
+| --- | --- |
+| `spa`, `spaExclude`, `spaFallback` | `--spa`, `--spa-exclude`, `--spa-fallback` |
+| `base`, `hideBase` | `--base`, `--random-route`. The handler normalizes `base` itself (`repo`, `/repo`, `/repo/` and a URL's path are the same) and **throws** when it cannot: it never serves the whole site at `/` for a prefix it did not understand. A function is read per request and checked once at construction; a later value it cannot normalize answers `500`. |
+| `rewriteBase` | `--rewrite-base`: normalized like the flag, and **throws** for anything but an http(s) URL with a host. |
+| `allowedHosts` | Host names the `Host` header may carry (`localhost`, `*.localhost` and IP addresses always; others by name, `.example.com` for the name and its subdomains, `*` for all). **Unset, the `Host` header is not read at all**: the origin that `rewriteBase` writes into HTML, CSS and XML is the request URL's (scheme included). Set, the header is checked (any other host gets the `403` page the CLI gives) and is then the host written; the scheme is still the URL's. |
+| `profile`, `country`, `cors`, `isolate`, `cache`, `compress`, `mime`, `noindex`, `devNotFound`, `serverId`, `lastModified` | `--host-profile` and `--html-handling` (a `RoutingProfile`), `--country`, `--cors`, `--isolate`, `--max-age` and friends, `--compress`, `--mime`, `X-Robots-Tag`, near-miss 404 pages, `x-sitefile-server`, `Last-Modified` |
+| `content` | file bytes read on demand, for a zip served in place |
+| `proxy` | proxy rules, below. Without it every proxy rule is a `502`. |
+
+- **Streaming.** A file of 256 KiB or more, and any byte range of it, is a `ReadableStream` of 64 KiB views of the
+  tree's own bytes: the response never holds a second copy of the file. A bounded response (a rebased or live-reload
+  page, gzip on the fly) is built in memory, as before. The tree holds its bytes in memory already; a `content`
+  reader that streams from disk is a later step. Under `--throttle` the server sends the stream a slice at a time.
+- **Proxying.** The handler decides what is proxied (`proxy.routes`, and `_redirects` rules with status `200` to an
+  http(s) URL) and applies a policy to every target before `proxy.fetch` is called, so it holds for every embedder: the
+  target must be `https:`, carry no credentials, and not be loopback, link-local, private, shared, multicast,
+  reserved or documentation space by its **literal host** (IPv4 in any spelling the URL parser reads, IPv6 including
+  mapped and 6to4 forms) or a name that is local by its form (`localhost`, `*.localhost`, `*.local`, `*.internal`, a name
+  with no dot). `proxy.allow` (host names, `.example.com` for subdomains) widens it for the hosts it names, and the host
+  of each `proxy.routes` target is allowed by being written. **The handler cannot resolve names**: a public-looking
+  name can resolve to a private address and an upstream can redirect, so the `fetch` you supply must refuse
+  non-public resolved addresses and must not follow redirects. It is called with `redirect: 'manual'`, and a `3xx`
+  answer is treated as an upstream error. It gets only `accept`, `accept-language`, `if-none-match`,
+  `if-modified-since` and `range` (never `cookie`, `authorization` or `host`), and the upstream's `set-cookie` is not
+  passed on. A refusal, a failed fetch, a status that is not 200-599, a `204`, `205` or `304` with a body, and a
+  redirect are a `502` whose body is always `502 Bad Gateway: the request could not be proxied`: the error text of
+  your `fetch` can contain credentials from a URL and is never echoed. The Node server's own `fetch` enforces the whole
+  fetch policy (including DNS), so the handler's is not applied there and its refusals still name the flag to add.
+- **What it is not.** It has no listener, no authentication, no IP rules, no connection limit, no throttling, no
+  access log, no `103 Early Hints` and no live-reload stream or endpoints: those need a socket or Node, or are a
+  policy of the process that hosts the handler. `sitefile serve` (`src/server.ts`, `createSiteServer`) is the adapter that
+  adds them around the handler, and applies them first (IP rules, `Host`, authentication, then the handler); wrap the
+  handler yourself in any other host (check `Authorization` before calling it).
+- **Raw targets.** A `Request` URL has been normalized by the platform (`..` is resolved before the handler sees it),
+  so `createSiteHandler` cannot be asked for a path outside the tree, and `%2f`, `%5c` and NUL in a segment are a `400`.
+
+Two ways to host it. **Neither is run by a test**; they are untested sketches of how the pieces fit.
+
+A service worker serving a site from browser storage (untested):
+
+```js
+// sw.js, bundled with the handler (`@johnhenry/sitefile/site-handler`)
+import { createSiteHandler } from '@johnhenry/sitefile/site-handler';
+
+const files = new Map(); // '/index.html' -> { bytes: Uint8Array, digest: 'sha256:...' }, filled from IndexedDB
+const tree = {
+  get: (path) => files.get(path),
+  isFile: (path) => files.has(path),
+  isDirectory: (path) => path === '/' || [...files.keys()].some((p) => p.startsWith(path + '/')),
+  entries: () => files.entries(),
+};
+const handler = createSiteHandler(tree, { spa: true, base: '/preview/' });
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin === self.location.origin && url.pathname.startsWith('/preview/')) event.respondWith(handler(event.request));
+});
+```
+
+An edge runtime, with an allow-listed upstream (untested):
+
+```js
+import { createSiteHandler } from '@johnhenry/sitefile/site-handler';
+import tree from './site-tree.js'; // a SiteTree built at deploy time
+
+const handler = createSiteHandler(tree, {
+  allowedHosts: ['example.com', '.example.com'], // the Host header is checked, then used by rewriteBase
+  rewriteBase: 'https://example.com',
+  proxy: {
+    allow: ['api.example.com'],
+    // The runtime's fetch resolves names itself: use one that refuses private addresses where it can, and never follow redirects.
+    fetch: async (target, { method, headers, redirect }) => {
+      const r = await fetch(target, { method, headers, redirect });
+      return { status: r.status, headers: [...r.headers].map(([k, v]) => [k, [v]]), bytes: new Uint8Array(await r.arrayBuffer()) };
+    },
+  },
+});
+
+export default { fetch: (request) => handler(request) };
+```
+
+Rust (`sitefile::server`): `handle_site_request(&tree, &options, method, url, &headers) -> Response` (and `respond_site` with the
+rules parsed once) is the same function with no I/O. `handle_request` and `respond` are what the listener runs: `check_request`
+(the `Host` allow-list and authentication), then the live-reload endpoints (`/__sitefile/reload` and `reload.js`, which are the
+adapter's in both implementations), then `respond_site_operator` (the command-line server's flavour: a failed proxy
+request's `502` body names the cause, an upstream redirect and `set-cookie` are passed on, and the `Host` header is the
+origin written). `check_options` refuses a `base` or `rewrite_base` that cannot be normalized (`listen` and `serve
+--respond-stdin` call it; a handler used without it answers `500`). Its proxy policy is the `FetchPolicy` of
+`ServeProxy`, which resolves names (the default allows only public https addresses and no host). `Response::body`
+is a `Body`: owned bytes, or `Body::Shared`, a window `start..end` onto the tree's bytes that a whole file and a byte
+range both are, so nothing is copied. The conformance runner (`conformance/servers.mjs`) sends every `serve` case's
+requests to the handler alone too (`serve --respond-stdin`, a hidden flag) and requires the server's answer, in both
+implementations. `--respond-stdin` has no listener, so it is refused (the same usage error in both) with `-d`, `--watch`,
+`-p`, `--tls-cert`, `--tls-key`, `--auth` and `--auth-file`, and stdin must be a JSON array of request objects.
+
+Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to change one:
+
+- The `Host` allow-list, basic authentication, IP rules and the live-reload endpoints stay outside the handler: they
+  need the connection, a secret store or Node's crypto, or they are the policy of whoever hosts the handler, and a
+  wrapper is three lines. Injecting the reload script into HTML stays inside (`injectReload`), because it changes the
+  representation that is served (its ETag, no compression).
+- A response body is a stream of views for files of 256 KiB or more, not for every file, so small responses stay
+  one buffer; the cut-off and the chunk size (64 KiB) are constants in `src/site-core.ts`.
+- Proxying is injected (`proxy.fetch`), so the handler never imports the network code; its policy by literal host (https only, no non-public address, an explicit allow-list) is the handler's own, because the handler is a public entry point and an embedder's `fetch` cannot be trusted to have one. The server's `fetch` has the full policy including DNS, and the handler's is then switched off (`operator`).
+- `base` and `rewriteBase` are normalized and refused by the handler itself, and the `Host` header is used only with `allowedHosts`: a library default that reflects a header or serves a whole site for a bad prefix is the wrong default, even though the CLI always sets both.
+- The Rust handler built for a Wasm target (so non-JS hosts can embed it) is not done: nothing in the split prevents it,
+  but the crate's `Tree` and the rest of `server.rs` would need a feature gate first.
+
 ### Several servers: `up`, `down`, `ps`
 
 ```

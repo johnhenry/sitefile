@@ -2281,7 +2281,7 @@ mod tests {
         flate2::read::GzDecoder::new(&g.body[..])
             .read_to_end(&mut un)
             .unwrap();
-        assert_eq!(un, p.body);
+        assert_eq!(un, p.body.to_vec());
         let stored = handle_request(&lazy.tree, &opts, "GET", "/tiny.txt", &gz);
         assert_eq!(stored.header("content-encoding"), None);
         let q0: HashMap<String, String> =

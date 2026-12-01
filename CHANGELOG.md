@@ -17,6 +17,30 @@
 
 - Design note, no code: docs/design/attachments.md decides serve-time attachments against the gateway pattern (johnhenry/sitefile#341) and sketches the ABI, limits, ordering with `_redirects`, `_headers` and the 404 page, and how an image suggests attachments.
 
+- **`createSiteHandler`: what `serve` answers, as a `(Request) => Response`** (johnhenry/sitefile#339, PR #347): the rules that
+  decide what a path answers (clean URLs, `404.html`, `_redirects`, `_headers`, ETags and `304`, byte ranges,
+  precompressed sidecars, `.dcz` deltas, `--compress`, `--spa`, `--base`, `--rewrite-base`, host profiles, CORS,
+  `--isolate`, cache previews, proxy rules) moved out of the Node listener into `src/site-core.ts` (with `src/site-handler.ts` as its public face), which import no
+  `node:` module and do not use `Buffer`. `createSiteHandler(tree, options)` is exported from the package and from
+  `@johnhenry/sitefile/site-handler`; `createSiteResponder` is the same on request parts, which `serve` uses. The tree
+  is any `SiteTree` (`get`, `isFile`, `isDirectory`, `entries`); a large file and a byte range are a stream of views of
+  the tree's bytes. `src/server.ts` keeps what needs a socket or Node: listener, `Host` allow-list, IP rules, basic
+  auth, connection limits, throttling, early hints, the access log and the live-reload endpoints. Proxying goes through
+  a `fetch` the host supplies (the server's enforces the fetch policy). Rust: `server::handle_site_request` /
+  `respond_site` are the same function with no I/O (`handle_request` and `respond` add `check_request`: Host and auth),
+  and `Response::body` is a `Body` whose whole files and ranges are windows onto the tree's bytes, not copies. Output
+  over a port does not change by one byte (the serve tests and conformance are unchanged); the conformance runner now
+  also answers every serve case's requests with the handler alone (`serve --respond-stdin`, a hidden flag) and requires
+  the same bytes, in both implementations. The handler is a library entry point, so it does not rely on the CLI having
+  checked anything: `base` and `rewriteBase` are normalized by the handler and it throws at construction for a value it
+  cannot normalize (never "serve everything at `/`"); a proxy target must be https and public by its literal host
+  (`proxy.allow` widens that) before the injected `fetch` is called, which gets `redirect: 'manual'` and no cookie,
+  authorization or host, and a failed or refused proxy request is a `502` whose body never says why; the `Host` header is
+  used, and checked, only with `allowedHosts` (otherwise the origin written by `--rewrite-base` is the request URL's).
+  `@johnhenry/sitefile/site-handler` exports `createSiteHandler`, `createSiteResponder` and their types, and nothing else.
+  `serve --respond-stdin` is refused with `-d`, `--watch`, `-p`, TLS and auth flags; `--throttle` streams a large file in
+  slices instead of reading it whole. Over a port the bytes are unchanged. docs/CLI.md, "The site handler".
+
 - **Multi-platform images** (johnhenry/sitefile#342): `--platform` takes a list (`--platform linux/amd64,linux/arm64`).
   With two or more platforms the build writes one OCI image index over one manifest per platform. The site layer is one
   blob shared by every manifest; with `BASE` each platform's manifest uses that platform's base layers (the base is

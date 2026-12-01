@@ -30,6 +30,10 @@
     ".": {
       "types": "./lib/src/index.d.ts",
       "default": "./lib/src/index.js"
+    },
+    "./site-handler": {
+      "types": "./lib/src/site-handler.d.ts",
+      "default": "./lib/src/site-handler.js"
     }
   },
   "types": "./lib/src/index.d.ts",
