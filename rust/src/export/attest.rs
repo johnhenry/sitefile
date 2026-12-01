@@ -140,6 +140,8 @@ pub struct ImportFact {
 pub struct AttestSubject<'a> {
     pub digest: &'a str,
     pub size: u64,
+    /// The subject's media type: an image manifest (`None`) or, for a multi-platform image, an image index.
+    pub media_type: Option<&'a str>,
     pub files: &'a Tree,
     pub root: &'a str,
     pub title: Option<&'a str>,
@@ -258,7 +260,11 @@ pub fn build_facts_with(
         sitefile_digest: sha256(&bytes),
         args,
         redacted_args,
-        platform: platform.unwrap_or("linux/amd64").to_string(),
+        // A list is recorded sorted and without repeats, as the image index lists it.
+        platform: match platform {
+            None => "linux/amd64".to_string(),
+            Some(p) => crate::export::oci::parse_platforms(Some(p))?.join(","),
+        },
         imports,
         base: result
             .base
@@ -400,6 +406,7 @@ pub fn sbom_predicate(
 pub fn attestation_referrer(
     subject_digest: &str,
     subject_size: u64,
+    subject_media_type: Option<&str>,
     predicate_type: &str,
     predicate: Value,
 ) -> Referrer {
@@ -424,7 +431,7 @@ pub fn attestation_referrer(
         "artifactType": IN_TOTO,
         "config": { "mediaType": EMPTY_CONFIG, "digest": empty, "size": EMPTY_JSON.len() },
         "layers": [{ "mediaType": IN_TOTO, "digest": layer_digest, "size": statement.len(), "annotations": annotations }],
-        "subject": { "mediaType": media::MANIFEST, "digest": subject_digest, "size": subject_size },
+        "subject": { "mediaType": subject_media_type.unwrap_or(media::MANIFEST), "digest": subject_digest, "size": subject_size },
         "annotations": annotations,
     }))
     .into_bytes();
@@ -459,6 +466,7 @@ pub fn make_attestations(
         out.push(attestation_referrer(
             subject.digest,
             subject.size,
+            subject.media_type,
             SLSA,
             provenance_predicate(facts, epoch),
         ));
@@ -467,6 +475,7 @@ pub fn make_attestations(
         out.push(attestation_referrer(
             subject.digest,
             subject.size,
+            subject.media_type,
             CYCLONEDX,
             sbom_predicate(subject, facts, epoch),
         ));
@@ -656,6 +665,7 @@ mod tests {
         let subject = AttestSubject {
             digest: "sha256:00",
             size: 1,
+            media_type: None,
             files: &tree,
             root: "/srv/www",
             title: Some("ctx"),
@@ -671,7 +681,13 @@ mod tests {
 
     #[test]
     fn referrer_manifest_points_at_the_subject_and_round_trips() {
-        let r = attestation_referrer(&format!("sha256:{}", "c".repeat(64)), 509, SLSA, json!({}));
+        let r = attestation_referrer(
+            &format!("sha256:{}", "c".repeat(64)),
+            509,
+            None,
+            SLSA,
+            json!({}),
+        );
         let m: Value = serde_json::from_slice(&r.blobs[0].1).unwrap();
         assert_eq!(m["subject"]["size"], 509);
         assert_eq!(m["artifactType"], IN_TOTO);

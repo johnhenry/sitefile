@@ -103,7 +103,11 @@ fn run_images(v: &Parsed) -> Result<i32> {
                     }
                     None => (Value::Null, Value::Null),
                 };
-                json!({ "repository": repo, "tag": t, "id": im.id, "created": im.created, "files": im.files, "size": im.size })
+                let mut o = json!({ "repository": repo, "tag": t, "id": im.id, "created": im.created, "files": im.files, "size": im.size });
+                if im.platforms.len() > 1 {
+                    o["platforms"] = json!(im.platforms);
+                }
+                o
             })
             .collect();
         out(&(pretty_json(&Value::Array(arr)) + "\n"));
@@ -119,9 +123,14 @@ fn run_images(v: &Parsed) -> Result<i32> {
         return Ok(0);
     }
     let digests = v.flag("digests");
+    // A PLATFORMS column shows only when the store holds a multi-platform image: one row, the platforms listed.
+    let multi = list.iter().any(|im| im.platforms.len() > 1);
     let mut head: Vec<String> = vec!["REPOSITORY".into(), "TAG".into(), "IMAGE ID".into()];
     if digests {
         head.push("DIGEST".into());
+    }
+    if multi {
+        head.push("PLATFORMS".into());
     }
     head.extend(["CREATED".into(), "FILES".into(), "SIZE".into()]);
     let now = now_ms();
@@ -134,6 +143,9 @@ fn run_images(v: &Parsed) -> Result<i32> {
         let mut r = vec![repo, t, short_id(&im.id)];
         if digests {
             r.push(im.id.clone());
+        }
+        if multi {
+            r.push(im.platforms.join(","));
         }
         r.extend([
             relative_time(&im.created, now),
@@ -152,7 +164,7 @@ pub const INSPECT: Command = Command {
     summary: "show an image manifest",
     usage: "image inspect <ref|id> [--json]",
     description:
-        "Show an image: its ID, tags, creation time, build metadata (ARG names only) and files.",
+        "Show an image: its ID, tags, creation time, build metadata (ARG names only) and files. A multi-platform image (an image index) lists its platforms and shows the first one's manifest, config and layers.",
     flags: &["--json   machine-readable output"],
     options: INSPECT_OPTS,
     run: run_inspect,
@@ -183,7 +195,7 @@ fn run_inspect(v: &Parsed) -> Result<i32> {
             .iter()
             .map(|(k, v)| (k.clone(), Value::String(v.clone())))
             .collect();
-        let o = json!({
+        let mut o = json!({
             "id": id,
             "tags": d.tags,
             "created": d.created,
@@ -197,6 +209,18 @@ fn run_inspect(v: &Parsed) -> Result<i32> {
             "diffIds": d.config.diff_ids,
             "files": files.iter().map(|(p, m, s, dg)| json!({ "path": p, "mode": m, "size": s, "digest": dg })).collect::<Vec<_>>(),
         });
+        if d.platforms.len() > 1 {
+            // after architecture, as in the TypeScript output
+            let mut with: Map<String, Value> = Map::new();
+            for (k, val) in o.as_object().cloned().unwrap_or_default() {
+                let is_arch = k == "architecture";
+                with.insert(k, val);
+                if is_arch {
+                    with.insert("platforms".into(), json!(d.platforms));
+                }
+            }
+            o = Value::Object(with);
+        }
         out(&(pretty_json(&o) + "\n"));
         return Ok(0);
     }
@@ -215,7 +239,14 @@ fn run_inspect(v: &Parsed) -> Result<i32> {
             d.created,
             relative_time(&d.created, now_ms())
         ),
-        format!("Platform:    {}/{}", d.config.os, d.config.architecture),
+        if d.platforms.len() > 1 {
+            format!(
+                "Platforms:   {} (an image index; the layers below are the first platform's)",
+                d.platforms.join(", ")
+            )
+        } else {
+            format!("Platform:    {}/{}", d.config.os, d.config.architecture)
+        },
         format!("Root:        {}", d.root),
         format!(
             "Layer:       {} ({} {})",

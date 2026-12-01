@@ -28,7 +28,7 @@ use crate::resources::archive::extract_archive;
 use crate::resources::types::ArchiveLimits;
 use crate::tree::{make_file, Node, Tree};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -93,6 +93,9 @@ pub struct OciOptions {
     pub labels: BTreeMap<String, String>,
     /// Build on top of this image (`EXPORT ... AS oci BASE <image>`).
     pub base: Option<BaseImage>,
+    /// The base per platform for a multi-platform build ([`build_oci_index`]): each platform's manifest
+    /// builds on its own entry; a platform with no entry uses `base`.
+    pub bases: BTreeMap<String, BaseImage>,
     /// Site layer encoding (default gzip). Base layers are kept as they are.
     pub compression: OciCompression,
     /// Split the site's files over this many layers (`None`: one), by a hash of each path.
@@ -220,6 +223,21 @@ pub fn parse_platform(p: Option<&str>) -> Result<(String, String)> {
     }
 }
 
+/// `--platform` as a list: `os/arch[,os/arch...]`, each element checked like [`parse_platform`], duplicates
+/// dropped, sorted (so the order on the command line never changes the image). Nothing given: an empty list.
+/// One platform is the image it has always been; two or more make an image index ([`build_oci_index`]).
+pub fn parse_platforms(p: Option<&str>) -> Result<Vec<String>> {
+    let Some(p) = p else {
+        return Ok(vec![]);
+    };
+    let mut list = BTreeSet::new();
+    for x in p.split(',') {
+        let (os, arch) = parse_platform(Some(x))?;
+        list.insert(format!("{os}/{arch}"));
+    }
+    Ok(list.into_iter().collect())
+}
+
 /// Validate an in-image root path (absolute, no `..`); returns the normalized form.
 pub fn normalize_oci_root(raw: Option<&str>) -> Result<String> {
     Ok(normalize_virtual(raw.unwrap_or(DEFAULT_OCI_ROOT), None, "OCI root")?.path)
@@ -243,10 +261,18 @@ fn obj(v: Option<&Value>) -> Option<&Map<String, Value>> {
     v.and_then(Value::as_object)
 }
 
-/// Build the image for `tree` (the site's files, rooted at `/`).
-pub fn build_oci_image(tree: &Tree, options: &OciOptions) -> Result<OciImage> {
+/// The site's layers: the same bytes whatever the platform ([`build_site_layers`]).
+#[derive(Debug, Clone)]
+pub struct SiteLayers {
+    root: String,
+    uncompressed: bool,
+    n: usize,
+    /// (bytes, digest, diff_id) per site layer.
+    layers: Vec<(Vec<u8>, String, String)>,
+}
+
+fn build_site_layers(tree: &Tree, options: &OciOptions) -> Result<SiteLayers> {
     let root = normalize_oci_root(options.root.as_deref())?;
-    let (os, arch) = parse_platform(options.platform.as_deref())?;
     let segs: Vec<&str> = if root == "/" {
         vec![]
     } else {
@@ -267,7 +293,7 @@ pub fn build_oci_image(tree: &Tree, options: &OciOptions) -> Result<OciImage> {
         parts[layer_of(p, n)].push((p.clone(), f.clone()));
     }
     // (bytes, digest, diff_id) per site layer.
-    let mut site: Vec<(Vec<u8>, String, String)> = Vec::new();
+    let mut layers: Vec<(Vec<u8>, String, String)> = Vec::new();
     for files in parts {
         let layer_tree = Tree::from_files(Tree::from_files(files)?.mounted_at(&root))?;
         let tar = write_tar(
@@ -279,13 +305,52 @@ pub fn build_oci_image(tree: &Tree, options: &OciOptions) -> Result<OciImage> {
         )?;
         let diff_id = sha256(&tar);
         if uncompressed {
-            site.push((tar, diff_id.clone(), diff_id));
+            layers.push((tar, diff_id.clone(), diff_id));
         } else {
             let gz = gzip_tar(&tar);
             let d = sha256(&gz);
-            site.push((gz, d, diff_id));
+            layers.push((gz, d, diff_id));
         }
     }
+    Ok(SiteLayers {
+        root,
+        uncompressed,
+        n,
+        layers,
+    })
+}
+
+/// Build the image for `tree` (the site's files, rooted at `/`).
+pub fn build_oci_image(tree: &Tree, options: &OciOptions) -> Result<OciImage> {
+    build_oci_image_with(tree, options, None)
+}
+
+fn build_oci_image_with(
+    tree: &Tree,
+    options: &OciOptions,
+    prebuilt: Option<SiteLayers>,
+) -> Result<OciImage> {
+    if prebuilt.is_none() {
+        normalize_oci_root(options.root.as_deref())?; // errors come in the order they always did: root, platform, layers
+    }
+    // A list that names one platform (twice, say) is that platform; two or more are an index (build_oci_index).
+    let platforms = parse_platforms(options.platform.as_deref())?;
+    if platforms.len() > 1 {
+        return Err(SitefileError::plain(
+            E_USAGE,
+            "internal: build_oci_image builds one platform; use build_oci_index",
+        ));
+    }
+    let (os, arch) = parse_platform(platforms.first().map(String::as_str))?;
+    let SiteLayers {
+        root,
+        uncompressed,
+        n,
+        layers: site,
+    } = match prebuilt {
+        Some(p) => p,
+        None => build_site_layers(tree, options)?,
+    };
     let size: u64 = tree.entries().map(|(_, f)| f.bytes.len() as u64).sum();
 
     let empty = Map::new();
@@ -433,6 +498,75 @@ pub fn build_oci_image(tree: &Tree, options: &OciOptions) -> Result<OciImage> {
     })
 }
 
+/// A multi-platform image: one image index over one manifest per platform.
+#[derive(Debug, Clone)]
+pub struct OciIndexImage {
+    pub index_bytes: Vec<u8>,
+    /// The image ID of a multi-platform image.
+    pub index_digest: String,
+    /// One image per platform, in index order (sorted by `os/arch`).
+    pub images: Vec<(String, OciImage)>,
+}
+
+/// Build the image for every platform in `options.platform` (`os/arch,os/arch...`, two or more): the site
+/// layers are built once and shared by every manifest, each manifest builds on that platform's base
+/// (`options.bases`, else `options.base`), and one image index lists them sorted by `os/arch`. The index is
+/// canonical JSON like every other hashed document, so the bytes are the same in both implementations.
+pub fn build_oci_index(tree: &Tree, options: &OciOptions) -> Result<OciIndexImage> {
+    let platforms = parse_platforms(options.platform.as_deref())?;
+    if platforms.len() < 2 {
+        return Err(SitefileError::plain(
+            E_USAGE,
+            "internal: build_oci_index needs two or more platforms",
+        ));
+    }
+    normalize_oci_root(options.root.as_deref())?;
+    let site = build_site_layers(tree, options)?;
+    let mut images = Vec::new();
+    for platform in &platforms {
+        let mut o = options.clone();
+        o.platform = Some(platform.clone());
+        o.base = options
+            .bases
+            .get(platform)
+            .or(options.base.as_ref())
+            .cloned();
+        images.push((
+            platform.clone(),
+            build_oci_image_with(tree, &o, Some(site.clone()))?,
+        ));
+    }
+    let size: u64 = tree.entries().map(|(_, f)| f.bytes.len() as u64).sum();
+    let mut annotations = BTreeMap::new();
+    annotations.insert(ann::FILES.to_string(), tree.len().to_string());
+    annotations.insert(ann::SIZE.to_string(), size.to_string());
+    if let Some(t) = options.title.as_deref().filter(|s| !s.is_empty()) {
+        annotations.insert(ann::TITLE.to_string(), t.to_string());
+    }
+    let mut manifests = Vec::new();
+    for (platform, image) in &images {
+        let (os, arch) = parse_platform(Some(platform))?;
+        manifests.push(serde_json::json!({
+            "mediaType": media::MANIFEST,
+            "digest": image.manifest_digest,
+            "size": image.manifest_bytes.len(),
+            "platform": { "architecture": arch, "os": os },
+        }));
+    }
+    let index = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": media::INDEX,
+        "manifests": manifests,
+        "annotations": str_map(&annotations),
+    });
+    let index_bytes = canonical_json(&index).into_bytes();
+    Ok(OciIndexImage {
+        index_digest: sha256(&index_bytes),
+        index_bytes,
+        images,
+    })
+}
+
 /// Docker layer media types become their OCI equivalents (same bytes, same digest).
 fn normalize_layer(d: &Descriptor) -> Descriptor {
     let media_type = if d.media_type == media::DOCKER_LAYER {
@@ -452,6 +586,8 @@ fn normalize_layer(d: &Descriptor) -> Descriptor {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IndexEntry {
+    /// `None`: an image manifest; an image index (multi-platform image) is [`media::INDEX`].
+    pub media_type: Option<String>,
     pub digest: String,
     pub size: u64,
     pub ref_name: Option<String>,
@@ -499,7 +635,14 @@ pub fn encode_index(entries: &[IndexEntry]) -> Vec<u8> {
                 a.insert(k.clone(), v.clone());
             }
             let mut m = Map::new();
-            m.insert("mediaType".into(), Value::String(media::MANIFEST.into()));
+            m.insert(
+                "mediaType".into(),
+                Value::String(
+                    e.media_type
+                        .clone()
+                        .unwrap_or_else(|| media::MANIFEST.into()),
+                ),
+            );
             m.insert("digest".into(), Value::String(e.digest.clone()));
             m.insert("size".into(), Value::from(e.size));
             if let Some(t) = &e.artifact_type {
@@ -551,6 +694,8 @@ pub fn decode_index(bytes: &[u8]) -> std::result::Result<Vec<IndexEntry>, String
                     .map(str::to_string)
             };
             Ok(IndexEntry {
+                media_type: (m.get("mediaType").and_then(Value::as_str) == Some(media::INDEX))
+                    .then(|| media::INDEX.to_string()),
                 digest: digest.into(),
                 size,
                 ref_name: s(ann::REF_NAME),
@@ -581,13 +726,72 @@ pub fn layout_tree(
     base_blobs: &[(String, Vec<u8>)],
     referrers: &[Referrer],
 ) -> Result<Tree> {
+    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    blobs.insert(img.manifest_digest.into(), img.manifest_bytes.to_vec());
+    blobs.insert(img.config_digest.into(), img.config_bytes.to_vec());
+    blobs.insert(img.layer_digest.into(), img.layer_bytes.to_vec());
+    for (d, b) in img.extra_layers.iter().chain(base_blobs.iter()) {
+        blobs.insert(d.clone(), b.clone());
+    }
+    layout_from_blobs(
+        img.manifest_digest,
+        img.manifest_bytes.len() as u64,
+        None,
+        blobs,
+        ref_name,
+        referrers,
+    )
+}
+
+/// The layout of a multi-platform image: index.json names the image index, and the blobs hold the index,
+/// every platform's manifest and config, and every layer (the site layers once). `base_blobs` are the layers
+/// below the site layers, of every platform.
+pub fn layout_tree_index(
+    img: &OciIndexImage,
+    ref_name: Option<&str>,
+    base_blobs: &[(String, Vec<u8>)],
+    referrers: &[Referrer],
+) -> Result<Tree> {
+    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    blobs.insert(img.index_digest.clone(), img.index_bytes.clone());
+    for (_, i) in &img.images {
+        blobs.insert(i.manifest_digest.clone(), i.manifest_bytes.clone());
+        blobs.insert(i.config_digest.clone(), i.config_bytes.clone());
+        blobs.insert(i.layer_digest.clone(), i.layer_bytes.clone());
+        for (d, b) in &i.extra_layers {
+            blobs.insert(d.clone(), b.clone());
+        }
+    }
+    for (d, b) in base_blobs {
+        blobs.insert(d.clone(), b.clone());
+    }
+    layout_from_blobs(
+        &img.index_digest,
+        img.index_bytes.len() as u64,
+        Some(media::INDEX),
+        blobs,
+        ref_name,
+        referrers,
+    )
+}
+
+/// index.json naming the root (an image or an index), `oci-layout`, and the blobs.
+pub fn layout_from_blobs(
+    root_digest: &str,
+    root_size: u64,
+    root_type: Option<&str>,
+    mut blobs: BTreeMap<String, Vec<u8>>,
+    ref_name: Option<&str>,
+    referrers: &[Referrer],
+) -> Result<Tree> {
     let extra = match ref_name.filter(|s| !s.is_empty()) {
         Some(r) => export_name_annotations(r)?,
         None => BTreeMap::new(),
     };
     let mut entries = vec![IndexEntry {
-        digest: img.manifest_digest.into(),
-        size: img.manifest_bytes.len() as u64,
+        media_type: root_type.map(str::to_string),
+        digest: root_digest.into(),
+        size: root_size,
         extra,
         ..Default::default()
     }];
@@ -600,16 +804,7 @@ pub fn layout_tree(
             ..Default::default()
         });
     }
-    let mut blobs: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    blobs.insert(img.manifest_digest.into(), img.manifest_bytes.to_vec());
-    blobs.insert(img.config_digest.into(), img.config_bytes.to_vec());
-    blobs.insert(img.layer_digest.into(), img.layer_bytes.to_vec());
-    for (d, b) in img
-        .extra_layers
-        .iter()
-        .chain(base_blobs.iter())
-        .chain(referrers.iter().flat_map(|r| r.blobs.iter()))
-    {
+    for (d, b) in referrers.iter().flat_map(|r| r.blobs.iter()) {
         blobs.insert(d.clone(), b.clone());
     }
     let mut files: Vec<(String, Node)> = vec![
@@ -638,6 +833,23 @@ pub fn oci_archive(
 ) -> Result<Vec<u8>> {
     write_tar(
         &layout_tree(img, ref_name, base_blobs, referrers)?,
+        &WriterOptions {
+            epoch: Some(epoch.unwrap_or(0)),
+            dirs: vec![],
+        },
+    )
+}
+
+/// Deterministic tar of [`layout_tree_index`].
+pub fn oci_index_archive(
+    img: &OciIndexImage,
+    ref_name: Option<&str>,
+    epoch: Option<u64>,
+    base_blobs: &[(String, Vec<u8>)],
+    referrers: &[Referrer],
+) -> Result<Vec<u8>> {
+    write_tar(
+        &layout_tree_index(img, ref_name, base_blobs, referrers)?,
         &WriterOptions {
             epoch: Some(epoch.unwrap_or(0)),
             dirs: vec![],
@@ -707,6 +919,69 @@ pub fn parse_manifest(bytes: &[u8]) -> std::result::Result<ParsedManifest, Strin
             .map(|l| desc(Some(l), "layer"))
             .collect::<std::result::Result<_, _>>()?,
         annotations: string_values(m.get("annotations")),
+    })
+}
+
+/// An image index (OCI) or manifest list (Docker), read by [`parse_index`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedIndex {
+    /// The platform manifests, in index order: (digest, size, `os/arch[/variant]`).
+    pub manifests: Vec<IndexChild>,
+    pub annotations: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexChild {
+    pub digest: String,
+    pub size: u64,
+    pub platform: String,
+}
+
+/// Read an image index (OCI) or manifest list (Docker): each child's digest, size and `os/arch[/variant]`.
+pub fn parse_index(bytes: &[u8]) -> std::result::Result<ParsedIndex, String> {
+    let j: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let mt_ok = match j.get("mediaType") {
+        None => true,
+        Some(Value::String(s)) => s == media::INDEX || s == media::DOCKER_LIST,
+        Some(_) => false,
+    };
+    let (true, Some(2), Some(list)) = (
+        mt_ok,
+        j.get("schemaVersion").and_then(Value::as_u64),
+        j.get("manifests").and_then(Value::as_array),
+    ) else {
+        return Err("not an image index".into());
+    };
+    let mut manifests = Vec::new();
+    for m in list {
+        let digest = m
+            .get("digest")
+            .and_then(Value::as_str)
+            .filter(|d| crate::digest::is_integrity(d));
+        let (Some(digest), Some(size)) = (digest, size_of(m.get("size"))) else {
+            return Err("bad index entry".into());
+        };
+        let p = m.get("platform");
+        let field = |k: &str| js_string(p.and_then(|p| p.get(k)));
+        let variant = p
+            .and_then(|p| p.get("variant"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty());
+        let platform = format!(
+            "{}/{}{}",
+            field("os"),
+            field("architecture"),
+            variant.map(|v| format!("/{v}")).unwrap_or_default()
+        );
+        manifests.push(IndexChild {
+            digest: digest.into(),
+            size,
+            platform,
+        });
+    }
+    Ok(ParsedIndex {
+        manifests,
+        annotations: string_values(j.get("annotations")),
     })
 }
 
@@ -1636,6 +1911,147 @@ mod tests {
             .replace("MANIFEST_SIZE", &img.manifest_bytes.len().to_string());
         assert_eq!(idx, ts_idx);
     }
+    #[test]
+    fn platform_lists_are_validated_deduplicated_and_sorted() {
+        assert_eq!(parse_platforms(None).unwrap(), Vec::<String>::new());
+        assert_eq!(
+            parse_platforms(Some("linux/arm64")).unwrap(),
+            ["linux/arm64"]
+        );
+        assert_eq!(
+            parse_platforms(Some("linux/arm64,linux/amd64,linux/arm64")).unwrap(),
+            ["linux/amd64", "linux/arm64"]
+        );
+        for bad in [
+            "",
+            "linux",
+            "linux/amd64,",
+            ",linux/amd64",
+            "linux/amd64, linux/arm64",
+            "Linux/AMD64",
+            "linux/arm/v7",
+        ] {
+            let e = parse_platforms(Some(bad)).unwrap_err();
+            assert_eq!(e.code, E_USAGE, "{bad}");
+            assert!(e.to_string().contains("platform must be os/arch"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn index_is_identical_to_typescript_and_shares_the_site_layer() {
+        let opts = OciOptions {
+            platform: Some("linux/arm64,linux/amd64".into()),
+            title: Some("demo".into()),
+            epoch: Some(1_700_000_000),
+            ..Default::default()
+        };
+        let idx = build_oci_index(&tree(), &opts).unwrap();
+        // Computed by src/oci.ts buildOciIndex for the same tree and options.
+        assert_eq!(
+            idx.index_digest,
+            "sha256:d3d2c07e1a8c4d684231c27b91ec494f8f47646b31a9ed611f0d05e46b6447c9"
+        );
+        assert_eq!(
+            String::from_utf8(idx.index_bytes.clone()).unwrap(),
+            r#"{"annotations":{"dev.sitefile.files":"3","dev.sitefile.size":"27","org.opencontainers.image.title":"demo"},"manifests":[{"digest":"sha256:ae83b9460984b14c0885817df64383b6a1599cc22e429c60363f06613bf519a6","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"amd64","os":"linux"},"size":507},{"digest":"sha256:f5041d03a4721671355f911362e52b67b5f357229ea1d174826c772c8bb2dbe5","mediaType":"application/vnd.oci.image.manifest.v1+json","platform":{"architecture":"arm64","os":"linux"},"size":507}],"mediaType":"application/vnd.oci.image.index.v1+json","schemaVersion":2}"#
+        );
+        let [(p0, amd), (p1, arm)] = &idx.images[..] else {
+            panic!("two platforms")
+        };
+        assert_eq!((p0.as_str(), p1.as_str()), ("linux/amd64", "linux/arm64"));
+        assert_eq!(
+            amd.config_digest,
+            "sha256:9b1526fa9c618e9417ef676d07308be05131ae726ca6005be68020c31fc9e8fd"
+        );
+        assert_eq!(
+            arm.config_digest,
+            "sha256:36f144c0de1c210adaaf842aa4baad7cebd989f4ac393b634ab476e412b764b9"
+        );
+        assert_eq!(
+            amd.layer_digest,
+            "sha256:4e0df9a47a22727c08b4856f2d23e18d17608b9e492d9683be0342bc887f9273"
+        );
+        assert_eq!(amd.layer_digest, arm.layer_digest);
+        assert_ne!(amd.manifest_digest, arm.manifest_digest);
+        // each platform's image is the single-platform image of that platform
+        let one = OciOptions {
+            platform: Some("linux/arm64".into()),
+            ..opts.clone()
+        };
+        assert_eq!(
+            build_oci_image(&tree(), &one).unwrap().manifest_digest,
+            arm.manifest_digest
+        );
+        // order given and repeats do not matter; one platform is no index
+        let again = OciOptions {
+            platform: Some("linux/amd64,linux/arm64,linux/amd64".into()),
+            ..opts.clone()
+        };
+        assert_eq!(
+            build_oci_index(&tree(), &again).unwrap().index_bytes,
+            idx.index_bytes
+        );
+        let single = OciOptions {
+            platform: Some("linux/amd64,linux/amd64".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            build_oci_image(&tree(), &single).unwrap().manifest_digest,
+            build_oci_image(&tree(), &OciOptions::default())
+                .unwrap()
+                .manifest_digest
+        );
+        assert!(build_oci_index(&tree(), &single).is_err());
+        let back = parse_index(&idx.index_bytes).unwrap();
+        assert_eq!(
+            back.manifests
+                .iter()
+                .map(|m| m.platform.as_str())
+                .collect::<Vec<_>>(),
+            ["linux/amd64", "linux/arm64"]
+        );
+    }
+
+    #[test]
+    fn index_layout_holds_every_blob_once() {
+        let opts = OciOptions {
+            platform: Some("linux/amd64,linux/arm64".into()),
+            layers: Some(3),
+            ..Default::default()
+        };
+        let idx = build_oci_index(&tree(), &opts).unwrap();
+        let l = layout_tree_index(&idx, Some("blog:1"), &[], &[]).unwrap();
+        let blobs = l
+            .entries()
+            .filter(|(p, _)| p.starts_with("/blobs/"))
+            .count();
+        assert!(blobs <= 1 + 2 + 2 + 3 && blobs >= 1 + 2 + 2 + 1, "{blobs}");
+        let top: Value = serde_json::from_slice(&l.get("/index.json").unwrap().bytes).unwrap();
+        assert_eq!(top["manifests"].as_array().unwrap().len(), 1);
+        assert_eq!(top["manifests"][0]["mediaType"], media::INDEX);
+        assert_eq!(top["manifests"][0]["digest"], idx.index_digest);
+        assert_eq!(
+            top["manifests"][0]["annotations"]["org.opencontainers.image.ref.name"],
+            "1"
+        );
+        // a store index entry keeps the index media type
+        let e = decode_index(&top_bytes(&l)).unwrap();
+        assert_eq!(e[0].media_type.as_deref(), Some(media::INDEX));
+        let u = OciOptions {
+            compression: OciCompression::None,
+            ..opts
+        };
+        let idx = build_oci_index(&tree(), &u).unwrap();
+        for (_, i) in &idx.images {
+            let m = parse_manifest(&i.manifest_bytes).unwrap();
+            assert!(m.layers.iter().all(|l| l.media_type == media::LAYER_TAR));
+        }
+    }
+
+    fn top_bytes(l: &Tree) -> Vec<u8> {
+        l.get("/index.json").unwrap().bytes.to_vec()
+    }
+
     const TS_DIFF_ID: &str =
         "sha256:258f521e8b16cd73e7241edb0b75726cf7fb470db86d67635c1a3545cf272b8c";
     const TS_CONFIG: &str = r#"{"architecture":"amd64","config":{"Labels":{"dev.sitefile.root":"/srv/www","org.example.team":"web","org.opencontainers.image.revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","org.opencontainers.image.source":"https://example.com/r.git","org.opencontainers.image.title":"demo"}},"created":"2023-11-14T22:13:20Z","history":[{"author":"sitefile","comment":"static site files","created":"2023-11-14T22:13:20Z","created_by":"sitefile"}],"os":"linux","rootfs":{"diff_ids":["sha256:258f521e8b16cd73e7241edb0b75726cf7fb470db86d67635c1a3545cf272b8c"],"type":"layers"}}"#;
