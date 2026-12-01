@@ -11,7 +11,7 @@ import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
 import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
-import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles } from '../servers.js';
+import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
 import { Store } from '../store.js';
@@ -166,20 +166,13 @@ async function startDetached(reg: ServerRegistry, state: ServerState): Promise<S
   let exited = false;
   child.once('exit', () => (exited = true));
   child.once('error', () => (exited = true));
-  const deadline = Date.now() + 15_000;
-  for (;;) {
-    const cur = await reg.read(state.id);
-    if (cur?.ready) {
-      child.unref();
-      return cur;
-    }
-    if (exited || cur?.error || Date.now() > deadline) {
-      if (!exited) child.kill('SIGKILL');
-      const why = cur?.error ?? (exited ? 'the server process exited before it was ready' : 'timed out waiting for the server to start');
-      throw new SitefileError('E_SERVER', why.replace(/^error\[E_SERVER\]: /, ''));
-    }
-    await sleep(40);
-  }
+  const up = await awaitReady(
+    () => reg.read(state.id),
+    () => exited,
+    () => child.kill('SIGKILL'),
+  );
+  child.unref();
+  return up;
 }
 
 const run: Command = {
