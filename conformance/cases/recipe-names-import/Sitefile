@@ -1,0 +1,7 @@
+# IMPORT … AS sitefile reads the configured recipe names (#334): ./theme has only a Stockerfile, ./both has
+# both (the first name wins). Run with SITEFILE_RECIPE_NAMES=Stockerfile,Sitefile.
+IMPORT theme FROM ./theme AS sitefile
+IMPORT both FROM ./both AS sitefile
+STAGE site FROM theme+assets
+COPY --from=both+assets / /both/
+EXPORT /

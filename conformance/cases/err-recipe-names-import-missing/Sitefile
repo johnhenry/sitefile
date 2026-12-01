@@ -1,0 +1,4 @@
+# No name of the list exists in ./theme: the error names every file tried.
+IMPORT theme FROM ./theme AS sitefile
+STAGE s FROM theme+a
+EXPORT /

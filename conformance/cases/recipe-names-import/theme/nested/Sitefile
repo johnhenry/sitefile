@@ -1,0 +1,5 @@
+STAGE leaf
+RENDER <<TXT TO /leaf.txt
+nested Sitefile
+TXT
+EXPORT /

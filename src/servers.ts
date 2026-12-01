@@ -497,3 +497,34 @@ export async function servedLastModified(store: Store, source: ServerState['sour
     }
   }
 }
+
+/**
+ * Wait for a started worker to record that it listens (`ready`) or that it failed (`error`), until `hasExited`
+ * says its process is gone or the time is up. `read` reads the server's record, `kill` stops a worker that is
+ * still running when we give up. Resolves with the ready record; rejects with the worker's own error.
+ *
+ * The worker writes its `error` to the record and then exits, so the order of the two looks matters
+ * (johnhenry/sitefile#331): whether it has exited is sampled first, and a record read after that is final.
+ * Reading first and sampling afterwards could see the record before the error was written and the exit after
+ * it, and then report "exited before it was ready" instead of the worker's reason. Twin: `await_ready` in
+ * rust/src/servers.rs.
+ */
+export async function awaitReady(
+  read: () => Promise<ServerState | undefined>,
+  hasExited: () => boolean,
+  kill: () => void,
+  options: { readonly timeoutMs?: number; readonly pollMs?: number } = {},
+): Promise<ServerState> {
+  const deadline = Date.now() + (options.timeoutMs ?? 15_000);
+  for (;;) {
+    const gone = hasExited();
+    const cur = await read();
+    if (cur?.ready) return cur;
+    if (gone || cur?.error || Date.now() > deadline) {
+      if (!gone) kill();
+      const why = cur?.error ?? (gone ? 'the server process exited before it was ready' : 'timed out waiting for the server to start');
+      throw new SitefileError('E_SERVER', why.replace(/^error\[E_SERVER\]: /, ''));
+    }
+    await new Promise((r) => setTimeout(r, options.pollMs ?? 40));
+  }
+}
