@@ -26,6 +26,10 @@ A general-purpose static artifact composer, initially optimized for websites. Do
 8. cache: content-addressed blobs, tree manifests, lockfile.
 9. exporter: atomic directory materialization.
 10. cli: build, validate, inspect, graph, why.
+11. site handler (`src/site-handler.ts`, `rust/src/server.rs` `respond_site`): what `serve` answers for a request, as a
+    function of an immutable tree and the request, with no listener and no `node:` import (a test checks the module
+    graph). `src/server.ts` is its Node adapter (listener, `Host` allow-list, auth, IP rules, access log, live
+    reload); other hosts call `createSiteHandler` for a `(Request) => Response`. docs/CLI.md, "The site handler".
 
 ## Resource types
 File {digest, bytes, mode, mediaType?}

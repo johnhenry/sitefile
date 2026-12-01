@@ -10,7 +10,7 @@ import { collectBuildArgs } from '../build-args.js';
 import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
-import { BUILDING_EVENT, closeServer, createSiteServer, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
+import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
 import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
@@ -294,6 +294,8 @@ const run: Command = {
     'allow-ip': { type: 'string', multiple: true },
     'deny-ip': { type: 'string', multiple: true },
     'stop-after': { type: 'string' },
+    // Hidden (conformance): answer the requests on stdin with the site handler and exit.
+    'respond-stdin': { type: 'boolean' },
     'tls-cert': { type: 'string' },
     compress: { type: 'boolean' },
     throttle: { type: 'string' },
@@ -364,7 +366,13 @@ const run: Command = {
       let current = tree;
       const proxy = proxyOption(v);
       const live = reload !== undefined ? new LiveReload({ reload }) : undefined;
-      const server = createSiteServer(() => current, { ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) });
+      const siteOptions: SiteServerOptions = { ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) };
+      if (v['respond-stdin']) {
+        await respondStdin(() => current, siteOptions);
+        close();
+        return 0;
+      }
+      const server = createSiteServer(() => current, siteOptions);
       const addr = await listen(server, bind.host, bind.port);
       if (logging.logFormat === 'json') process.stdout.write(`${startedLogLine(new Date().toISOString(), label, tree.size, siteUrl(addr.host, addr.port, base, tls.scheme))}\n`);
       else process.stdout.write(`Serving ${label} (${tree.size} files) at ${siteUrl(addr.host, addr.port, base, tls.scheme)}  (Ctrl-C to stop)\n${networkLines(addr.host, addr.port, base, tls.scheme)}${throttleLine(throttle?.spec)}`);
@@ -397,6 +405,24 @@ const run: Command = {
     return 0;
   },
 };
+
+/**
+ * The hidden `serve --respond-stdin` (conformance, see conformance/servers.mjs): read a JSON array of requests
+ * (`{ method, target, headers }`) from stdin, answer each with the site handler alone (no listener, no `Host`
+ * check, no authentication) and print a JSON array of `{ status, headers: [[name, value]...], body: <base64> }`.
+ * The Rust twin is `respond_stdin` in rust/src/cli/servers.rs.
+ */
+async function respondStdin(site: () => Tree, options: SiteServerOptions): Promise<void> {
+  let text = '';
+  for await (const chunk of process.stdin) text += chunk;
+  const respond = createSiteResponder(site, handlerOptionsOf(options));
+  const answers: Array<{ status: number; headers: Array<[string, string]>; body: string }> = [];
+  for (const r of JSON.parse(text) as Array<{ method?: string; target?: string; headers?: Record<string, string> }>) {
+    const { response } = await respond({ method: r.method ?? 'GET', target: r.target ?? '/', headers: new Headers(r.headers ?? {}) });
+    answers.push({ status: response.status, headers: [...response.headers], body: Buffer.from(await response.arrayBuffer()).toString('base64') });
+  }
+  process.stdout.write(`${JSON.stringify(answers)}\n`);
+}
 
 /** What a detached server serves and how (`serve -d`, `sitefile up`). */
 export interface DetachedServe {

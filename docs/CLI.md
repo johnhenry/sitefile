@@ -1605,6 +1605,75 @@ on disk after the server started answers `500` for the entries that changed (`se
   `rm` refuses a running server unless `-f`. `restart` stops and starts it again with the same name and bind
   address, serving the same image ID (a directory or archive file is re-read). `logs -f` follows the log until Ctrl-C.
 
+### The site handler
+
+What `serve` answers for a path is a function of the tree, not of a socket, and it is exported as one
+(johnhenry/sitefile#339). Use it where `node:http` is not: a service worker or a page serving an image's files
+from browser storage, Deno, Bun and edge runtimes (they take a `(Request) => Response`), another HTTP server, or a
+test with no socket.
+
+```ts
+import { createSiteHandler } from '@johnhenry/sitefile';
+// or, where only the handler is wanted (no `node:` module in its graph at all):
+// import { createSiteHandler } from '@johnhenry/sitefile/site-handler';
+
+const handler = createSiteHandler(tree, { spa: true, cors: true }); // (request: Request) => Promise<Response>
+const response = await handler(new Request('https://site.test/about'));
+```
+
+`tree` is a `SiteTree` (`Tree` is one; anything with `get(path)`, `isFile(path)`, `isDirectory(path)` and
+`entries()` works: paths are absolute, NFC and case-sensitive, a file is `{ bytes, digest }`), or a function
+returning one, read per request (what `serve --watch` does with each good rebuild). The module
+(`src/site-handler.ts`) and everything it imports are free of `node:` modules (a test fails when one appears) and of
+`Buffer`, so it runs in a browser with no bundler shims.
+
+The handler applies the rules documented above and applies them byte for byte as `serve` does: clean URLs, the
+nearest `404.html`, `_redirects` and `_headers` (never served), `ETag` and `304`, `Last-Modified`, single byte ranges
+with `If-Range`, precompressed `.br`/`.gz` sidecars, `.dcz` deltas, `--compress`, `--spa`, `--base`,
+`--rewrite-base`, host profiles, `--cors`, `--isolate`, `--max-age`, `--mime`, `--country`, and proxy rules. Its
+options (`SiteHandlerOptions`) are those flags' fields: `spa`, `spaExclude`, `spaFallback`, `base`, `rewriteBase`,
+`profile`, `country`, `cors`, `isolate`, `cache`, `compress`, `mime`, `noindex`, `serverId`, `lastModified`,
+`devNotFound`, `hideBase`, `content` (file bytes read on demand, for a zip served in place) and `proxy`.
+
+- **Streaming.** A file of 256 KiB or more, and any byte range of it, is a `ReadableStream` of 64 KiB views of the
+  tree's own bytes: the response never holds a second copy of the file. A bounded response (a rebased or live-reload
+  page, gzip on the fly) is built in memory, as before. The tree holds its bytes in memory already; a `content`
+  reader that streams from disk is a later step.
+- **Proxying.** The handler decides what is proxied (`--proxy` routes, and `_redirects` rules with status `200` to
+  an http(s) URL); `proxy.fetch` does the request under the host's policy and may throw, which becomes a `502`.
+  Without `proxy` every proxy rule is a `502`. The Node server supplies a `fetch` that enforces the fetch policy
+  (https only, public addresses only, an allow-list of hosts).
+- **What it is not.** It has no listener, no `Host` allow-list, no authentication, no IP rules, no connection
+  limit, no throttling, no access log, no `103 Early Hints` and no live-reload stream or endpoints: those need a
+  socket or Node, or are a policy of the process that hosts the handler. `sitefile serve` (`src/server.ts`,
+  `createSiteServer`) is the adapter that adds them around the handler; wrap the handler yourself in any other host
+  (check `Authorization` or `Host` before calling it). `injectReload` only adds the reload script tag to HTML
+  navigations.
+- **Raw targets.** A `Request` URL has been normalized by the platform (`..` is resolved before the handler sees it),
+  so `createSiteHandler` cannot be asked for a path outside the tree. `createSiteResponder` takes the request
+  target exactly as received (`{ method, target, headers }`) and returns the `Response` with what answered (for a
+  log); `serve` uses it, so a `/a/../b` or `/a\b` target is still a `400`.
+
+Rust (`sitefile::server`): `handle_site_request(&tree, &options, method, url, &headers) -> Response` (and
+`respond_site` with the rules parsed once) is the same function with no I/O; `handle_request` and `respond` are it
+behind `check_request` (the `Host` allow-list and authentication), which is what the listener runs. `Response::body`
+is a `Body`: owned bytes, or `Body::Shared`, a window `start..end` onto the tree's bytes that a whole file and a byte
+range both are, so nothing is copied. The conformance runner (`conformance/servers.mjs`) sends every `serve` case's
+requests to the handler alone too (`serve --respond-stdin`, a hidden flag) and requires the server's answer, in both
+implementations.
+
+Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to change one:
+
+- The `Host` allow-list, basic authentication, IP rules and the live-reload endpoints stay outside the handler: they
+  need the connection, a secret store or Node's crypto, or they are the policy of whoever hosts the handler, and a
+  wrapper is three lines. Injecting the reload script into HTML stays inside (`injectReload`), because it changes the
+  representation that is served (its ETag, no compression).
+- A response body is a stream of views for files of 256 KiB or more, not for every file, so small responses stay
+  one buffer; the cut-off and the chunk size (64 KiB) are constants in `src/site-handler.ts`.
+- Proxying is injected (`proxy.fetch`), so the handler never imports the network code or its policy.
+- The Rust handler built for a Wasm target (so non-JS hosts can embed it) is not done: nothing in the split prevents it,
+  but the crate's `Tree` and the rest of `server.rs` would need a feature gate first.
+
 ### Several servers: `up`, `down`, `ps`
 
 ```

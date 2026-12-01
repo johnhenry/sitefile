@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **`createSiteHandler`: what `serve` answers, as a `(Request) => Response`** (johnhenry/sitefile#339): the rules that
+  decide what a path answers (clean URLs, `404.html`, `_redirects`, `_headers`, ETags and `304`, byte ranges,
+  precompressed sidecars, `.dcz` deltas, `--compress`, `--spa`, `--base`, `--rewrite-base`, host profiles, CORS,
+  `--isolate`, cache previews, proxy rules) moved out of the Node listener into `src/site-handler.ts`, which imports no
+  `node:` module and does not use `Buffer`. `createSiteHandler(tree, options)` is exported from the package and from
+  `@johnhenry/sitefile/site-handler`; `createSiteResponder` is the same on request parts, which `serve` uses. The tree
+  is any `SiteTree` (`get`, `isFile`, `isDirectory`, `entries`); a large file and a byte range are a stream of views of
+  the tree's bytes. `src/server.ts` keeps what needs a socket or Node: listener, `Host` allow-list, IP rules, basic
+  auth, connection limits, throttling, early hints, the access log and the live-reload endpoints. Proxying goes through
+  a `fetch` the host supplies (the server's enforces the fetch policy). Rust: `server::handle_site_request` /
+  `respond_site` are the same function with no I/O (`handle_request` and `respond` add `check_request`: Host and auth),
+  and `Response::body` is a `Body` whose whole files and ranges are windows onto the tree's bytes, not copies. Output
+  over a port does not change by one byte (the serve tests and conformance are unchanged); the conformance runner now
+  also answers every serve case's requests with the handler alone (`serve --respond-stdin`, a hidden flag) and requires
+  the same bytes, in both implementations. docs/CLI.md, "The site handler".
+
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 
 - Tests: the Brotli parity check accepts node:zlib Brotli 1.2.1, which newer Node 26 releases bundle: it writes the same bytes as the vendored 1.2.0 (pinned digests and a 130-file corpus). The bytes are checked first, and an unverified version still fails (#335, #336).

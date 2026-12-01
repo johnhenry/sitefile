@@ -107,9 +107,9 @@ fn proxy_response(
                 status: r.status,
                 headers: out,
                 body: if method == "HEAD" {
-                    Vec::new()
+                    Body::empty()
                 } else {
-                    r.bytes
+                    r.bytes.into()
                 },
                 note: Some(note),
             }
@@ -125,9 +125,9 @@ fn proxy_response(
                 status: 502,
                 headers: out,
                 body: if method == "HEAD" {
-                    Vec::new()
+                    Body::empty()
                 } else {
-                    text.into_bytes()
+                    text.into_bytes().into()
                 },
                 note: Some(note),
             }
@@ -887,7 +887,7 @@ impl LiveReload {
             Response {
                 status,
                 headers: h,
-                body: Vec::new(),
+                body: Body::empty(),
                 note: None,
             }
         };
@@ -1221,7 +1221,7 @@ fn empty_response(options: &SiteServerOptions, status: u16, extra: &[(&str, &str
     Response {
         status,
         headers,
-        body: Vec::new(),
+        body: Body::empty(),
         note: None,
     }
 }
@@ -1292,7 +1292,7 @@ fn clients_response(
         ],
     );
     if req.method == "GET" {
-        r.body = json.into_bytes();
+        r.body = json.into_bytes().into();
     }
     r
 }
@@ -2815,13 +2815,105 @@ fn printable(s: &str) -> String {
     out.chars().take(512).collect()
 }
 
+/// A response body: owned bytes, or a window onto a file's bytes that the tree already holds. A
+/// whole file and a byte range are the second kind, so serving them copies nothing (the connection
+/// writes the window straight to the socket); only bodies the server builds (a rebased page, an
+/// injected page, gzip on the fly) are owned.
+#[derive(Debug, Clone)]
+pub enum Body {
+    Owned(Vec<u8>),
+    /// `bytes[start..end]`.
+    Shared {
+        bytes: Arc<[u8]>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl Body {
+    pub fn empty() -> Body {
+        Body::Owned(Vec::new())
+    }
+    /// The whole of `bytes`, shared.
+    pub fn shared(bytes: Arc<[u8]>) -> Body {
+        let end = bytes.len();
+        Body::Shared {
+            bytes,
+            start: 0,
+            end,
+        }
+    }
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Body::Owned(v) => v,
+            Body::Shared { bytes, start, end } => &bytes[*start..*end],
+        }
+    }
+    /// Bytes `start..=end` of this body (a byte range), sharing instead of copying when it can.
+    pub fn range(&self, start: usize, end: usize) -> Body {
+        match self {
+            Body::Owned(v) => Body::Owned(v[start..=end].to_vec()),
+            Body::Shared {
+                bytes, start: s, ..
+            } => Body::Shared {
+                bytes: bytes.clone(),
+                start: s + start,
+                end: s + end + 1,
+            },
+        }
+    }
+    /// Whether the bytes belong to the tree (shared) rather than to this response.
+    pub fn is_shared(&self) -> bool {
+        matches!(self, Body::Shared { .. })
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for Body {
+    fn eq(&self, other: &Body) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Body {}
+
+impl PartialEq<Vec<u8>> for Body {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[u8]> for Body {
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for Body {
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<Vec<u8>> for Body {
+    fn from(v: Vec<u8>) -> Body {
+        Body::Owned(v)
+    }
+}
+
 /// A response before it is written. `body` is empty for HEAD and 304.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Response {
     pub status: u16,
     /// Lowercase header names, in order.
     pub headers: Vec<(String, String)>,
-    pub body: Vec<u8>,
+    pub body: Body,
     /// What answered, for the access log (` → /new (_redirects:3)`), when a rule did.
     pub note: Option<String>,
 }
@@ -3552,7 +3644,8 @@ fn rules_for(
     r
 }
 
-/// Answer one request (no I/O). `headers` are lowercase names; repeated ones joined with `, `.
+/// [`handle_site_request`] with the `Host` allow-list and authentication applied first, as the
+/// listener does (no I/O). `headers` are lowercase names; repeated ones joined with `, `.
 pub fn handle_request(
     tree: &Tree,
     options: &SiteServerOptions,
@@ -3570,8 +3663,107 @@ pub fn handle_request(
     )
 }
 
-/// [`handle_request`] with the tree's rules already parsed.
+/// Answer one request with the site handler alone ([`respond_site`]; no I/O), reading the tree's rules.
+pub fn handle_site_request(
+    tree: &Tree,
+    options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    respond_site(
+        tree,
+        &SiteRules::from_tree_with(tree, options.content.as_deref()),
+        options,
+        method,
+        url,
+        headers,
+    )
+}
+
+/// [`handle_request`] with the tree's rules already parsed: [`check_request`], then [`respond_site`].
 pub fn respond(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    if let Some(refusal) = check_request(options, method, headers) {
+        return refusal;
+    }
+    respond_site(tree, rules, options, method, url, headers)
+}
+
+/// A page the server answers itself (a refusal), with the base headers.
+fn refusal_page(
+    options: &SiteServerOptions,
+    method: &str,
+    status: u16,
+    html: &str,
+    extra: &[(&str, &str)],
+) -> Response {
+    let mut headers = base_headers(options);
+    headers.push(("content-type".into(), "text/html; charset=utf-8".into()));
+    headers.push(("content-length".into(), html.len().to_string()));
+    for (k, v) in extra {
+        headers.retain(|(h, _)| h != k);
+        headers.push((k.to_string(), v.to_string()));
+    }
+    Response {
+        status,
+        headers,
+        body: if method == "HEAD" {
+            Body::empty()
+        } else {
+            html.as_bytes().to_vec().into()
+        },
+        note: None,
+    }
+}
+
+/// What the adapter refuses before the site is asked: a `Host` outside the allow-list (DNS
+/// rebinding; `403`) and missing or wrong basic-auth credentials (`401`). The site handler
+/// ([`respond_site`]) knows neither; the listener ([`serve_connection`]) and [`handle_request`]
+/// apply them first. `None`: carry on.
+pub fn check_request(
+    options: &SiteServerOptions,
+    method: &str,
+    headers: &HashMap<String, String>,
+) -> Option<Response> {
+    // DNS rebinding: a page on another name must not read this server (before anything else).
+    if !host_allowed(
+        options.allowed_hosts.as_deref(),
+        headers.get("host").map(String::as_str),
+    ) {
+        return Some(refusal_page(options, method, 403, FORBIDDEN_HOST_PAGE, &[]));
+    }
+    // Basic authentication covers everything, the live-reload endpoints too.
+    if let Some(a) = &options.auth {
+        if !a.allows(first_value(headers.get("authorization"))) {
+            return Some(refusal_page(
+                options,
+                method,
+                401,
+                UNAUTHORIZED_PAGE,
+                &[(
+                    "www-authenticate",
+                    "Basic realm=\"sitefile\", charset=\"UTF-8\"",
+                )],
+            ));
+        }
+    }
+    None
+}
+
+/// The site handler: what the serve rules answer for a request, with no listener, no `Host`
+/// check and no authentication (clean URLs, `404.html`, `_redirects`/`_headers`, ETags and ranges,
+/// precompressed sidecars, `--spa`, `--base`, profiles, CORS, isolation headers, proxy routes).
+/// TypeScript twin: `createSiteResponder` in `src/site-handler.ts`. `headers` are lowercase names,
+/// repeated ones joined with `, `. A whole file or a byte range is a [`Body::Shared`] window onto
+/// the tree's bytes, not a copy.
+pub fn respond_site(
     tree: &Tree,
     rules: &SiteRules,
     options: &SiteServerOptions,
@@ -3584,16 +3776,16 @@ pub fn respond(
     let no_rules = SiteRules::default();
     let rules = if site_files { rules } else { &no_rules };
     let base = base_headers(options);
-    let finish = |status: u16, extra: Vec<(String, String)>, body: Option<Vec<u8>>| -> Response {
+    let finish = |status: u16, extra: Vec<(String, String)>, body: Option<Body>| -> Response {
         let mut headers = base.clone();
         for (k, v) in extra {
             headers.retain(|(h, _)| *h != k);
             headers.push((k, v));
         }
         let body = if method != "HEAD" && status != 304 {
-            body.unwrap_or_default()
+            body.unwrap_or_else(Body::empty)
         } else {
-            Vec::new()
+            Body::empty()
         };
         Response {
             status,
@@ -3611,29 +3803,9 @@ pub fn respond(
             ("content-length", html.len().to_string()),
         ]);
         h.extend(extra);
-        finish(status, h, Some(html.as_bytes().to_vec()))
+        finish(status, h, Some(html.as_bytes().to_vec().into()))
     };
 
-    // DNS rebinding: a page on another name must not read this server (before anything else).
-    if !host_allowed(
-        options.allowed_hosts.as_deref(),
-        headers.get("host").map(String::as_str),
-    ) {
-        return page(403, FORBIDDEN_HOST_PAGE, vec![]);
-    }
-    // Basic authentication covers everything, the live-reload endpoints too.
-    if let Some(a) = &options.auth {
-        if !a.allows(first_value(headers.get("authorization"))) {
-            return page(
-                401,
-                UNAUTHORIZED_PAGE,
-                vec![(
-                    "www-authenticate".into(),
-                    "Basic realm=\"sitefile\", charset=\"UTF-8\"".into(),
-                )],
-            );
-        }
-    }
     if options.cors && method == "OPTIONS" {
         // A CORS preflight: any path, nothing is looked up.
         let mut h = owned(vec![("access-control-allow-methods", "GET, HEAD".into())]);
@@ -3691,7 +3863,7 @@ pub fn respond(
                 ("content-type", "text/javascript; charset=utf-8".into()),
                 ("content-length", js.len().to_string()),
             ]),
-            Some(js.as_bytes().to_vec()),
+            Some(js.as_bytes().to_vec().into()),
         );
     }
     let Some(all_segs) = safe_segments(raw_path) else {
@@ -3811,11 +3983,11 @@ pub fn respond(
         } else {
             None
         };
-        let read = match &deflated {
-            Some(d) => Ok(gzip_member(&d.deflate, d.crc, d.size)),
+        let read: Result<Body> = match &deflated {
+            Some(d) => Ok(Body::Owned(gzip_member(&d.deflate, d.crc, d.size))),
             None => match options.content.as_ref().and_then(|c| c.read(served)) {
-                Some(r) => r,
-                None => Ok(file.bytes.to_vec()),
+                Some(r) => r.map(Body::Owned),
+                None => Ok(Body::shared(file.bytes.clone())),
             },
         };
         let body = match read {
@@ -3828,11 +4000,11 @@ pub fn respond(
             }
         };
         let body = match &rebase {
-            Some((from, to)) => rewrite_base_urls(&body, from, to),
+            Some((from, to)) => Body::Owned(rewrite_base_urls(&body, from, to)),
             None => body,
         };
         let body = if live {
-            inject_reload_script(&body)
+            Body::Owned(inject_reload_script(&body))
         } else {
             body
         };
@@ -3851,14 +4023,14 @@ pub fn respond(
                 coding = Some("br");
                 body = tree
                     .get(&br_path)
-                    .map(|f| f.bytes.to_vec())
-                    .unwrap_or_default();
+                    .map(|f| Body::shared(f.bytes.clone()))
+                    .unwrap_or_else(Body::empty);
             } else if has_gz && accepts_encoding(ae, "gzip") {
                 coding = Some("gzip");
                 body = tree
                     .get(&gz_path)
-                    .map(|f| f.bytes.to_vec())
-                    .unwrap_or_default();
+                    .map(|f| Body::shared(f.bytes.clone()))
+                    .unwrap_or_else(Body::empty);
             } else if on_the_fly && accepts_encoding(ae, "gzip") {
                 coding = Some("gzip");
                 let mut cache = options.gzip_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -3873,7 +4045,7 @@ pub fn respond(
                         z
                     }
                 };
-                body = z.to_vec();
+                body = Body::Owned(z.to_vec());
             }
         }
         let vary_on = if dictionary_vary {
@@ -3963,7 +4135,7 @@ pub fn respond(
             h.push(("content-encoding".into(), "dcz".into()));
             h.push(("etag".into(), etag.clone()));
             h.extend(lm.iter().cloned());
-            return finish(200, h, Some(d.to_vec()));
+            return finish(200, h, Some(d.to_vec().into()));
         }
         h.push(("etag".into(), etag.clone()));
         h.extend(lm.iter().cloned());
@@ -3987,7 +4159,7 @@ pub fn respond(
                 finish(416, h, None)
             }
             Some(ByteRange::Bytes(start, end)) => {
-                let part = body[start..=end].to_vec();
+                let part = body.range(start, end);
                 h[1] = ("content-length".into(), part.len().to_string());
                 h.push((
                     "content-range".into(),
@@ -4520,9 +4692,9 @@ fn serve_connection(
                     status: 403,
                     headers,
                     body: if req.method == "HEAD" {
-                        Vec::new()
+                        Body::empty()
                     } else {
-                        FORBIDDEN_PAGE.as_bytes().to_vec()
+                        FORBIDDEN_PAGE.as_bytes().to_vec().into()
                     },
                     note: None,
                 }
@@ -4535,7 +4707,7 @@ fn serve_connection(
                 Response {
                     status: 503,
                     headers,
-                    body: Vec::new(),
+                    body: Body::empty(),
                     note: None,
                 }
             }
@@ -7234,7 +7406,7 @@ mod tests {
         let tree = site();
         let r = handle_request(&tree, &opts, "GET", "/", &h);
         assert_eq!(
-            String::from_utf8(r.body.clone()).unwrap(),
+            String::from_utf8(r.body.to_vec()).unwrap(),
             format!("<h1>home</h1>{RELOAD_SCRIPT}")
         );
         assert_eq!(
@@ -7423,7 +7595,7 @@ mod tests {
         );
         assert_eq!(r.status, 404);
         assert_eq!(
-            String::from_utf8(r.body.clone()).unwrap(),
+            String::from_utf8(r.body.to_vec()).unwrap(),
             format!("<p>gone</p>{RELOAD_SCRIPT}</body>")
         );
         assert_eq!(
@@ -7438,5 +7610,156 @@ mod tests {
         let two = mk(&[("/index.html", "v2"), ("/_redirects", "/a /c 301\n")]);
         let r = respond(&two, &rules_for(&cache, &two, None), &opts, "GET", "/a", &h);
         assert_eq!((r.status, r.header("location")), (301, Some("/c")));
+    }
+    // ---- the site handler alone (respond_site), apart from the listener (#339)
+
+    fn handler_site() -> Arc<Tree> {
+        let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        let files: Vec<(String, Vec<u8>)> = vec![
+            ("/index.html".into(), b"<h1>home</h1>".to_vec()),
+            ("/about.html".into(), b"<h1>about</h1>".to_vec()),
+            ("/docs/index.html".into(), b"<h1>docs</h1>".to_vec()),
+            ("/404.html".into(), b"<h1>gone</h1>".to_vec()),
+            ("/v.txt".into(), b"0123456789".to_vec()),
+            ("/big.bin".into(), big),
+            ("/p.js".into(), vec![b'x'; 2000]),
+            ("/p.js.br".into(), b"BR".to_vec()),
+            ("/_redirects".into(), b"/old /new 301\n".to_vec()),
+            ("/_headers".into(), b"/v.txt\n  X-Custom: yes\n".to_vec()),
+        ];
+        Arc::new(
+            Tree::from_files(
+                files
+                    .into_iter()
+                    .map(|(p, c)| (p, make_file(c, "t", 0o644))),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_site_handler_has_no_host_check_and_no_authentication() {
+        let t = handler_site();
+        let opts = SiteServerOptions {
+            allowed_hosts: Some(Vec::new()),
+            auth: Some(Arc::new(crate::serve_auth::BasicAuth::new(vec![
+                crate::serve_auth::AuthEntry {
+                    user: "u".into(),
+                    verifier: crate::serve_auth::make_verifier("pw", None, 1000),
+                },
+            ]))),
+            ..Default::default()
+        };
+        let mut h = HashMap::new();
+        h.insert("host".to_string(), "evil.example".to_string());
+        // The listener's request path refuses both ...
+        assert_eq!(handle_request(&t, &opts, "GET", "/", &h).status, 403);
+        h.insert("host".to_string(), "127.0.0.1".to_string());
+        assert_eq!(handle_request(&t, &opts, "GET", "/", &h).status, 401);
+        // ... the site handler answers the site.
+        h.insert("host".to_string(), "evil.example".to_string());
+        let r = handle_site_request(&t, &opts, "GET", "/", &h);
+        assert_eq!(
+            (r.status, r.body.to_vec()),
+            (200, b"<h1>home</h1>".to_vec())
+        );
+        assert_eq!(check_request(&opts, "GET", &h).map(|r| r.status), Some(403));
+    }
+
+    #[test]
+    fn whole_files_and_byte_ranges_are_windows_onto_the_trees_bytes() {
+        let t = handler_site();
+        let file = t.get("/big.bin").unwrap().clone();
+        let none = HashMap::new();
+        let opts = SiteServerOptions::default();
+        let whole = handle_site_request(&t, &opts, "GET", "/big.bin", &none);
+        assert_eq!(whole.status, 200);
+        let Body::Shared { bytes, start, end } = &whole.body else {
+            panic!("a whole file is shared, not copied");
+        };
+        assert!(Arc::ptr_eq(bytes, &file.bytes));
+        assert_eq!((*start, *end), (0, 3_000_000));
+        let mut h = HashMap::new();
+        h.insert("range".to_string(), "bytes=1000000-2999999".to_string());
+        let part = handle_site_request(&t, &opts, "GET", "/big.bin", &h);
+        assert_eq!(part.status, 206);
+        assert_eq!(part.header("content-length"), Some("2000000"));
+        assert_eq!(
+            part.header("content-range"),
+            Some("bytes 1000000-2999999/3000000")
+        );
+        let Body::Shared { bytes, start, end } = &part.body else {
+            panic!("a range is shared, not copied");
+        };
+        assert!(Arc::ptr_eq(bytes, &file.bytes));
+        assert_eq!((*start, *end), (1_000_000, 3_000_000));
+        assert_eq!(&part.body[..300], &file.bytes[1_000_000..1_000_300]);
+        // A precompressed sidecar is shared too; a HEAD carries no body at all.
+        let mut br = HashMap::new();
+        br.insert("accept-encoding".to_string(), "br".to_string());
+        let r = handle_site_request(&t, &opts, "GET", "/p.js", &br);
+        assert_eq!(r.header("content-encoding"), Some("br"));
+        assert!(r.body.is_shared());
+        let head = handle_site_request(&t, &opts, "HEAD", "/big.bin", &none);
+        assert_eq!(head.header("content-length"), Some("3000000"));
+        assert!(head.body.is_empty());
+    }
+
+    #[test]
+    fn the_site_handler_and_the_listener_answer_the_same_bytes() {
+        let t = handler_site();
+        let opts = SiteServerOptions {
+            spa: true,
+            cors: true,
+            compress: true,
+            server_id: Some("same".into()),
+            cache: Some(CachePreview {
+                max_age: Some(60),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let srv = listen(t.clone(), opts.clone(), "127.0.0.1", 0).unwrap();
+        let cases: Vec<(&str, &str, Vec<(&str, &str)>)> = vec![
+            ("GET", "/", vec![]),
+            ("GET", "/about", vec![]),
+            ("GET", "/docs", vec![]),
+            ("GET", "/nope", vec![]),
+            ("GET", "/old", vec![]),
+            ("GET", "/v.txt", vec![("range", "bytes=3-5")]),
+            ("GET", "/v.txt", vec![("range", "bytes=99-")]),
+            ("HEAD", "/v.txt", vec![]),
+            ("GET", "/p.js", vec![("accept-encoding", "br")]),
+            ("GET", "/some/route", vec![("sec-fetch-mode", "navigate")]),
+            ("GET", "/%2e%2e/v.txt", vec![]),
+            ("GET", "/a\\b", vec![]),
+            ("GET", "http://x.test/about", vec![]),
+            (
+                "OPTIONS",
+                "/anything",
+                vec![("access-control-request-headers", "x-a")],
+            ),
+            ("DELETE", "/", vec![]),
+        ];
+        for (method, target, extra) in cases {
+            let over = req(srv.port, target, method, &extra);
+            let mut h = HashMap::new();
+            h.insert("host".to_string(), "127.0.0.1".to_string());
+            for (k, v) in &extra {
+                h.insert(k.to_string(), v.to_string());
+            }
+            let direct = handle_site_request(&t, &opts, method, target, &h);
+            let label = format!("{method} {target}");
+            assert_eq!(over.status, direct.status, "{label}");
+            let mut want: HashMap<String, String> = direct.headers.iter().cloned().collect();
+            let mut got = over.headers.clone();
+            for ignored in ["date", "connection", "keep-alive"] {
+                got.remove(ignored);
+                want.remove(ignored);
+            }
+            assert_eq!(got, want, "{label}");
+            assert_eq!(over.body.as_bytes(), &direct.body[..], "{label}");
+        }
+        srv.close();
     }
 }

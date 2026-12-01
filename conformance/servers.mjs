@@ -265,6 +265,10 @@ export async function startServers(root, dir) {
 // stdout and stderr (the Serving line, warnings and access log) must match too, after
 // the port and each request's time (`1.2ms`) are replaced by fixed text; `expectLog`
 // lists lines both logs must contain.
+//
+// Every request is also answered by the site handler alone (`serve --respond-stdin`, hidden: no listener, so no `Host`
+// allow-list, authentication or IP rules): its answer must equal the server's, byte for byte, in each implementation. A
+// request the adapter answers itself is marked `"adapter": true`; a case that is all adapter has `"handler": false`.
 
 const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive']);
 
@@ -332,6 +336,41 @@ function startServe(cmd, argv, env, cwd) {
   });
 }
 
+/**
+ * Answer `requests` with one CLI's site handler alone, no listener (`serve --respond-stdin`, hidden): the same
+ * options as `serve`, but nothing that needs a socket (`Host` allow-list, authentication, IP rules, early hints).
+ * Resolves with answers shaped like rawRequest's (without `interim`).
+ */
+function respondDirect(cmd, argv, env, cwd, requests) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd[0], [...cmd.slice(1), ...argv, '--respond-stdin'], { cwd, env: { ...process.env, ...env }, stdio: ['pipe', 'pipe', 'pipe'] });
+    const out = [];
+    let err = '';
+    child.stdout.on('data', (d) => out.push(d));
+    child.stderr.on('data', (d) => (err += d));
+    child.on('error', reject);
+    child.on('close', (code) => {
+      if (code !== 0) return reject(new Error(`serve --respond-stdin exited (${code}): ${err}`));
+      try {
+        resolve(
+          JSON.parse(Buffer.concat(out).toString('utf8')).map((a) => ({
+            interim: [],
+            status: a.status,
+            headers: a.headers
+              .map(([k, v]) => [k.toLowerCase(), v])
+              .filter(([k]) => !IGNORED_HEADERS.has(k))
+              .sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0)),
+            body: Buffer.from(a.body, 'base64'),
+          })),
+        );
+      } catch (e) {
+        reject(new Error(`serve --respond-stdin printed no JSON answers: ${e.message}\n${err}`));
+      }
+    });
+    child.stdin.end(JSON.stringify(requests));
+  });
+}
+
 const show = (r) =>
   [
     ...r.interim.map((i) => `${i.status} ${i.headers.map(([k, v]) => `${k}: ${v}`).join(' | ')}`),
@@ -355,6 +394,8 @@ export async function runServeCase(c, { impls, tmp, root }) {
     tlsArgs = ['--tls-cert', path.join(tmp, 'serve-cert.pem'), '--tls-key', path.join(tmp, 'serve-key.pem')];
   }
   const answers = {};
+  const direct = {};
+  const ports = {};
   const logs = {};
   for (const [impl, cmd] of impls) {
     const home = path.join(tmp, impl, '.home');
@@ -363,9 +404,16 @@ export async function runServeCase(c, { impls, tmp, root }) {
     try {
       server = await startServe(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context);
       answers[impl] = [];
+      ports[impl] = server.port;
       for (const r of c.requests) answers[impl].push(await rawRequest(server.port, r, !!c.tls));
       // The access-log line of the last request is written after its answer.
       if (c.log) await new Promise((r) => setTimeout(r, 600));
+      // The same requests to the site handler alone (no listener): the same answers, byte for byte, except for
+      // what the adapter answers itself (a request marked `"adapter": true`, or a case with `"handler": false`).
+      if (c.handler !== false) {
+        const asked = c.requests.map((r) => ({ method: r.method ?? 'GET', target: r.target, headers: { host: `127.0.0.1:${server.port}`, ...Object.fromEntries(Object.entries(r.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])) } }));
+        direct[impl] = await respondDirect(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context, asked);
+      }
     } catch (e) {
       detail.push(`${impl}: ${e.message}`);
     } finally {
@@ -400,6 +448,13 @@ export async function runServeCase(c, { impls, tmp, root }) {
       const sa = show(a);
       const sb = show(b);
       if (sa !== sb || !a.body.equals(b.body)) detail.push(`${label}: answers differ\nts:\n${sa}\nrust:\n${sb}`);
+      for (const [impl] of impls) {
+        const d = direct[impl]?.[i];
+        if (d === undefined || r.adapter) continue;
+        const sp = show({ ...answers[impl][i], interim: [] }); // 103 Early Hints are the adapter's
+        const sd = show(d);
+        if (sp !== sd || !answers[impl][i].body.equals(d.body)) detail.push(`${impl} ${label}: the site handler alone answers differently from the server\nserver:\n${sp}\nhandler:\n${sd}`);
+      }
       const want = r.expect ?? {};
       for (const [impl] of impls) {
         const got = answers[impl][i];
