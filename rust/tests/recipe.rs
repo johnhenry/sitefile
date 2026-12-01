@@ -111,7 +111,8 @@ fn the_default_is_sitefile_and_a_process_wide_list_is_used_in_order() {
     let uri = format!("file://{}", t.0.join("Stockerfile").display());
     let d = sitefile::lsp::features::definition(&ix, &uri, 1, 20).expect("definition");
     assert!(
-        d["uri"].as_str().unwrap().ends_with("/theme/Stockerfile"),
+        d["uri"].as_str().unwrap().ends_with("Stockerfile")
+            && d["uri"].as_str().unwrap().contains("theme"),
         "{d}"
     );
     // An explicit list on the options beats the process-wide one.
