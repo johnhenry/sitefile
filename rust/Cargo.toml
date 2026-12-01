@@ -54,6 +54,10 @@ path = "src/main.rs"
 #                     Approved by the owner (John) on 2026-11-09 as a new
 #                     dependency. Locked at 0.8.1: 0.8.3 and later declare
 #                     rust-version 1.87, above ours (1.85)
+#   libc              (unix only) O_NOFOLLOW, O_NONBLOCK and ELOOP for the guarded open of a bucket file
+#                     (src/bucket.rs): the numbers differ by target (riscv64 and aarch64 differ from x86 on
+#                     Linux), so they come from libc, not from a table kept here. Already in the build through
+#                     std's and rustix's dependencies, same version, so it adds no crate
 # Vendored C code (no crate): `PRECOMPRESS br` (#203) compiles Google's Brotli
 # encoder from vendor/brotli (v1.2.0, the version Node 26 bundles, MIT) with
 # build.rs and the `cc` build-dependency, so the Rust port writes the same .br
@@ -78,6 +82,9 @@ icu_normalizer = { version = "2", default-features = false, features = ["compile
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 bcrypt = { version = "0.19", default-features = false }
 ruzstd = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # sha2's `asm` backend (sha2-asm) does not build for MSVC, so it is enabled on
 # every other target only (#318); Windows uses sha2's portable/intrinsics code.

@@ -14,6 +14,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sitefile");
@@ -1396,22 +1397,6 @@ static LIB: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 // ---------------------------------------------------------------- review fixes: swap, hidden files, conflicts, links, size
 
-fn run_env(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> Out {
-    let o = Command::new(BIN)
-        .args(args)
-        .current_dir(t.path())
-        .env("SITEFILE_HOME", t.home())
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    Out {
-        code: o.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&o.stdout).into(),
-        stderr: String::from_utf8_lossy(&o.stderr).into(),
-    }
-}
-
 /// Everything under a bucket on disk, directories (empty ones too) and file contents: two equal states mean no byte changed.
 fn disk_state(t: &Tmp, name: &str) -> Vec<String> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
@@ -1442,8 +1427,42 @@ fn set_mtime_old(p: &Path) {
         .unwrap();
 }
 
+static CRASH_AT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+fn crash_here(p: &str) -> bool {
+    CRASH_AT.lock().map(|g| *g == p).unwrap_or(false)
+}
+
+/// `--batch` the files of `src` into bucket `b` in this process, and crash at `point` (the seam stops the swap
+/// where it is, nothing is cleaned up, as after a power cut).
+fn crash_at(home: &Path, point: &str, src: &Path) {
+    use sitefile::tree::make_file;
+    let store = sitefile::store::Store::open(home).unwrap();
+    let b = Buckets::open(&store);
+    let mut writes = Vec::new();
+    for e in fs::read_dir(src).unwrap().flatten() {
+        writes.push((
+            format!("/{}", e.file_name().to_string_lossy()),
+            make_file(fs::read(e.path()).unwrap(), "test", 0o644),
+        ));
+    }
+    *CRASH_AT.lock().unwrap() = point.to_string();
+    *sitefile::bucket::CRASH.lock().unwrap() = Some(crash_here);
+    let r = b.apply(
+        "b",
+        &sitefile::bucket::BucketChange {
+            writes,
+            delete_others: false,
+        },
+        true,
+        true,
+    );
+    *sitefile::bucket::CRASH.lock().unwrap() = None;
+    assert_eq!(r.unwrap_err().detail, sitefile::bucket::SWAP_CRASH);
+}
+
 #[test]
 fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
     for (point, want_new) in [
         ("swap-journal", false),
         ("swap-displaced", false),
@@ -1457,19 +1476,7 @@ fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("a.txt"), "new").unwrap();
         fs::write(src.join("fresh.txt"), "fresh").unwrap();
-        let crashed = run_env(
-            &t,
-            &[
-                "bucket",
-                "put",
-                "b",
-                src.to_str().unwrap(),
-                "--overwrite",
-                "--batch",
-            ],
-            &[("SITEFILE_TEST_CRASH", point)],
-        );
-        assert_eq!(crashed.code, 86, "{point}: {}", crashed.stderr);
+        crash_at(&t.home(), point, &src);
         // (Windows cannot open a directory to set its time.)
         for d in [".tmp", ".staging", ".swap"] {
             if let Ok(rd) = fs::read_dir(t.home().join("buckets").join(d)) {
@@ -1501,13 +1508,6 @@ fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
             "keep",
             "{point}"
         );
-        assert_eq!(
-            fs::read_dir(t.home().join("buckets/.swap"))
-                .unwrap()
-                .count(),
-            0,
-            "{point}"
-        );
         fs::write(src.join("a.txt"), "newer").unwrap();
         let again = run(
             &t,
@@ -1531,30 +1531,26 @@ fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
             "keep",
             "{point}"
         );
+        assert_eq!(
+            fs::read_dir(t.home().join("buckets/.swap"))
+                .unwrap()
+                .count(),
+            0,
+            "{point}"
+        );
     }
 }
 
 #[test]
 fn a_crash_after_the_first_rename_is_recovered_by_a_reader() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
     let t = Tmp::new();
     run(&t, &["bucket", "create", "b"]);
     put(&t, "b/a.txt", "old");
     let src = t.path().join("src");
     fs::create_dir_all(&src).unwrap();
     fs::write(src.join("a.txt"), "new").unwrap();
-    let crashed = run_env(
-        &t,
-        &[
-            "bucket",
-            "put",
-            "b",
-            src.to_str().unwrap(),
-            "--overwrite",
-            "--batch",
-        ],
-        &[("SITEFILE_TEST_CRASH", "swap-displaced")],
-    );
-    assert_eq!(crashed.code, 86);
+    crash_at(&t.home(), "swap-displaced", &src);
     assert!(
         !exists(&t.home().join("buckets/b")),
         "the crash left no bucket directory"
@@ -1564,6 +1560,435 @@ fn a_crash_after_the_first_rename_is_recovered_by_a_reader() {
         fs::read_to_string(t.home().join("buckets/b/a.txt")).unwrap(),
         "old"
     );
+}
+
+#[test]
+fn recovery_takes_no_path_from_the_journal() {
+    let t = Tmp::new();
+    let journals: Vec<String> = vec![
+        String::new(), // the old format, filled in below
+        r#"{"token":".."}"#.into(),
+        r#"{"token":"../.."}"#.into(),
+        r#"{"token":"/etc"}"#.into(),
+        r#"{"token":"../b"}"#.into(),
+        r#"{"token":"a/b"}"#.into(),
+        r#"{"token":"0123456789abcdef/.."}"#.into(),
+        r#"{"token":"0123456789abcde"}"#.into(),
+        r#"{"token":"ABCDEF0123456789"}"#.into(),
+        r#"{"token":7}"#.into(),
+        r#"{"token":["0123456789abcdef"]}"#.into(),
+    ];
+    for (i, j) in journals.iter().enumerate() {
+        let name = format!("b{i}");
+        run(&t, &["bucket", "create", &name]);
+        run(&t, &["bucket", "create", "other"]);
+        put(&t, &format!("{name}/a.txt"), "mine");
+        let root = t.home().join("buckets");
+        fs::create_dir_all(root.join(".staging")).unwrap();
+        fs::write(root.join("sentinel.txt"), "S").unwrap();
+        fs::create_dir_all(root.join(".swap")).unwrap();
+        let body = if i == 0 {
+            format!(
+                r#"{{"stage":"{}"}}"#,
+                root.join(".staging")
+                    .join("..")
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            )
+        } else {
+            j.clone()
+        };
+        fs::write(root.join(".swap").join(format!("{name}.json")), &body).unwrap();
+        fs::write(root.join(".swap/other.old"), "another bucket's entry").unwrap();
+        let r = run(&t, &["bucket", "get", &format!("{name}/a.txt")]);
+        assert_eq!(r.stdout, "mine", "{body}: {}", r.stderr);
+        assert_eq!(
+            run_stdin(&t, &["bucket", "put", &format!("{name}/x.txt")], "x").code,
+            0,
+            "{body}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("sentinel.txt")).unwrap(),
+            "S",
+            "{body}: the buckets root is intact"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(&name).join("a.txt")).unwrap(),
+            "mine",
+            "{body}"
+        );
+        assert!(
+            root.join(".swap/other.old").exists(),
+            "{body}: another bucket's swap entry is untouched"
+        );
+        assert!(
+            !root.join(".swap").join(format!("{name}.json")).exists(),
+            "{body}: the journal is consumed"
+        );
+        let _ = fs::remove_dir_all(root.join(".swap"));
+    }
+}
+
+#[test]
+fn every_state_of_a_swap_on_disk_is_recovered_as_the_table_says() {
+    let token = "0123456789abcdef";
+    // (label, journal, bucket dir, old, staged) -> what is left: dir content, old, journal, staged.
+    let table: Vec<(
+        &str,
+        bool,
+        bool,
+        bool,
+        bool,
+        (Option<&str>, bool, bool, bool),
+    )> = vec![
+        (
+            "no bucket at all",
+            false,
+            false,
+            false,
+            false,
+            (None, false, false, false),
+        ),
+        (
+            "bucket only",
+            false,
+            true,
+            false,
+            false,
+            (Some("D"), false, false, false),
+        ),
+        (
+            "bucket and a leftover old, no journal: the old is kept",
+            false,
+            true,
+            true,
+            false,
+            (Some("D"), true, false, false),
+        ),
+        (
+            "old only, no journal: put back",
+            false,
+            false,
+            true,
+            false,
+            (Some("O"), false, false, false),
+        ),
+        (
+            "journal, bucket, no old: never began",
+            true,
+            true,
+            false,
+            true,
+            (Some("D"), false, false, false),
+        ),
+        (
+            "journal, bucket, old: finished",
+            true,
+            true,
+            true,
+            true,
+            (Some("D"), false, false, false),
+        ),
+        (
+            "journal, old, no bucket: rolled back",
+            true,
+            false,
+            true,
+            true,
+            (Some("O"), false, false, false),
+        ),
+        (
+            "journal, staged tree only: placed",
+            true,
+            false,
+            false,
+            true,
+            (Some("S"), false, false, false),
+        ),
+        (
+            "journal alone",
+            true,
+            false,
+            false,
+            false,
+            (None, false, false, false),
+        ),
+        (
+            "old and staged, no journal: old put back, stage left to the sweep",
+            false,
+            false,
+            true,
+            true,
+            (Some("O"), false, false, true),
+        ),
+    ];
+    for (label, journal, dir, old, staged, want) in table {
+        let t = Tmp::new();
+        let store = sitefile::store::Store::open(t.home()).unwrap();
+        let b = Buckets::open(&store);
+        let root = t.home().join("buckets");
+        let make = |p: &Path, text: &str| {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("f.txt"), text).unwrap();
+        };
+        fs::create_dir_all(root.join(".swap")).unwrap();
+        fs::create_dir_all(root.join(".staging")).unwrap();
+        if dir {
+            make(&root.join("b"), "D");
+        }
+        if old {
+            make(&root.join(".swap/b.old"), "O");
+        }
+        if staged {
+            make(&root.join(".staging").join(token), "S");
+        }
+        if journal {
+            fs::write(
+                root.join(".swap/b.json"),
+                format!(r#"{{"token":"{token}"}}"#),
+            )
+            .unwrap();
+        }
+        let state = || {
+            (
+                fs::read_to_string(root.join("b/f.txt")).ok(),
+                root.join(".swap/b.old").exists(),
+                root.join(".swap/b.json").exists(),
+                root.join(".staging").join(token).exists(),
+            )
+        };
+        b.recover("b").unwrap();
+        store.with_lock(|| b.recover_locked("b")).unwrap();
+        let once = state();
+        assert_eq!(
+            once,
+            (want.0.map(str::to_string), want.1, want.2, want.3),
+            "{label}"
+        );
+        store.with_lock(|| b.recover_locked("b")).unwrap();
+        b.recover("b").unwrap();
+        assert_eq!(state(), once, "{label}: recovering twice changes nothing");
+    }
+}
+
+#[test]
+fn a_journal_that_is_empty_garbage_or_not_utf8_still_recovers_from_the_directory_state() {
+    let junk: Vec<Vec<u8>> = vec![
+        vec![],
+        b"not json".to_vec(),
+        vec![0xff, 0xfe, 0x00, 0xc3, 0x28],
+        (0..64u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 7) as u8 | 0x80)
+            .collect(),
+        vec![0x9f],
+        b"{\"token\":".to_vec(),
+    ];
+    for (i, j) in junk.iter().enumerate() {
+        let t = Tmp::new();
+        let store = sitefile::store::Store::open(t.home()).unwrap();
+        let b = Buckets::open(&store);
+        let root = t.home().join("buckets");
+        fs::create_dir_all(root.join(".swap/b.old")).unwrap();
+        fs::write(root.join(".swap/b.old/f.txt"), "O").unwrap();
+        fs::write(root.join(".swap/b.json"), j).unwrap();
+        b.recover("b").unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("b/f.txt")).unwrap(),
+            "O",
+            "journal {i}"
+        );
+        assert!(!root.join(".swap/b.json").exists(), "journal {i}: consumed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_staged_copy_of_unchanged_files_goes_through_the_guarded_open() {
+    use sitefile::tree::make_file;
+    static KIND: Mutex<String> = Mutex::new(String::new());
+    static SECRET: Mutex<Option<PathBuf>> = Mutex::new(None);
+    fn swap_in_victim(p: &Path) {
+        if p.file_name().is_some_and(|n| n == "victim") {
+            let kind = KIND.lock().unwrap().clone();
+            let _ = fs::remove_file(p);
+            if kind == "symlink" {
+                let target = SECRET.lock().unwrap().clone().unwrap();
+                std::os::unix::fs::symlink(target, p).unwrap();
+            } else {
+                assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+            }
+        }
+    }
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    for kind in ["symlink", "fifo"] {
+        let t = Tmp::new();
+        let store = sitefile::store::Store::open(t.home()).unwrap();
+        let b = Buckets::open(&store);
+        b.create("b").unwrap();
+        for n in ["a", "victim", "z"] {
+            b.put_file("b", &[n.into()], &mut n.as_bytes(), 0o644, 10)
+                .unwrap();
+        }
+        let outside = t.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), "SECRET").unwrap();
+        *KIND.lock().unwrap() = kind.to_string();
+        *SECRET.lock().unwrap() = Some(outside.join("secret"));
+        *BEFORE_READ.lock().unwrap() = Some(swap_in_victim);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (s2, root) = (store.clone(), ());
+        let _ = root;
+        std::thread::spawn(move || {
+            let b = Buckets::open(&s2);
+            let r = b.apply(
+                "b",
+                &sitefile::bucket::BucketChange {
+                    writes: vec![("/a".into(), make_file(b"changed".to_vec(), "test", 0o644))],
+                    delete_others: false,
+                },
+                true,
+                true,
+            );
+            let _ = tx.send(r.map(|_| ()).map_err(|e| e.code));
+        });
+        let got = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the batch hung on a FIFO");
+        *BEFORE_READ.lock().unwrap() = None;
+        assert!(
+            matches!(
+                got,
+                Err(ErrorCode::E_PATH_ESCAPE) | Err(ErrorCode::E_NOT_FOUND)
+            ),
+            "{kind}: {got:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(t.home().join("buckets/b/a")).unwrap(),
+            "a",
+            "{kind}"
+        );
+        for n in ["a", "z"] {
+            assert_ne!(
+                fs::read_to_string(t.home().join("buckets/b").join(n)).unwrap(),
+                "SECRET",
+                "{kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_crash_switch_is_not_in_the_shipped_binary() {
+    let bytes = fs::read(BIN).unwrap();
+    let needle = b"SITEFILE_TEST_CRASH";
+    assert!(
+        !bytes.windows(needle.len()).any(|w| w == needle),
+        "the binary names an environment switch for crashing"
+    );
+}
+
+#[test]
+fn a_file_that_grew_or_shrank_after_it_was_listed_is_not_read_past_its_listed_size() {
+    let t = Tmp::new();
+    let file = t.path().join("f");
+    fs::write(&file, "ab").unwrap();
+    let st = sitefile::platform::lstat(&file).unwrap();
+    fs::write(&file, "abcdef").unwrap();
+    let e = read_regular(&file, &st, "'f'").unwrap_err();
+    assert!(
+        e.detail.ends_with("changed while it was being read"),
+        "{}",
+        e.detail
+    );
+    fs::write(&file, "a").unwrap();
+    assert!(read_regular(&file, &st, "'f'").is_err());
+    fs::write(&file, "ab").unwrap();
+    let st2 = sitefile::platform::lstat(&file).unwrap();
+    assert_eq!(read_regular(&file, &st2, "'f'").unwrap().0, b"ab");
+}
+
+#[test]
+fn reads_that_are_not_load_tree_are_not_cut_by_a_swap_either() {
+    use sitefile::tree::make_file;
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tmp::new();
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let b = Buckets::open(&store);
+    b.create("b").unwrap();
+    b.put_file("b", &["f.txt".into()], &mut "v0".as_bytes(), 0o644, 100)
+        .unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d2, s2) = (done.clone(), store.clone());
+    let reader = std::thread::spawn(move || {
+        let b = Buckets::open(&s2);
+        let mut rounds = 0;
+        while !d2.load(Ordering::SeqCst) {
+            assert_eq!(b.list_files("b", &[]).expect("ls").len(), 1);
+            assert_eq!(b.stats("b").expect("stats").0, 1);
+            assert!(b.list().expect("list").iter().all(|x| x.problem.is_none()));
+            let (bytes, _) = b.get("b", &["f.txt".into()]).expect("get");
+            assert!(bytes.starts_with(b"v"));
+            rounds += 1;
+        }
+        rounds
+    });
+    for i in 1..=40 {
+        std::thread::sleep(Duration::from_millis(6));
+        let change = sitefile::bucket::BucketChange {
+            writes: vec![(
+                "/f.txt".to_string(),
+                make_file(format!("v{i}").into_bytes(), "test", 0o644),
+            )],
+            delete_others: false,
+        };
+        b.apply("b", &change, true, true).unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    assert!(reader.join().unwrap() > 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_serves_an_intact_bucket_from_a_store_it_cannot_write_to() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc_geteuid() } == 0 {
+        return; // root can write anywhere
+    }
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/a.txt", "mine");
+    let root = t.home().join("buckets");
+    fs::create_dir_all(root.join(".swap")).unwrap();
+    fs::write(root.join(".swap/b.json"), r#"{"token":"0123456789abcdef"}"#).unwrap(); // a leftover journal
+    fs::set_permissions(t.home(), fs::Permissions::from_mode(0o500)).unwrap();
+    let r = run(&t, &["bucket", "get", "b/a.txt"]);
+    let ls = run(&t, &["bucket", "ls", "b", "-q"]);
+    fs::set_permissions(t.home(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r.stdout, "mine", "{}", r.stderr);
+    assert_eq!(ls.stdout, "/a.txt\n");
+    // The bucket is really missing, with its tree in .swap: recovery is needed and impossible.
+    fs::rename(root.join("b"), root.join(".swap/b.old")).unwrap();
+    fs::set_permissions(t.home(), fs::Permissions::from_mode(0o500)).unwrap();
+    let bad = run(&t, &["bucket", "get", "b/a.txt"]);
+    fs::set_permissions(t.home(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(bad.code, 1);
+    assert!(
+        bad.stderr.starts_with("error[E_STORE]: bucket 'b' needs the recovery of an interrupted swap, which needs the store lock: "),
+        "{}",
+        bad.stderr
+    );
+    assert_eq!(
+        run(&t, &["bucket", "get", "b/a.txt"]).stdout,
+        "mine",
+        "with the lock available the same read recovers it"
+    );
+}
+
+#[cfg(unix)]
+extern "C" {
+    #[link_name = "geteuid"]
+    fn libc_geteuid() -> u32;
 }
 
 #[test]

@@ -1316,18 +1316,47 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   *different* content stops everything before anything is written unless `--overwrite`, and the limit applies to the
   directory as a whole.
 - **`--batch`** (a directory `put`, `restore`): by default each file is written atomically on its own, so a visitor can see
-  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/` (unchanged files are
-  copied, changed ones written; empty directories are not carried over) and swapped in, so a reader sees all of the
-  change or none of it. The swap is journaled so that **no crash point loses the old tree**: `buckets/.swap/<name>.json`
-  is written first, then the bucket directory is renamed to `buckets/.swap/<name>.old`, then the staged tree is renamed
-  into place, then the journal and the old tree are removed. Between the two renames the directory does not exist, so a
-  reader that finds the bucket missing while a journal exists waits for the swap (the store lock) and looks again: it sees
-  the old tree or the new one, never neither. **Recovery** runs, under the lock, before anything else touches that bucket
-  (every command, `serve`'s reloads included): if the bucket directory exists, the swap never began or finished, and the
-  leftovers are removed; if it does not, the new tree was never placed, and the displaced one is **put back** (the swap is
-  rolled back, not finished). The scratch sweep only removes `.tmp` and `.staging` leftovers older than an hour, never
-  `.swap`. Windows may refuse a rename while a file is open, so every rename of the swap, the rollback included, is
-  retried for a moment.
+  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/<token>` (unchanged
+  files are copied through the same guarded open as every read, changed ones written; empty directories are not
+  carried over) and swapped in, so a reader sees all of the change or none of it. The swap is journaled so that **no
+  crash point, and no power cut, loses the old tree**:
+  1. every staged file and directory is fsynced;
+  2. the journal `buckets/.swap/<name>.json` is written to a temporary file, fsynced, renamed, and `.swap` is fsynced,
+     all **before** the first bucket rename (otherwise power loss could keep the rename and lose the journal);
+  3. the bucket directory is renamed to `.swap/<name>.old`; the bucket's parent and `.swap` are fsynced (the rename
+     changed both);
+  4. the staged tree is renamed to the bucket; the parent and `.staging` are fsynced;
+  5. the journal is removed, `.swap` fsynced, and `.old` removed.
+
+  The journal is **data only**: `{"token": "<hex>"}`, a token that must match `^[a-f0-9]{16,64}$`; every path is derived
+  from the bucket name and that token, so a crafted journal can name nothing outside that bucket's own staging and swap
+  entries. A journal that is empty, garbage or not UTF-8 names no token and recovery goes on from the directory state.
+  Windows cannot fsync a directory: there files are flushed (`FlushFileBuffers`) and NTFS journals its own metadata, but
+  the order of two renames across a power cut is not guaranteed, which is why recovery does not depend on the journal.
+  **Recovery** runs, under the lock, before anything else touches that bucket (every writer, and a read of a bucket whose
+  directory is missing), and decides from what is on disk (J journal, D bucket directory, O `.swap/<name>.old`, S the
+  staged tree the journal's token names):
+
+  | J | D | O | S | Action |
+  | --- | --- | --- | --- | --- |
+  | no | no | no | . | nothing: there is no such bucket |
+  | no | yes | no | . | nothing |
+  | no | yes | yes | . | **keep O**: the leftover of a finished swap; only the next successful swap of this bucket, or `bucket rm`, removes it, never `create` or a sweep |
+  | no | no | yes | . | **put O back as D**: power loss kept the first rename and lost the journal |
+  | yes | yes | no | . | the swap never began or was rolled back: remove S and J |
+  | yes | yes | yes | . | the swap finished: remove O, S and J |
+  | yes | no | yes | . | the new tree was never placed: **put O back as D** (rolled back, not finished), remove S and J |
+  | yes | no | no | yes | O is gone and D is not there: the complete staged tree becomes D, J is removed |
+  | yes | no | no | no | nothing left to restore: remove J |
+
+  Recovering again changes nothing (a table-driven test sets up every row, in both implementations). The scratch sweep
+  removes only `.tmp` and `.staging` leftovers older than an hour, never `.swap`. A **read** never writes when it does
+  not have to: a bucket whose directory is there is served as it is, leftovers and all (a read-only store works), and
+  only a missing directory is recovered, which needs the lock (it also waits for a swap in progress); if the lock cannot
+  be taken the read fails with `bucket 'x' needs the recovery of an interrupted swap, which needs the store lock`. A read
+  cut by a swap (the directory is another one now, or was missing during it) is repeated, bounded, whatever kind of read
+  it is: it sees the old tree or the new one. Windows may refuse a rename while a file is open, so every rename of the
+  swap, the rollback included, is retried for a moment (the same in both implementations).
 - **`get`** writes the file to stdout, or to `-o <file>` (`--force` replaces an existing one).
 - **`ls`** with no argument lists the buckets (`NAME FILES SIZE CREATED`); with `<name>[/prefix]` it lists the files
   (`MODE SIZE PATH`, paths relative to the bucket), `--json` for `[{path, mode, size}]`.
@@ -1346,7 +1375,8 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   so a `.env` or `.git/` put into a bucket by mistake would become public in a snapshot. `--include-hidden` puts them in,
   with a warning naming them. The equivalent recipe is `COPY --exclude=.* --exclude=!.well-known ./files/ /` (with
   `--include-hidden`, `COPY ./files/ /`, which skips only `.git`, as every `COPY` does); `ok-bucket` and the tests build
-  both and require the same ID. The bucket keeps no history: a snapshot is how a version is made.
+  both and require the same ID; `ok-bucket-hidden-recipe` does it byte for byte for `a/.b/c`, `..data`, a file named
+  `.well-known` in a directory, a `.well-known/` directory with a dotfile in it, and `.env`). The bucket keeps no history: a snapshot is how a version is made.
 - **`restore`** writes the files of an image into a bucket (created, with a `Created bucket` line, when it does not
   exist). Every conflict is checked first: a file that would replace different content is `E_CONFLICT` unless
   `--overwrite`, and a file where a directory is (or the reverse) always is. **Every conflict is found before the first
@@ -1381,8 +1411,14 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   file is checked with `lstat` and a file is opened and checked again (the same file, one link), so a link swapped in
   between is refused too. The open uses `O_NOFOLLOW` and `O_NONBLOCK` (Unix), so a FIFO swapped in after the check cannot
   hang a command that holds the store lock: it is refused as not a regular file (`O_NONBLOCK` is not cleared: only a
-  regular file is ever read, and it does not matter to one). Windows has neither flag and no FIFO in a directory; there a
-  reparse point swapped in is caught by the file-type, link-count and (in Rust) file-identity checks after the open. `put` and `restore` write through nothing: a link in the way is refused, and a hard-linked
+  regular file is ever read, and it does not matter to one). Every read of a bucket file goes through this one guarded
+  open, the copy of unchanged files into a staged `--batch` tree included, and reads at most the size that was listed plus
+  one byte: a file that grew or shrank after the listing is refused and listed again, so `--max-bytes` cannot be
+  exceeded by a file growing after its stat. The flags come from `libc` (Rust) and `fs.constants` (Node). Windows has
+  neither flag and no FIFO in a directory; what protects a read there is: the file-type and link-count checks, then the
+  identity of the opened handle with the path (volume serial number and file index in Rust; in Node `fstat` and `lstat`
+  with `bigint`, whose `ino` is NTFS's 64-bit file index, compared with each other, with the listed size and mtime). That
+  narrows a swap to the instant between the handle's check and its read; it is not the atomicity `openat` would give. `put` and `restore` write through nothing: a link in the way is refused, and a hard-linked
   file is replaced by a rename, which changes the directory entry and not the file it was linked to. `rm` removes a link
   itself, never its target. As for the exporter, the checks are path-based (no `openat`): a process that can write to
   the store can race a check and the call after it (docs/ARCHITECTURE.md, "Residual risks").

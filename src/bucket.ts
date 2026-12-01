@@ -99,7 +99,14 @@ const bucketPathOf = (name: string, segs: readonly string[]): string => `bucket:
 const modeOf = (st: Stats): number => (st.mode & 0o111 ? 0o755 : 0o644);
 
 /** What the tests may hook and count (never set in production). */
-export const bucketHooks: { beforeRead?: (file: string) => void | Promise<void> } = {};
+export const bucketHooks: {
+  beforeRead?: (file: string) => void | Promise<void>;
+  /** Called at each point of a swap; a test throws {@link SwapCrash} to stop the protocol there as a crash would (nothing is cleaned up). */
+  crash?: (point: 'swap-journal' | 'swap-displaced' | 'swap-placed') => void;
+} = {};
+
+/** Thrown by a test's `bucketHooks.crash`: the swap stops where it is and leaves everything as a crash would. */
+export class SwapCrash extends Error {}
 export const bucketStats = { fileReads: 0 };
 
 /** The most bytes `serve`, `snapshot` and `restore` hold in memory for a bucket unless `--max-bytes` says otherwise. */
@@ -150,11 +157,36 @@ export async function readRegular(file: string, st: Stats, what: string): Promis
     if (!now.isFile() || now.nlink > 1 || (process.platform !== 'win32' && (now.ino !== st.ino || now.dev !== st.dev))) {
       throw new BucketRace('E_PATH_ESCAPE', `${what} changed while it was being read`);
     }
+    if (process.platform === 'win32') {
+      // No O_NOFOLLOW and no dev here: the handle must be the file the path names now (NTFS reports its 64-bit file
+      // index as ino, exact with bigint) and the one that was listed (size and mtime).
+      const [h, p] = [await fh.stat({ bigint: true }), await fs.lstat(file, { bigint: true })];
+      if (!p.isFile() || h.ino !== p.ino || h.size !== p.size || h.mtimeNs !== p.mtimeNs || h.size !== BigInt(st.size) || now.mtimeMs !== st.mtimeMs) {
+        throw new BucketRace('E_PATH_ESCAPE', `${what} changed while it was being read`);
+      }
+    }
+    // At most the size that was listed, plus one byte to notice a file that grew: the size cap holds whatever happens
+    // after the listing (a file that changed size is read again from a fresh listing, and counted there).
+    const buf = Buffer.allocUnsafeSlow(st.size + 1);
+    let n = 0;
+    for (;;) {
+      const { bytesRead } = await fh.read(buf, n, buf.length - n, n);
+      if (bytesRead === 0) break;
+      n += bytesRead;
+      if (n === buf.length) break;
+    }
+    if (n !== st.size) throw new BucketRace('E_PATH_ESCAPE', `${what} changed while it was being read`);
     bucketStats.fileReads++;
-    return { bytes: new Uint8Array(await fh.readFile()), mode: modeOf(now) };
+    return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, n), mode: modeOf(now) };
   } finally {
     await fh.close();
   }
+}
+
+/** Every read of a bucket file goes through here: the hook (tests), then the one guarded open. */
+async function readEntry(e: BucketEntry, what: string): Promise<{ bytes: Uint8Array; mode: number }> {
+  await bucketHooks.beforeRead?.(e.file);
+  return readRegular(e.file, e.st, what);
 }
 
 const byName = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -248,12 +280,36 @@ export interface BucketChangeResult {
   readonly removed: number;
 }
 
-/** Test-only (`SITEFILE_TEST_CRASH`): end the process at this point of a swap, as a crash would, with nothing cleaned up. */
-function crashPoint(point: string): void {
-  if (process.env.SITEFILE_TEST_CRASH === point) process.exit(86);
+const EMPTY = new Uint8Array(0);
+
+/** What a swap's staging directory is called: the journal may name nothing else. */
+const STAGE_TOKEN = /^[a-f0-9]{16,64}$/;
+
+/** Flush a file or a directory to disk. A directory cannot be opened on Windows: there it is skipped (see the protocol above). */
+async function fsyncPath(p: string): Promise<void> {
+  let fh;
+  try {
+    fh = await fs.open(p, 'r');
+  } catch {
+    return;
+  }
+  try {
+    await fh.sync();
+  } catch (e) {
+    if (!['EINVAL', 'EPERM', 'EISDIR', 'ENOTSUP', 'EBADF'].includes(code(e) ?? '')) throw e;
+  } finally {
+    await fh.close();
+  }
 }
 
-const EMPTY = new Uint8Array(0);
+/** Flush every file and directory under `dir`, then `dir`. */
+async function fsyncTree(dir: string): Promise<void> {
+  for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+    if (e.isDirectory()) await fsyncTree(path.join(dir, e.name));
+    else await fsyncPath(path.join(dir, e.name));
+  }
+  await fsyncPath(dir);
+}
 
 export class Buckets {
   readonly root: string;
@@ -295,32 +351,102 @@ export class Buckets {
   // -------------------------------------------------------- an interrupted swap
 
   /**
-   * A `--batch` swap moves the bucket to `.swap/<name>.old` and the staged tree into place, with a journal written
-   * before the first rename and removed after the second, so a crash at any point loses nothing. Recovery is
-   * deterministic: if the bucket directory is there, the swap either never started or finished, and what is left over
-   * (the displaced tree, the staging directory, the journal) is removed; if it is not, the new tree was never placed
-   * and the displaced one is put back. It runs, under the lock, before anything else touches the bucket.
+   * A `--batch` swap is: build the new tree in `.staging/<token>`, journal `.swap/<name>.json` = `{"token": "<hex>"}`
+   * (data only: every path is derived from the bucket name and a token matching /^[a-f0-9]{16,64}$/, never read from
+   * the journal), rename the bucket to `.swap/<name>.old`, rename the staged tree to the bucket, remove the journal,
+   * remove `.old`. Durability, in this order: every staged file and directory is fsynced; the journal is written to a
+   * temporary file, fsynced, renamed, and `.swap` is fsynced, all BEFORE the first bucket rename (else power loss could
+   * keep that rename and lose the journal); after each rename that matters the directories it changed are fsynced (the
+   * bucket's parent and `.swap` after the first, the parent and `.staging` after the second, `.swap` after the
+   * journal's removal). Windows cannot fsync a directory: files are flushed (FlushFileBuffers) and NTFS journals its
+   * own metadata, but the order of two renames across a power loss is not guaranteed there; recovery below does not
+   * depend on the journal for that reason.
+   *
+   * Recovery runs under the lock before anything else touches the bucket, and decides from the directory state
+   * (J journal, D bucket directory, O `.swap/<name>.old`, S the staged tree named by the journal's token):
+   *
+   *   J  D  O  S   action
+   *   -  -  -  .   nothing (no such bucket)
+   *   -  y  -  .   nothing
+   *   -  y  y  .   keep O: a leftover of a finished swap; only the next successful swap of this bucket, or
+   *                `bucket rm`, removes it, never create or a sweep
+   *   -  -  y  .   put O back as D (power loss kept the first rename and lost the journal)
+   *   y  y  -  .   the swap never began or was rolled back: remove S and J
+   *   y  y  y  .   the swap finished: remove O, S and J
+   *   y  -  y  .   the new tree was never placed: put O back as D, remove S and J (rolled back, not finished)
+   *   y  -  -  y   O is gone and D is not there: the complete staged tree becomes D, J is removed
+   *   y  -  -  -   nothing left to restore: remove J
+   *
+   * A journal that is unreadable, empty, garbage or not UTF-8 names no token: the state is decided from D, O and J's
+   * existence alone. Running recovery again changes nothing.
    */
+  private async needsRecovery(name: string): Promise<boolean> {
+    if ((await lstatOrUndefined(this.journalOf(name))) !== undefined) return true;
+    return (await lstatOrUndefined(this.oldOf(name))) !== undefined && (await lstatOrUndefined(this.dirOf(name))) === undefined;
+  }
+
+  /** Recover for a writer: under the lock, before it works on the bucket. */
   async recover(name: string): Promise<void> {
-    if ((await lstatOrUndefined(this.journalOf(name))) === undefined) return;
+    if (!(await this.needsRecovery(name))) return;
     await this.store.withLock(() => this.recoverLocked(name));
+  }
+
+  /**
+   * Recover for a reader: an intact bucket (its directory is there) is served as it is, leftovers and all, so a read
+   * never writes (the store may be read-only). Only a bucket whose directory is missing is recovered, which needs
+   * the lock (it also waits for a swap in progress); if that is impossible the read fails and says why.
+   */
+  private async recoverForRead(name: string): Promise<void> {
+    if (!(await this.needsRecovery(name))) return;
+    if ((await lstatOrUndefined(this.dirOf(name))) !== undefined) return;
+    try {
+      await this.store.withLock(() => this.recoverLocked(name));
+    } catch (e) {
+      if (e instanceof SitefileError && e.code === 'E_STORE') {
+        throw new SitefileError('E_STORE', `bucket '${name}' needs the recovery of an interrupted swap, which needs the store lock: ${e.message}`, undefined, { cause: e });
+      }
+      throw e;
+    }
   }
 
   /** {@link recover} for a caller that holds the lock. */
   async recoverLocked(name: string): Promise<void> {
     const journal = this.journalOf(name);
-    let stage: string | undefined;
-    try {
-      stage = (JSON.parse(await fs.readFile(journal, 'utf8')) as { stage?: string }).stage;
-    } catch (e) {
-      if (code(e) === 'ENOENT') return;
-    }
     const dir = this.dirOf(name);
     const old = this.oldOf(name);
-    if ((await lstatOrUndefined(dir)) === undefined && (await lstatOrUndefined(old)) !== undefined) await renameRetry(old, dir);
-    await fs.rm(old, { recursive: true, force: true });
-    if (stage !== undefined && path.dirname(stage) === this.stagingDir) await fs.rm(stage, { recursive: true, force: true });
-    await fs.rm(journal, { force: true });
+    let hasJournal = false;
+    let token: string | undefined;
+    try {
+      const bytes = await fs.readFile(journal);
+      hasJournal = true;
+      try {
+        const t = (JSON.parse(new TextDecoder('utf-8').decode(bytes)) as { token?: unknown } | null)?.token;
+        if (typeof t === 'string' && STAGE_TOKEN.test(t)) token = t;
+      } catch {
+        /* unreadable, empty, garbage or not UTF-8: no token */
+      }
+    } catch (e) {
+      if (code(e) === 'ENOENT') hasJournal = false;
+      else hasJournal = (await lstatOrUndefined(journal)) !== undefined;
+    }
+    const stage = token === undefined ? undefined : path.join(this.stagingDir, token);
+    const hasDir = (await lstatOrUndefined(dir)) !== undefined;
+    const hasOld = (await lstatOrUndefined(old)) !== undefined;
+    if (!hasDir && hasOld) {
+      await renameRetry(old, dir);
+      await fsyncPath(this.root);
+      await fsyncPath(this.swapDir);
+    } else if (!hasDir && hasJournal && stage !== undefined && (await lstatOrUndefined(stage)) !== undefined) {
+      await renameRetry(stage, dir);
+      await fsyncPath(this.root);
+      await fsyncPath(this.stagingDir);
+    }
+    if (hasJournal) {
+      if (hasDir && hasOld) await fs.rm(old, { recursive: true, force: true });
+      if (stage !== undefined) await fs.rm(stage, { recursive: true, force: true });
+      await fs.rm(journal, { force: true });
+      await fsyncPath(this.swapDir);
+    }
   }
 
   /** A swap of this bucket has begun and not ended (a reader that finds the bucket missing waits for it). */
@@ -330,16 +456,22 @@ export class Buckets {
 
   /**
    * Run a read of the bucket. A `--batch` swap in progress (or interrupted) is waited for or recovered first, and a
-   * read that finds the bucket gone in the middle of one is repeated: a reader sees the old tree or the new one.
+   * read that is cut by a swap (the bucket's directory is another one now, or missing during the swap) is repeated,
+   * bounded: a reader sees the old tree or the new one, whatever kind of read it is.
    */
   private async reading<T>(name: string, fn: () => Promise<T>): Promise<T> {
     for (let i = 0; ; i++) {
-      await this.recover(name);
+      await this.recoverForRead(name);
+      const before = await lstatOrUndefined(this.dirOf(name));
       try {
         return await fn();
       } catch (e) {
         const missing = (e instanceof SitefileError && e.code === 'E_NOT_FOUND') || e instanceof BucketRace || code(e) === 'ENOENT' || code(e) === 'ENOTDIR';
-        if (i < 8 && missing && (await this.swapPending(name))) continue;
+        if (i < 8 && missing) {
+          const after = await lstatOrUndefined(this.dirOf(name));
+          const moved = before !== undefined && (after === undefined || after.ino !== before.ino || after.dev !== before.dev);
+          if (moved || (await this.swapPending(name))) continue;
+        }
         throw e;
       }
     }
@@ -429,7 +561,8 @@ export class Buckets {
   /** Every bucket; one that cannot be read (a link planted in it) carries a `problem` and the others are listed all the same. */
   async list(): Promise<BucketSummary[]> {
     for (const j of await fs.readdir(this.swapDir).catch(() => [] as string[])) {
-      if (j.endsWith('.json') && NAME_RE.test(j.slice(0, -5))) await this.recover(j.slice(0, -5));
+      const base = j.endsWith('.json') ? j.slice(0, -5) : j.endsWith('.old') ? j.slice(0, -4) : '';
+      if (base !== '' && NAME_RE.test(base)) await this.recoverForRead(base);
     }
     const out: BucketSummary[] = [];
     for (const n of (await fs.readdir(this.root).catch(() => [] as string[])).sort(byName)) {
@@ -455,6 +588,7 @@ export class Buckets {
       const dir = await this.realDir(name);
       const gone = await this.scratch(this.tmpDir);
       await fs.rename(dir, gone); // out of sight at once, then deleted
+      await fs.rm(this.oldOf(name), { recursive: true, force: true }); // an explicit removal also takes a leftover `.old`
       await fs.rm(this.metaFile(name), { force: true });
       await fs.rm(gone, { recursive: true, force: true });
     });
@@ -536,8 +670,7 @@ export class Buckets {
         next.set(e.path, cached);
         continue;
       }
-      await bucketHooks.beforeRead?.(e.file);
-      const f = await readRegular(e.file, e.st, `'${origin}${shownPath([...prefix, ...e.path.slice(1).split('/')])}'`);
+      const f = await readEntry(e, `'${origin}${shownPath([...prefix, ...e.path.slice(1).split('/')])}'`);
       next.set(e.path, { stamp: e.stamp, node: makeFile(f.bytes, origin, f.mode) });
     }
     const tree = Tree.empty.withFiles([...next].map(([p, v]) => [p, v.node] as const), 'error');
@@ -668,7 +801,7 @@ export class Buckets {
         const have = existing.get(p);
         if (have === undefined) changing.push([p, node]);
         else {
-          const same = have.size === node.bytes.byteLength && have.mode === node.mode && sha256((await readRegular(have.file, have.st, `'bucket:${name}${p}'`)).bytes) === node.digest;
+          const same = have.size === node.bytes.byteLength && have.mode === node.mode && sha256((await readEntry(have, `'bucket:${name}${p}'`)).bytes) === node.digest;
           if (same) unchanged++;
           else if (!o.overwrite) throw new SitefileError('E_CONFLICT', `'${p}' in bucket '${name}' already holds different content; use --overwrite to replace it`);
           else changing.push([p, node]);
@@ -716,15 +849,19 @@ export class Buckets {
    */
   private async swapIn(name: string, dir: string, entries: readonly BucketEntry[], changing: ReadonlyArray<readonly [string, FileNode]>, removes: readonly string[]): Promise<void> {
     const stage = await this.scratch(this.stagingDir);
+    const token = path.basename(stage);
     await fs.mkdir(stage, { mode: 0o755 });
+    let crashed = false;
     try {
       const drop = new Set(removes);
       const replaced = new Set(changing.map(([p]) => p));
       const at = (p: string): string => path.join(stage, ...p.slice(1).split('/'));
       for (const e of entries) {
         if (drop.has(e.path) || replaced.has(e.path)) continue;
+        // Unchanged files are copied through the one guarded read (no link followed, no FIFO opened, same file as listed).
+        const f = await readEntry(e, `'bucket:${name}${e.path}'`);
         await fs.mkdir(path.dirname(at(e.path)), { recursive: true, mode: 0o755 });
-        await fs.copyFile(e.file, at(e.path), C.COPYFILE_EXCL);
+        await fs.writeFile(at(e.path), f.bytes, { mode: e.mode });
         await fs.chmod(at(e.path), e.mode);
       }
       for (const [p, node] of changing) {
@@ -732,33 +869,54 @@ export class Buckets {
         await fs.writeFile(at(p), node.bytes, { mode: node.mode });
         await fs.chmod(at(p), node.mode);
       }
+      await fsyncTree(stage);
+      await fsyncPath(this.stagingDir);
       const old = this.oldOf(name);
       const journal = this.journalOf(name);
       await fs.mkdir(this.swapDir, { recursive: true, mode: 0o700 });
+      // Recovery has run and the bucket directory is there, so a `.old` is the leftover of a finished swap: this
+      // successful swap is what removes it (never create, never a sweep).
       await fs.rm(old, { recursive: true, force: true });
       const jt = await this.scratch(this.tmpDir);
-      await fs.writeFile(jt, JSON.stringify({ stage }) + '\n', { mode: 0o600 });
+      const jh = await fs.open(jt, 'wx', 0o600);
+      try {
+        await jh.writeFile(JSON.stringify({ token }) + '\n');
+        await jh.sync();
+      } finally {
+        await jh.close();
+      }
       await fs.rename(jt, journal);
-      crashPoint('swap-journal');
+      await fsyncPath(this.swapDir);
+      bucketHooks.crash?.('swap-journal');
       try {
         await renameRetry(dir, old);
       } catch (e) {
         await fs.rm(journal, { force: true });
         throw e;
       }
-      crashPoint('swap-displaced');
+      await fsyncPath(this.root);
+      await fsyncPath(this.swapDir);
+      bucketHooks.crash?.('swap-displaced');
       try {
         await renameRetry(stage, dir);
       } catch (e) {
         await renameRetry(old, dir); // put the old tree back (the journal stays until it is)
+        await fsyncPath(this.root);
+        await fsyncPath(this.swapDir);
         await fs.rm(journal, { force: true });
         throw e;
       }
-      crashPoint('swap-placed');
+      await fsyncPath(this.root);
+      await fsyncPath(this.stagingDir);
+      bucketHooks.crash?.('swap-placed');
       await fs.rm(journal, { force: true });
+      await fsyncPath(this.swapDir);
       await fs.rm(old, { recursive: true, force: true });
+    } catch (e) {
+      if (e instanceof SwapCrash) crashed = true;
+      throw e;
     } finally {
-      await fs.rm(stage, { recursive: true, force: true });
+      if (!crashed) await fs.rm(stage, { recursive: true, force: true });
     }
   }
 

@@ -4,7 +4,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { BucketRace, Buckets, bucketHooks, bucketStats, checkBucketName, checkBucketPath, parseBucketSource, readRegular, type BucketReadCache } from '../src/bucket.js';
+import { BucketRace, Buckets, SwapCrash, bucketHooks, bucketStats, checkBucketName, checkBucketPath, parseBucketSource, readRegular, type BucketReadCache } from '../src/bucket.js';
 import { followBucket } from '../src/bucket-follow.js';
 import { SitefileError } from '../src/errors.js';
 import { loadServedTree } from '../src/servers.js';
@@ -715,6 +715,22 @@ async function diskState(home: string, name: string): Promise<string[]> {
   return out;
 }
 
+/** Run `--batch` of `src` into bucket `b` in this process and crash at `point` (the seam throws, nothing is cleaned up, as after a power cut). */
+async function crashAt(home: string, point: string, src: string): Promise<void> {
+  const b = Buckets.open(await Store.open(home));
+  const { makeFile } = await import('../src/tree.js');
+  const writes: Array<readonly [string, ReturnType<typeof makeFile>]> = [];
+  for (const n of await fs.readdir(src)) writes.push([`/${n}`, makeFile(await fs.readFile(path.join(src, n)), 'test')]);
+  bucketHooks.crash = (p) => {
+    if (p === point) throw new SwapCrash('crash');
+  };
+  try {
+    await assert.rejects(b.apply('b', { writes, deleteOthers: false }, { overwrite: true, batch: true }), SwapCrash);
+  } finally {
+    delete bucketHooks.crash;
+  }
+}
+
 test('a crash at any point of a --batch swap loses nothing: the next command recovers, and the sweep never takes the displaced tree', async () => {
   const points: Array<[string, 'old' | 'new']> = [['swap-journal', 'old'], ['swap-displaced', 'old'], ['swap-placed', 'new']];
   for (const [point, want] of points) {
@@ -725,8 +741,7 @@ test('a crash at any point of a --batch swap loses nothing: the next command rec
     const src = await tmpDir();
     await fs.writeFile(path.join(src, 'a.txt'), 'new');
     await fs.writeFile(path.join(src, 'fresh.txt'), 'fresh');
-    const crashed = await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch'], undefined, repoRoot, { SITEFILE_TEST_CRASH: point });
-    assert.equal(crashed.code, 86, `${point}: ${crashed.stderr}`);
+    await crashAt(home, point, src);
     // The displaced tree keeps its old mtime when renamed: age everything in the scratch directories by two hours,
     // as a long-dead crash would have, and let create sweep.
     const old = new Date(Date.now() - 2 * 3_600_000);
@@ -742,13 +757,13 @@ test('a crash at any point of a --batch swap loses nothing: the next command rec
       assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'new', point);
     }
     assert.equal((await cli(home, ['bucket', 'get', 'b/keep/k.txt'])).stdout, 'keep', point);
-    assert.deepEqual(await fs.readdir(path.join(home, 'buckets', '.swap')), [], `${point}: journal and displaced tree are gone`);
     // A second --batch works.
     await fs.writeFile(path.join(src, 'a.txt'), 'newer');
     const again = await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch']);
     assert.equal(again.code, 0, `${point}: ${again.stderr}`);
     assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'newer', point);
     assert.equal((await cli(home, ['bucket', 'get', 'b/keep/k.txt'])).stdout, 'keep', point);
+    assert.deepEqual(await fs.readdir(path.join(home, 'buckets', '.swap')), [], `${point}: journal and displaced tree are gone`);
   }
 });
 
@@ -758,10 +773,218 @@ test('a crash after the first rename is also recovered by get, ls and serve, whi
   await put(home, 'b/a.txt', 'old');
   const src = await tmpDir();
   await fs.writeFile(path.join(src, 'a.txt'), 'new');
-  assert.equal((await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch'], undefined, repoRoot, { SITEFILE_TEST_CRASH: 'swap-displaced' })).code, 86);
+  await crashAt(home, 'swap-displaced', src);
   assert.equal(await fs.stat(path.join(home, 'buckets', 'b')).then(() => true, () => false), false, 'the crash left no bucket directory');
   assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'old');
   assert.equal(await fs.readFile(path.join(home, 'buckets', 'b', 'a.txt'), 'utf8'), 'old');
+});
+
+test('recovery takes no path from the journal: crafted journals touch nothing outside that bucket\'s own staging and swap entries', async () => {
+  const bad = [
+    { stage: '' }, // the old format, filled in below
+    { token: '..' },
+    { token: '../..' },
+    { token: '/etc' },
+    { token: '../b' },
+    { token: 'a/b' },
+    { token: '0123456789abcdef/..' },
+    { token: '0123456789abcde' }, // too short
+    { token: 'ABCDEF0123456789' }, // not lowercase hex
+    { token: 7 },
+    { token: ['0123456789abcdef'] },
+  ];
+  for (const [i, journal] of bad.entries()) {
+    const home = await newHome();
+    await cli(home, ['bucket', 'create', 'b']);
+    await cli(home, ['bucket', 'create', 'other']);
+    await put(home, 'b/a.txt', 'mine');
+    await put(home, 'other/o.txt', 'theirs');
+    const root = path.join(home, 'buckets');
+    await fs.mkdir(path.join(root, '.staging'), { recursive: true });
+    await fs.writeFile(path.join(root, 'sentinel.txt'), 'S');
+    await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+    const j = i === 0 ? { stage: `${root}/.staging/..` } : journal; // not path.join: that would fold the `..` away
+    await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify(j));
+    await fs.writeFile(path.join(root, '.swap', 'other.old'), 'not a tree, but not b\'s either'); // another bucket's entry
+    const r = await cli(home, ['bucket', 'get', 'b/a.txt']);
+    assert.equal(r.stdout, 'mine', `${JSON.stringify(j)}: ${r.stderr}`);
+    assert.equal((await cli(home, ['bucket', 'put', 'b/x.txt'], 'x')).code, 0, JSON.stringify(j)); // a writer recovers
+    assert.equal(await fs.readFile(path.join(root, 'sentinel.txt'), 'utf8'), 'S', `${JSON.stringify(j)}: the buckets root is intact`);
+    assert.equal(await fs.readFile(path.join(root, 'other', 'o.txt'), 'utf8'), 'theirs', JSON.stringify(j));
+    assert.equal(await fs.readFile(path.join(root, 'b', 'a.txt'), 'utf8'), 'mine', JSON.stringify(j));
+    assert.ok(await fs.stat(path.join(root, '.swap', 'other.old')).then(() => true, () => false), `${JSON.stringify(j)}: another bucket's swap entry is untouched`);
+    assert.equal(await fs.stat(path.join(root, '.swap', 'b.json')).then(() => true, () => false), false, `${JSON.stringify(j)}: the journal is consumed`);
+  }
+});
+
+test('every state of a swap on disk is recovered as the table says, and recovering twice changes nothing', async () => {
+  const token = '0123456789abcdef';
+  // [journal, bucket dir, old, staged tree], then what must be true afterwards.
+  type Want = { dir?: string; old: boolean; journal: boolean; staged: boolean };
+  const table: Array<[string, boolean, boolean, boolean, boolean, Want]> = [
+    ['no bucket at all', false, false, false, false, { old: false, journal: false, staged: false }],
+    ['bucket only', false, true, false, false, { dir: 'D', old: false, journal: false, staged: false }],
+    ['bucket and a leftover old, no journal: the old is kept', false, true, true, false, { dir: 'D', old: true, journal: false, staged: false }],
+    ['old only, no journal (the journal was lost): put back', false, false, true, false, { dir: 'O', old: false, journal: false, staged: false }],
+    ['journal, bucket, no old: the swap never began', true, true, false, true, { dir: 'D', old: false, journal: false, staged: false }],
+    ['journal, bucket, old: the swap finished', true, true, true, true, { dir: 'D', old: false, journal: false, staged: false }],
+    ['journal, old, no bucket: rolled back', true, false, true, true, { dir: 'O', old: false, journal: false, staged: false }],
+    ['journal, staged tree only: the staged tree is placed', true, false, false, true, { dir: 'S', old: false, journal: false, staged: false }],
+    ['journal alone', true, false, false, false, { old: false, journal: false, staged: false }],
+    ['old only and a staged tree, no journal: the old is put back, the stage is left to the sweep', false, false, true, true, { dir: 'O', old: false, journal: false, staged: true }],
+  ];
+  for (const [label, journal, dir, old, staged, want] of table) {
+    const home = await newHome();
+    const store = await Store.open(home);
+    const b = Buckets.open(store);
+    const root = path.join(home, 'buckets');
+    const make = async (p: string, text: string): Promise<void> => {
+      await fs.mkdir(p, { recursive: true });
+      await fs.writeFile(path.join(p, 'f.txt'), text);
+    };
+    await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+    await fs.mkdir(path.join(root, '.staging'), { recursive: true });
+    if (dir) await make(path.join(root, 'b'), 'D');
+    if (old) await make(path.join(root, '.swap', 'b.old'), 'O');
+    if (staged) await make(path.join(root, '.staging', token), 'S');
+    if (journal) await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify({ token }));
+    const state = async (): Promise<string> => {
+      const d = await fs.readFile(path.join(root, 'b', 'f.txt'), 'utf8').catch(() => '-');
+      const parts = [d, await fs.stat(path.join(root, '.swap', 'b.old')).then(() => 'old', () => '-'), await fs.stat(path.join(root, '.swap', 'b.json')).then(() => 'journal', () => '-'), await fs.stat(path.join(root, '.staging', token)).then(() => 'staged', () => '-')];
+      return parts.join(' ');
+    };
+    await b.recover('b');
+    await store.withLock(() => b.recoverLocked('b'));
+    const once = await state();
+    assert.equal(once, [want.dir ?? '-', want.old ? 'old' : '-', want.journal ? 'journal' : '-', want.staged ? 'staged' : '-'].join(' '), label);
+    await store.withLock(() => b.recoverLocked('b'));
+    await b.recover('b');
+    assert.equal(await state(), once, `${label}: recovering twice changes nothing`);
+  }
+});
+
+test('a journal that is empty, garbage, random bytes or not UTF-8 still recovers from the directory state', async () => {
+  const { randomBytes } = await import('node:crypto');
+  const journals: Buffer[] = [Buffer.alloc(0), Buffer.from('not json'), Buffer.from([0xff, 0xfe, 0x00, 0xc3, 0x28]), randomBytes(64), randomBytes(1), Buffer.from('{"token":')];
+  for (const [i, j] of journals.entries()) {
+    const home = await newHome();
+    const b = Buckets.open(await Store.open(home));
+    const root = path.join(home, 'buckets');
+    await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+    await fs.mkdir(path.join(root, '.swap', 'b.old'));
+    await fs.writeFile(path.join(root, '.swap', 'b.old', 'f.txt'), 'O');
+    await fs.writeFile(path.join(root, '.swap', 'b.json'), j);
+    await b.recover('b');
+    assert.equal(await fs.readFile(path.join(root, 'b', 'f.txt'), 'utf8'), 'O', `journal ${i}`);
+    assert.equal(await fs.stat(path.join(root, '.swap', 'b.json')).then(() => true, () => false), false, `journal ${i}: consumed`);
+  }
+});
+
+test('the staged copy of unchanged files goes through the guarded open: a link or a FIFO swapped in after the listing is refused', { skip: process.platform === 'win32' }, async () => {
+  for (const kind of ['symlink', 'fifo']) {
+    const home = await newHome();
+    const store = await Store.open(home);
+    const b = Buckets.open(store);
+    await b.create('b');
+    const enc = new TextEncoder();
+    for (const n of ['a', 'victim', 'z']) await b.putFile('b', [n], (async function* () { yield enc.encode(n); })(), 0o644, 10);
+    const outside = await tmpDir();
+    await fs.writeFile(path.join(outside, 'secret'), 'SECRET');
+    const { makeFile } = await import('../src/tree.js');
+    bucketHooks.beforeRead = async (f) => {
+      if (path.basename(f) !== 'victim') return;
+      await fs.rm(f);
+      if (kind === 'symlink') await fs.symlink(path.join(outside, 'secret'), f);
+      else execFileSync('mkfifo', [f]);
+    };
+    try {
+      const outcome = await Promise.race([
+        b.apply('b', { writes: [['/a', makeFile(enc.encode('changed'), 'test')]], deleteOthers: false }, { overwrite: true, batch: true }).then(() => 'done', (e: unknown) => (e instanceof SitefileError ? e.code : String(e))),
+        new Promise((ok) => setTimeout(() => ok('hung'), 5000)),
+      ]);
+      assert.match(String(outcome), /^E_(PATH_ESCAPE|NOT_FOUND)$/, kind);
+    } finally {
+      delete bucketHooks.beforeRead;
+    }
+    // Nothing of the secret was copied into a placed tree, and the old tree is in place.
+    assert.equal(await fs.readFile(path.join(home, 'buckets', 'b', 'a'), 'utf8'), 'a', kind);
+    for (const n of (await fs.readdir(path.join(home, 'buckets', 'b'))).filter((x) => x !== 'victim')) assert.notEqual(await fs.readFile(path.join(home, 'buckets', 'b', n), 'utf8').catch(() => ''), 'SECRET', kind);
+  }
+});
+
+test('the crash switch is not in the shipped code: lib/src has no SITEFILE_TEST_CRASH and no environment variable of that kind', async () => {
+  const walk = async (dir: string): Promise<string[]> => (await fs.readdir(dir, { withFileTypes: true })).flatMap((e) => (e.isDirectory() ? [] : [path.join(dir, e.name)]));
+  const files: string[] = [];
+  for (const d of ['lib/src', 'lib/src/cli']) files.push(...(await walk(path.join(repoRoot, d))).filter((f) => f.endsWith('.js')));
+  assert.ok(files.length > 20);
+  for (const f of files) assert.ok(!(await fs.readFile(f, 'utf8')).includes('SITEFILE_TEST_CRASH'), f);
+});
+
+test('a file that grew after it was listed is not read past its listed size', async () => {
+  const dir = await tmpDir();
+  const file = path.join(dir, 'f');
+  await fs.writeFile(file, 'ab');
+  const st = await fs.lstat(file);
+  await fs.appendFile(file, 'cdef');
+  await assert.rejects(readRegular(file, st, "'f'"), BucketRace);
+  await fs.writeFile(file, 'a'); // shrunk
+  await assert.rejects(readRegular(file, st, "'f'"), BucketRace);
+  await fs.writeFile(file, 'ab');
+  const ok = await readRegular(file, await fs.lstat(file), "'f'");
+  assert.equal(Buffer.from(ok.bytes).toString(), 'ab');
+});
+
+test('reads that are not loadTree (ls, stats, list, get) are not cut by a swap either', async () => {
+  const home = await newHome();
+  const store = await Store.open(home);
+  const b = Buckets.open(store);
+  await b.create('b');
+  const { makeFile } = await import('../src/tree.js');
+  const enc = new TextEncoder();
+  await b.putFile('b', ['f.txt'], (async function* () { yield enc.encode('v0'); })(), 0o644, 100);
+  let done = false;
+  let reads = 0;
+  const reader = (async () => {
+    while (!done) {
+      assert.equal((await b.listFiles('b', [])).length, 1);
+      assert.equal((await b.stats('b')).files, 1);
+      assert.equal((await b.list()).find((x) => x.name === 'b')?.problem, undefined);
+      assert.match(Buffer.from((await b.get('b', ['f.txt'])).bytes).toString(), /^v\d+$/);
+      reads++;
+    }
+  })();
+  for (let i = 1; i <= 40; i++) {
+    await new Promise((ok) => setTimeout(ok, 6));
+    await b.apply('b', { writes: [['/f.txt', makeFile(enc.encode(`v${i}`), 'test')]], deleteOthers: false }, { overwrite: true, batch: true });
+  }
+  done = true;
+  await reader;
+  assert.ok(reads > 5, `${reads} rounds of reads`);
+});
+
+test('a read serves an intact bucket from a store it cannot write to, and says so when recovery is truly needed', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/a.txt', 'mine');
+  const root = path.join(home, 'buckets');
+  await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+  await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify({ token: '0123456789abcdef' })); // a leftover journal
+  await fs.chmod(home, 0o500); // no lock file can be made
+  try {
+    const r = await cli(home, ['bucket', 'get', 'b/a.txt']);
+    assert.equal(r.stdout, 'mine', r.stderr);
+    assert.equal((await cli(home, ['bucket', 'ls', 'b', '-q'])).stdout, '/a.txt\n');
+    // Now the bucket is really missing, with its tree in .swap: recovery is needed and impossible.
+    await fs.chmod(home, 0o700);
+    await fs.rename(path.join(root, 'b'), path.join(root, '.swap', 'b.old'));
+    await fs.chmod(home, 0o500);
+    const bad = await cli(home, ['bucket', 'get', 'b/a.txt']);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stderr, /^error\[E_STORE\]: bucket 'b' needs the recovery of an interrupted swap, which needs the store lock: /);
+  } finally {
+    await fs.chmod(home, 0o700);
+  }
+  assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'mine', 'and with the lock available the same read recovers it');
 });
 
 test('a reader during --batch sees the old tree or the new one, never neither', async () => {

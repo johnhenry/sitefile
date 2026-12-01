@@ -955,6 +955,7 @@ dependencies = [
  "cc",
  "flate2",
  "icu_normalizer",
+ "libc",
  "ring",
  "rustls",
  "ruzstd",
