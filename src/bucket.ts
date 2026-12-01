@@ -105,6 +105,8 @@ export const bucketHooks: {
   crash?: (point: 'swap-journal' | 'swap-displaced' | 'swap-placed' | 'rm-cleaned' | 'rm-displaced') => void;
   /** Called before every flush with the path; a test throws to make that flush fail. */
   flush?: (path: string) => void;
+  /** Where warnings go (default: standard error). */
+  warn?: (message: string) => void;
 } = {};
 
 /** Thrown by a test's `bucketHooks.crash`: the swap stops where it is and leaves everything as a crash would. */
@@ -182,6 +184,24 @@ export async function readRegular(file: string, st: Stats, what: string): Promis
     return { bytes: new Uint8Array(buf.buffer, buf.byteOffset, n), mode: modeOf(now) };
   } finally {
     await fh.close();
+  }
+}
+
+const warned = new Set<string>();
+/** A warning, once per message and process. */
+function warnOnce(message: string): void {
+  if (warned.has(message)) return;
+  warned.add(message);
+  (bucketHooks.warn ?? ((m: string) => void process.stderr.write(`warning: ${m}\n`)))(message);
+}
+
+/** Whether `n` is a bucket name in full (grammar, length, reserved names): checked before any path is built from a name read off the disk. */
+function isBucketName(n: string): boolean {
+  try {
+    checkBucketName(n);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -320,11 +340,15 @@ const fsyncDir = (p: string): Promise<void> => fsyncPath(p, true);
 
 /** Flush every file and directory under `dir`, then `dir`. */
 async function fsyncTree(dir: string): Promise<void> {
-  for (const e of await fs.readdir(dir, { withFileTypes: true })) {
-    if (e.isDirectory()) await fsyncTree(path.join(dir, e.name));
-    else await fsyncPath(path.join(dir, e.name));
-  }
+  for (const e of await fs.readdir(dir, { withFileTypes: true })) if (e.isDirectory()) await fsyncTree(path.join(dir, e.name));
   await fsyncDir(dir);
+}
+
+/** Write a staged file, flush it, and only then give it its final mode (a read-only file cannot be flushed on Windows). */
+async function writeStaged(file: string, bytes: Uint8Array, mode: number): Promise<void> {
+  await fs.writeFile(file, bytes, { mode: 0o600 });
+  await fsyncPath(file);
+  await fs.chmod(file, mode);
 }
 
 export class Buckets {
@@ -498,6 +522,12 @@ export class Buckets {
     }
   }
 
+  /** What is at the bucket's name: a directory, a link (planted: `rm` may remove it), or nothing. */
+  async kindOf(name: string): Promise<'dir' | 'link' | undefined> {
+    const st = await lstatOrUndefined(this.dirOf(name));
+    return st === undefined ? undefined : st.isSymbolicLink() ? 'link' : 'dir';
+  }
+
   /** The bucket's directory when it exists as a real directory (never a symbolic link), else `E_NOT_FOUND`. */
   async realDir(name: string): Promise<string> {
     const dir = this.dirOf(name);
@@ -558,7 +588,7 @@ export class Buckets {
     // forward), and whatever a journal still names is never swept, even when its bucket cannot be recovered now.
     const named = new Set<string>();
     for (const j of await fs.readdir(this.swapDir).catch(() => [] as string[])) {
-      if (!j.endsWith('.json') || !NAME_RE.test(j.slice(0, -5))) continue;
+      if (!j.endsWith('.json') || !isBucketName(j.slice(0, -5))) continue;
       const n = j.slice(0, -5);
       try {
         await this.recoverLocked(n);
@@ -572,7 +602,14 @@ export class Buckets {
       for (const n of await fs.readdir(d).catch(() => [] as string[])) {
         if (d === this.stagingDir && named.has(n)) continue;
         const st = await lstatOrUndefined(path.join(d, n));
-        if (st && Date.now() - st.mtimeMs > 3_600_000) await fs.rm(path.join(d, n), { recursive: true, force: true });
+        if (!st || Date.now() - st.mtimeMs <= 3_600_000) continue;
+        // Best effort, per entry: a leftover that cannot be removed (permissions, a busy file) is reported once and left,
+        // it must not stop every writer of every bucket from then on.
+        try {
+          await fs.rm(path.join(d, n), { recursive: true, force: true });
+        } catch (e) {
+          warnOnce(`cannot remove the old scratch entry '${path.join(d, n)}': ${(e as Error).message}; it is left in place`);
+        }
       }
     }
   }
@@ -607,13 +644,28 @@ export class Buckets {
 
   /** Every bucket; one that cannot be read (a link planted in it) carries a `problem` and the others are listed all the same. */
   async list(): Promise<BucketSummary[]> {
+    const out: BucketSummary[] = [];
+    const problem = (name: string, e: unknown): void => {
+      out.push({ name, created: '', files: 0, size: 0, problem: e instanceof SitefileError ? e.message : (e as Error).message });
+    };
+    // A swap entry is recovered like a read would; one that cannot be (or whose name is no bucket name) is a problem of
+    // its own, not of the listing.
     for (const j of await fs.readdir(this.swapDir).catch(() => [] as string[])) {
       const base = j.endsWith('.json') ? j.slice(0, -5) : j.endsWith('.old') ? j.slice(0, -4) : '';
-      if (base !== '' && NAME_RE.test(base)) await this.recoverForRead(base);
+      if (base === '') continue;
+      if (!isBucketName(base)) {
+        problem(j, new SitefileError('E_STORE', `the swap entry '${j.length > 80 ? `${j.slice(0, 77)}...` : j}' does not name a bucket: remove it by hand from ${this.swapDir}`));
+        continue;
+      }
+      try {
+        await this.recoverForRead(base);
+      } catch (e) {
+        problem(base, new SitefileError('E_STORE', `bucket '${base}' cannot be recovered from an interrupted swap: ${(e as Error).message}`));
+      }
     }
-    const out: BucketSummary[] = [];
     for (const n of (await fs.readdir(this.root).catch(() => [] as string[])).sort(byName)) {
-      if (n.startsWith('.') || !NAME_RE.test(n) || n.length > BUCKET_NAME_MAX) continue;
+      if (n.startsWith('.') || !isBucketName(n)) continue;
+      if (out.some((x) => x.name === n)) continue;
       const st = await lstatOrUndefined(path.join(this.root, n));
       if (!st?.isDirectory()) continue;
       const created = await this.createdOf(n);
@@ -625,14 +677,18 @@ export class Buckets {
         out.push({ name: n, created, files: 0, size: 0, problem: e.message });
       }
     }
-    return out;
+    return out.sort((a, b) => byName(a.name, b.name));
   }
 
   /** Remove a bucket. The caller has already refused what should be refused (files, running servers). */
   async remove(name: string): Promise<void> {
     await this.store.withLock(async () => {
       await this.recoverLocked(name);
-      const dir = await this.realDir(name);
+      const dir = this.dirOf(name);
+      const st = await lstatOrUndefined(dir);
+      if (st === undefined) throw new SitefileError('E_NOT_FOUND', `no such bucket: ${name}`);
+      // A directory, or a link planted where the bucket should be: the link itself is removed, never its target.
+      if (!st.isSymbolicLink() && !st.isDirectory()) throw new SitefileError('E_STORE', `bucket '${name}' is not a directory`);
       // First everything that could bring the bucket back: its displaced tree, its journal and its staged trees,
       // durably. A crash from here on leaves the bucket (harmless) or nothing, never an `.old` to be put back.
       await fs.rm(this.oldOf(name), { recursive: true, force: true });
@@ -644,12 +700,40 @@ export class Buckets {
         if ((await lstatOrUndefined(this.swapDir)) !== undefined) throw e;
       });
       bucketHooks.crash?.('rm-cleaned');
-      const gone = await this.scratch(this.tmpDir);
-      await fs.rename(dir, gone); // out of sight at once, then deleted
-      await fsyncDir(this.root);
-      bucketHooks.crash?.('rm-displaced');
-      await fs.rm(this.metaFile(name), { force: true });
-      await fs.rm(gone, { recursive: true, force: true });
+      let gone: string | undefined;
+      if (st.isSymbolicLink()) {
+        try {
+          await fs.unlink(dir);
+        } catch (e) {
+          if (!['EPERM', 'EISDIR'].includes(code(e) ?? '')) throw e;
+          await fs.rmdir(dir); // a directory link on Windows
+        }
+      } else {
+        gone = await this.scratch(this.tmpDir);
+        await fs.rename(dir, gone); // out of sight at once, then deleted
+      }
+      // From here the bucket is gone: what goes wrong now is a leftover, and the error says so.
+      const left = (what: string, e: unknown): SitefileError =>
+        new SitefileError('E_STORE', `bucket '${name}' IS removed, but ${what}: ${(e as Error).message}`, undefined, { cause: e });
+      try {
+        await fsyncDir(this.root);
+        bucketHooks.crash?.('rm-displaced');
+      } catch (e) {
+        if (e instanceof SwapCrash) throw e;
+        throw left('the removal may not be durable yet (the parent directory could not be flushed)', e);
+      }
+      try {
+        await fs.rm(this.metaFile(name), { force: true });
+      } catch (e) {
+        throw left(`its metadata file '${this.metaFile(name)}' is left behind (delete it by hand)`, e);
+      }
+      if (gone !== undefined) {
+        try {
+          await fs.rm(gone, { recursive: true, force: true });
+        } catch (e) {
+          throw left(`its files are left in '${gone}' (delete that directory by hand; a later write sweeps it after an hour)`, e);
+        }
+      }
     });
   }
 
@@ -924,13 +1008,11 @@ export class Buckets {
         // Unchanged files are copied through the one guarded read (no link followed, no FIFO opened, same file as listed).
         const f = await readEntry(e, `'bucket:${name}${e.path}'`);
         await fs.mkdir(path.dirname(at(e.path)), { recursive: true, mode: 0o755 });
-        await fs.writeFile(at(e.path), f.bytes, { mode: e.mode });
-        await fs.chmod(at(e.path), e.mode);
+        await writeStaged(at(e.path), f.bytes, e.mode);
       }
       for (const [p, node] of changing) {
         await fs.mkdir(path.dirname(at(p)), { recursive: true, mode: 0o755 });
-        await fs.writeFile(at(p), node.bytes, { mode: node.mode });
-        await fs.chmod(at(p), node.mode);
+        await writeStaged(at(p), node.bytes, node.mode);
       }
       await fsyncTree(stage);
       await fsyncDir(this.stagingDir);

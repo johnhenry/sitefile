@@ -1358,6 +1358,11 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   S of the bucket (`.staging/<name>.*`) and fsyncs `.swap`, failing loudly if it cannot (no removal of an O, J or S is ever
   ignored), and only then renames D away, removes its metadata and deletes the tree. A crash after the first step leaves
   D (the intact bucket) or, after the rename, nothing; never an O for the next command to put back (tested at each step).
+  The warning about servers that keep their last copy is printed before the removal. From the rename on the bucket IS removed: a
+  late failure (the flush of the parent, the metadata file, the final deletion) says so and names what is left where. A link
+  planted at the bucket's name is itself unlinked (never what it points at), so the name is usable again.
+  A leftover in `.tmp` or `.staging` that cannot be deleted is reported once and left in place (it never stops a write), and
+  `bucket ls` reports a swap entry that cannot be recovered, or whose name is no bucket name, as that entry's problem.
   Staged trees are never swept while a journal names them, and the sweep first recovers every journaled bucket, so
   `create B` cannot destroy the staged tree bucket A is waiting to roll forward to.
 

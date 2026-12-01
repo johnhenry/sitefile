@@ -2,6 +2,7 @@ import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import fsSync from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { BucketRace, Buckets, SwapCrash, bucketHooks, bucketStats, checkBucketName, checkBucketPath, parseBucketSource, readRegular, type BucketReadCache } from '../src/bucket.js';
@@ -1353,4 +1354,133 @@ test('the test seams are not part of the package: no entry point exports them, a
   }
   const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8')) as { exports: Record<string, unknown> };
   assert.deepEqual(Object.keys(pkg.exports).sort(), ['.', './site-handler']);
+});
+
+// ---------------------------------------------------------------- round four: one bad entry must not block the store
+
+const unix = { skip: process.platform === 'win32' || process.getuid?.() === 0 ? 'needs permissions that root and Windows ignore' : false };
+
+test('an undeletable scratch entry is warned about once and does not stop create or put on any bucket', unix, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'one']);
+  const root = path.join(home, 'buckets');
+  const stuck = [path.join(root, '.tmp', 'abcdef0123456789'), path.join(root, '.staging', 'zombie.ffffffffffffffff')];
+  const old = new Date(Date.now() - 2 * 3_600_000);
+  for (const d of stuck) {
+    await fs.mkdir(d, { recursive: true });
+    await fs.writeFile(path.join(d, 'x'), 'x');
+    await fs.utimes(d, old, old);
+    await fs.chmod(d, 0o500); // its file cannot be unlinked
+  }
+  try {
+    const r = await cli(home, ['bucket', 'create', 'two']);
+    assert.equal(r.code, 0, r.stderr);
+    for (const d of stuck) assert.ok(r.stderr.includes(`warning: cannot remove the old scratch entry '${d}': `), `${d}: ${r.stderr}`);
+    assert.equal(r.stderr.split('\n').filter((l) => l.startsWith('warning:')).length, 2, 'once per entry');
+    const p = await cli(home, ['bucket', 'put', 'one/f.txt'], 'x');
+    assert.equal(p.code, 0, p.stderr);
+    const b = await cli(home, ['bucket', 'put', 'one', await tmpDir(), '--batch']);
+    assert.equal(b.code, 0, b.stderr);
+  } finally {
+    for (const d of stuck) await fs.chmod(d, 0o700).catch(() => undefined);
+  }
+});
+
+test('bucket ls reports a swap entry it cannot use as a problem of that entry and lists the rest', async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'good']);
+  const root = path.join(home, 'buckets');
+  await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+  const long = 'x'.repeat(70);
+  await fs.writeFile(path.join(root, '.swap', `${long}.json`), '{}');
+  await fs.writeFile(path.join(root, '.swap', `${long}.old`), '');
+  const r = await cli(home, ['bucket', 'ls', '--json']);
+  assert.equal(r.code, 0, r.stderr);
+  const list = JSON.parse(r.stdout) as Array<{ name: string; problem?: string }>;
+  assert.ok(list.some((b) => b.name === 'good' && b.problem === undefined));
+  const bad = list.filter((b) => b.problem !== undefined);
+  assert.equal(bad.length, 2);
+  assert.match(bad[0]!.problem!, /does not name a bucket: remove it by hand from /);
+  assert.equal((await cli(home, ['bucket', 'ls'])).code, 0);
+});
+
+test('bucket ls lists the others when the recovery of one bucket fails', unix, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'good']);
+  const root = path.join(home, 'buckets');
+  await fs.mkdir(path.join(root, '.swap', 'a.old'), { recursive: true }); // a bucket displaced by a swap that crashed
+  await fs.writeFile(path.join(root, '.swap', 'a.old', 'f.txt'), 'A');
+  await fs.chmod(root, 0o500); // putting it back is impossible
+  try {
+    const r = await cli(home, ['bucket', 'ls', '--json']);
+    assert.equal(r.code, 0, r.stderr);
+    const list = JSON.parse(r.stdout) as Array<{ name: string; problem?: string }>;
+    assert.ok(list.some((b) => b.name === 'good' && b.problem === undefined));
+    assert.match(list.find((b) => b.name === 'a')?.problem ?? '', /^bucket 'a' cannot be recovered from an interrupted swap: /);
+  } finally {
+    await fs.chmod(root, 0o700);
+  }
+  assert.equal((await cli(home, ['bucket', 'get', 'a/f.txt'])).stdout, 'A', 'with the store writable the same entry recovers');
+});
+
+test('bucket rm removes a planted link (never its target) so the name is usable again', { skip: process.platform === 'win32' }, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  const outside = await tmpDir();
+  await fs.writeFile(path.join(outside, 'keep.txt'), 'KEEP');
+  await fs.rm(path.join(home, 'buckets', 'b'), { recursive: true });
+  await fs.symlink(outside, path.join(home, 'buckets', 'b'));
+  assert.equal((await cli(home, ['bucket', 'get', 'b/keep.txt'])).code, 1);
+  const r = await cli(home, ['bucket', 'rm', 'b']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stdout, 'Removed bucket b (a link; what it pointed at was not touched)\n');
+  assert.equal(await fs.readFile(path.join(outside, 'keep.txt'), 'utf8'), 'KEEP');
+  assert.equal((await cli(home, ['bucket', 'create', 'b'])).code, 0);
+  assert.deepEqual(await fs.readdir(path.join(home, 'buckets', 'b')), []);
+});
+
+test('rm -f says what a running server keeps before it removes, and a late failure says the bucket IS removed and what is left where', unix, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/d/x.txt', 'x');
+  const served = await cli(home, ['serve', '-d', '--name', 'web', 'bucket:b']);
+  assert.equal(served.code, 0, served.stderr);
+  const inner = path.join(home, 'buckets', 'b', 'd');
+  await fs.chmod(inner, 0o500); // the final deletion of the renamed tree will fail
+  try {
+    const r = await cli(home, ['bucket', 'rm', '-f', 'b']);
+    assert.equal(r.code, 1);
+    const lines = r.stderr.split('\n');
+    assert.match(lines[0]!, /^warning: web \([0-9a-f]{12}\) serves bucket 'b': it keeps its last copy/, 'the warning comes first');
+    assert.match(lines[1]!, /^error\[E_STORE\]: bucket 'b' IS removed, but its files are left in '.*\.tmp\/[0-9a-f]+' \(delete that directory by hand/);
+    assert.equal(await fs.stat(path.join(home, 'buckets', 'b')).then(() => true, () => false), false);
+    const left = /left in '([^']+)'/.exec(r.stderr)![1]!;
+    assert.ok(await fs.stat(left).then(() => true, () => false));
+    assert.equal((await cli(home, ['bucket', 'create', 'again'])).code, 0, 'the store is not blocked');
+  } finally {
+    for (const n of await fs.readdir(path.join(home, 'buckets', '.tmp')).catch(() => [] as string[])) await fs.chmod(path.join(home, 'buckets', '.tmp', n, 'd'), 0o700).catch(() => undefined);
+  }
+});
+
+test('a staged file is flushed before it gets its final mode (a read-only file cannot be flushed on Windows)', { skip: process.platform === 'win32' }, async () => {
+  const home = await newHome();
+  const store = await Store.open(home);
+  const b = Buckets.open(store);
+  await b.create('b');
+  const enc = new TextEncoder();
+  await b.putFile('b', ['keep.txt'], (async function* () { yield enc.encode('k'); })(), 0o755, 10);
+  const { makeFile } = await import('../src/tree.js');
+  const modes: Array<[string, number]> = [];
+  bucketHooks.flush = (p) => {
+    if (p.includes(`${path.sep}.staging${path.sep}`) && !p.endsWith('.staging') && /\.[a-z]+$/.test(p)) modes.push([p, fsSync.statSync(p).mode & 0o777]);
+  };
+  try {
+    await b.apply('b', { writes: [['/new.txt', makeFile(enc.encode('n'), 'test', 0o755)]], deleteOthers: false }, { overwrite: true, batch: true });
+  } finally {
+    delete bucketHooks.flush;
+  }
+  assert.equal(modes.length, 2, 'one flush per staged file (copied and written)');
+  for (const [p, m] of modes) assert.equal(m, 0o600, `${p} was flushed before its final mode`);
+  assert.equal((await fs.stat(path.join(home, 'buckets', 'b', 'new.txt'))).mode & 0o777, 0o755);
+  assert.equal((await fs.stat(path.join(home, 'buckets', 'b', 'keep.txt'))).mode & 0o777, 0o755);
 });

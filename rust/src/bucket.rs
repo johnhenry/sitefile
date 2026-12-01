@@ -53,7 +53,25 @@ fn io_err(what: &str, e: io::Error) -> SitefileError {
     plain(E_STORE, format!("{what}: {e}"))
 }
 
+/// A warning on standard error, once per message and process.
+fn warn_once(message: &str) {
+    static WARNED: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+    let first = WARNED
+        .lock()
+        .map(|mut w| w.insert(message.to_string()))
+        .unwrap_or(true);
+    if first {
+        eprintln!("warning: {message}");
+    }
+}
+
 // ------------------------------------------------------------ names and paths
+
+/// Whether `n` is a bucket name in full (grammar, length, reserved names): checked before any path is built from a
+/// name read off the disk.
+fn is_bucket_name(n: &str) -> bool {
+    check_bucket_name(n).is_ok()
+}
 
 fn name_ok(name: &str) -> bool {
     let b = name.as_bytes();
@@ -624,19 +642,30 @@ fn fsync_dir(p: &Path) -> Result<()> {
     fsync_path(p, true)
 }
 
-/// Flush every file and directory under `dir`, then `dir`.
+/// Flush every directory under `dir`, then `dir` (the files were flushed as they were staged).
 fn fsync_tree(dir: &Path) -> Result<()> {
     let rd =
         fs::read_dir(dir).map_err(|e| io_err(&format!("cannot read '{}'", dir.display()), e))?;
     for e in rd.flatten() {
-        let p = e.path();
         if e.file_type().is_ok_and(|t| t.is_dir()) {
-            fsync_tree(&p)?;
-        } else {
-            fsync_path(&p, false)?;
+            fsync_tree(&e.path())?;
         }
     }
     fsync_dir(dir)
+}
+
+/// Write a staged file, flush it, and only then give it its final mode (a read-only file cannot be flushed on Windows).
+fn write_staged(to: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(to)
+        .and_then(|mut f| f.write_all(bytes))
+        .map_err(|e| io_err("cannot stage the tree", e))?;
+    fsync_path(to, false)?;
+    crate::platform::set_mode(to, mode).map_err(|e| io_err("cannot stage the tree", e))
 }
 
 /// Remove a file or a directory tree; only "it was not there" is excused. Never used on anything but scratch,
@@ -982,7 +1011,7 @@ impl Buckets {
             let Some(n) = j.strip_suffix(".json") else {
                 continue;
             };
-            if !name_ok(n) {
+            if !is_bucket_name(n) {
                 continue;
             }
             // Its journal and staged tree stay, and are protected below, if it cannot be recovered now.
@@ -1005,8 +1034,18 @@ impl Buckets {
                     .ok()
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > Duration::from_secs(3600));
-                if old {
-                    remove_tree(&e.path())?;
+                if !old {
+                    continue;
+                }
+                // Best effort, per entry: a leftover that cannot be removed (permissions, a busy file) is reported
+                // once and left, it must not stop every writer of every bucket from then on.
+                if let Err(er) = remove_tree(&e.path()) {
+                    let at = d.join(e.file_name());
+                    warn_once(&format!(
+                        "cannot remove the old scratch entry '{}': {}; it is left in place",
+                        at.display(),
+                        er.message()
+                    ));
                 }
             }
         }
@@ -1049,18 +1088,61 @@ impl Buckets {
 
     /// Every bucket; one that cannot be read (a link planted in it) carries a `problem` and the others are listed all the same.
     pub fn list(&self) -> Result<Vec<BucketSummary>> {
-        for j in names_of(&self.swap_dir()).unwrap_or_default() {
-            if let Some(n) = j.strip_suffix(".json").or_else(|| j.strip_suffix(".old")) {
-                if name_ok(n) {
-                    self.recover_for_read(n)?;
-                }
+        let mut out: Vec<BucketSummary> = Vec::new();
+        let problem = |name: &str, message: String| BucketSummary {
+            name: name.to_string(),
+            created: String::new(),
+            files: 0,
+            size: 0,
+            problem: Some(message),
+        };
+        // A swap entry is recovered as a read would; one that cannot be (or whose name is no bucket name) is a problem
+        // of its own, not of the listing.
+        let mut swaps = names_of(&self.swap_dir()).unwrap_or_default();
+        swaps.sort();
+        for j in swaps {
+            let base = j
+                .strip_suffix(".json")
+                .or_else(|| j.strip_suffix(".old"))
+                .unwrap_or("");
+            if base.is_empty() {
+                continue;
+            }
+            if !is_bucket_name(base) {
+                let shown = if j.chars().count() > 80 {
+                    format!("{}...", j.chars().take(77).collect::<String>())
+                } else {
+                    j.clone()
+                };
+                out.push(problem(
+                    &j,
+                    format!(
+                        "the swap entry '{shown}' does not name a bucket: remove it by hand from {}",
+                        self.swap_dir().display()
+                    ),
+                ));
+                continue;
+            }
+            if out.iter().any(|x| x.name == base) {
+                continue;
+            }
+            if let Err(e) = self.recover_for_read(base) {
+                out.push(problem(
+                    base,
+                    format!(
+                        "bucket '{base}' cannot be recovered from an interrupted swap: {}",
+                        e.message()
+                    ),
+                ));
             }
         }
-        let mut out = Vec::new();
         let mut names = names_of(&self.root).unwrap_or_default();
         names.sort();
         for n in names {
-            if n.starts_with('.') || !name_ok(&n) || n.len() > BUCKET_NAME_MAX {
+            if n.starts_with('.') || !is_bucket_name(&n) {
+                continue;
+            }
+            if out.iter().any(|x| x.name == n) {
                 continue;
             }
             let Some(st) = lstat_opt(&self.root.join(&n))? else {
@@ -1090,14 +1172,31 @@ impl Buckets {
                 Err(e) => return Err(e),
             }
         }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     }
 
-    /// Remove a bucket. The caller has already refused what should be refused (files, running servers).
+    /// What is at the bucket's name: a directory, a link (planted: `rm` may remove it), or nothing.
+    pub fn kind_of(&self, name: &str) -> Result<Option<&'static str>> {
+        Ok(lstat_opt(&self.dir_of(name)?)?.map(|st| if is_link(&st) { "link" } else { "dir" }))
+    }
+
+    /// Remove a bucket. The caller has already refused what should be refused (files, running servers). From the
+    /// moment the bucket is out of sight, what goes wrong is a leftover, and the error says the bucket IS removed.
     pub fn remove(&self, name: &str) -> Result<()> {
         self.store.with_lock(|| {
             self.recover_locked(name)?;
-            let dir = self.real_dir(name)?;
+            let dir = self.dir_of(name)?;
+            let Some(st) = lstat_opt(&dir)? else {
+                return Err(plain(E_NOT_FOUND, format!("no such bucket: {name}")));
+            };
+            // A directory, or a link planted where the bucket should be: the link itself is removed, never its target.
+            if !is_link(&st) && !st.is_dir() {
+                return Err(plain(
+                    E_STORE,
+                    format!("bucket '{name}' is not a directory"),
+                ));
+            }
             // First everything that could bring the bucket back: its displaced tree, its journal and its staged
             // trees, durably. A crash from here on leaves the bucket (harmless) or nothing, never an `.old` to be
             // put back.
@@ -1113,13 +1212,50 @@ impl Buckets {
                 fsync_dir(&self.swap_dir())?;
             }
             crash_point("rm-cleaned")?;
-            let gone = self.scratch(&self.tmp_dir())?;
-            fs::rename(&dir, &gone)
-                .map_err(|e| io_err(&format!("cannot remove bucket '{name}'"), e))?; // out of sight at once
-            fsync_dir(&self.root)?;
-            crash_point("rm-displaced")?;
-            remove_file_ok(&self.meta_file(name))?;
-            remove_tree(&gone)?;
+            let mut gone: Option<PathBuf> = None;
+            if is_link(&st) {
+                if fs::remove_file(&dir).is_err() {
+                    fs::remove_dir(&dir)
+                        .map_err(|e| io_err(&format!("cannot remove the link '{name}'"), e))?; // a directory link on Windows
+                }
+            } else {
+                let g = self.scratch(&self.tmp_dir())?;
+                fs::rename(&dir, &g)
+                    .map_err(|e| io_err(&format!("cannot remove bucket '{name}'"), e))?; // out of sight at once
+                gone = Some(g);
+            }
+            let left = |what: String, e: SitefileError| {
+                plain(
+                    E_STORE,
+                    format!("bucket '{name}' IS removed, but {what}: {}", e.message()),
+                )
+            };
+            if let Err(e) = fsync_dir(&self.root).and_then(|()| crash_point("rm-displaced")) {
+                if e.detail == SWAP_CRASH {
+                    return Err(e);
+                }
+                return Err(left("the removal may not be durable yet (the parent directory could not be flushed)".to_string(), e));
+            }
+            remove_file_ok(&self.meta_file(name)).map_err(|e| {
+                left(
+                    format!(
+                        "its metadata file '{}' is left behind (delete it by hand)",
+                        self.meta_file(name).display()
+                    ),
+                    e,
+                )
+            })?;
+            if let Some(g) = gone {
+                remove_tree(&g).map_err(|e| {
+                    left(
+                        format!(
+                            "its files are left in '{}' (delete that directory by hand; a later write sweeps it after an hour)",
+                            g.display()
+                        ),
+                        e,
+                    )
+                })?;
+            }
             Ok(())
         })
     }
@@ -1592,18 +1728,14 @@ impl Buckets {
                 if let Some(parent) = to.parent() {
                     mkdir_all(parent, 0o755).map_err(|e| io_err("cannot stage the tree", e))?;
                 }
-                fs::write(&to, &bytes).map_err(|er| io_err("cannot stage the tree", er))?;
-                crate::platform::set_mode(&to, e.mode)
-                    .map_err(|er| io_err("cannot stage the tree", er))?;
+                write_staged(&to, &bytes, e.mode)?;
             }
             for (p, node) in changing {
                 let to = at(p);
                 if let Some(parent) = to.parent() {
                     mkdir_all(parent, 0o755).map_err(|e| io_err("cannot stage the tree", e))?;
                 }
-                fs::write(&to, &node.bytes[..]).map_err(|e| io_err("cannot stage the tree", e))?;
-                crate::platform::set_mode(&to, node.mode)
-                    .map_err(|e| io_err("cannot stage the tree", e))?;
+                write_staged(&to, &node.bytes[..], node.mode)?;
             }
             fsync_tree(&stage)?;
             fsync_dir(&self.staging_dir())?;

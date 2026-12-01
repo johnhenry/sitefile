@@ -2683,3 +2683,249 @@ fn the_journal_is_private_and_the_staged_tree_is_named_for_its_bucket() {
         .collect();
     assert_eq!(names, [format!("b.{token}")]);
 }
+
+// ---------------------------------------------------------------- round four: one bad entry must not block the store
+
+#[cfg(unix)]
+fn not_root() -> bool {
+    // SAFETY: getuid has no preconditions.
+    unsafe { libc::getuid() != 0 }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_undeletable_scratch_entry_is_warned_about_once_and_does_not_stop_create_or_put() {
+    use std::os::unix::fs::PermissionsExt;
+    if !not_root() {
+        return;
+    }
+    let t = Tmp::new();
+    assert_eq!(run(&t, &["bucket", "create", "one"]).code, 0);
+    let root = t.home().join("buckets");
+    let stuck = [
+        root.join(".tmp/abcdef0123456789"),
+        root.join(".staging/zombie.ffffffffffffffff"),
+    ];
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for d in &stuck {
+        fs::create_dir_all(d).unwrap();
+        fs::write(d.join("x"), "x").unwrap();
+        fs::File::open(d).unwrap().set_modified(old).unwrap();
+        fs::set_permissions(d, fs::Permissions::from_mode(0o500)).unwrap();
+    }
+    let r = run(&t, &["bucket", "create", "two"]);
+    let restore = || {
+        for d in &stuck {
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+        }
+    };
+    let ok = r.code == 0
+        && stuck.iter().all(|d| {
+            r.stderr.contains(&format!(
+                "warning: cannot remove the old scratch entry '{}': ",
+                d.display()
+            ))
+        })
+        && r.stderr
+            .lines()
+            .filter(|l| l.starts_with("warning:"))
+            .count()
+            == 2;
+    let p = run_stdin(&t, &["bucket", "put", "one/f.txt"], "x");
+    restore();
+    assert!(ok, "{} {}", r.code, r.stderr);
+    assert_eq!(p.code, 0, "{}", p.stderr);
+}
+
+#[test]
+fn ls_reports_a_swap_entry_it_cannot_use_as_a_problem_of_that_entry_and_lists_the_rest() {
+    let t = Tmp::new();
+    assert_eq!(run(&t, &["bucket", "create", "good"]).code, 0);
+    let swap = t.home().join("buckets/.swap");
+    fs::create_dir_all(&swap).unwrap();
+    let long = "x".repeat(70);
+    fs::write(swap.join(format!("{long}.json")), "{}").unwrap();
+    fs::write(swap.join(format!("{long}.old")), "").unwrap();
+    let r = run(&t, &["bucket", "ls", "--json"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let list: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    let list = list.as_array().unwrap();
+    assert!(list
+        .iter()
+        .any(|b| b["name"] == "good" && b.get("problem").is_none_or(|p| p.is_null())));
+    let bad: Vec<_> = list
+        .iter()
+        .filter(|b| b.get("problem").is_some_and(|p| !p.is_null()))
+        .collect();
+    assert_eq!(bad.len(), 2, "{}", r.stdout);
+    assert!(bad[0]["problem"]
+        .as_str()
+        .unwrap()
+        .contains("does not name a bucket: remove it by hand from "));
+    assert_eq!(run(&t, &["bucket", "ls"]).code, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn ls_lists_the_others_when_the_recovery_of_one_bucket_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    if !not_root() {
+        return;
+    }
+    let t = Tmp::new();
+    assert_eq!(run(&t, &["bucket", "create", "good"]).code, 0);
+    let root = t.home().join("buckets");
+    fs::create_dir_all(root.join(".swap/a.old")).unwrap();
+    fs::write(root.join(".swap/a.old/f.txt"), "A").unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).unwrap();
+    let r = run(&t, &["bucket", "ls", "--json"]);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    let list: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    let list = list.as_array().unwrap();
+    assert!(list.iter().any(|b| b["name"] == "good"));
+    let a = list.iter().find(|b| b["name"] == "a").expect("a is listed");
+    assert!(a["problem"]
+        .as_str()
+        .unwrap()
+        .starts_with("bucket 'a' cannot be recovered from an interrupted swap: "));
+    assert_eq!(run(&t, &["bucket", "get", "a/f.txt"]).stdout, "A");
+}
+
+#[cfg(unix)]
+#[test]
+fn rm_removes_a_planted_link_never_its_target_so_the_name_is_usable_again() {
+    let t = Tmp::new();
+    assert_eq!(run(&t, &["bucket", "create", "b"]).code, 0);
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "KEEP").unwrap();
+    fs::remove_dir_all(t.home().join("buckets/b")).unwrap();
+    std::os::unix::fs::symlink(&outside, t.home().join("buckets/b")).unwrap();
+    assert_eq!(run(&t, &["bucket", "get", "b/keep.txt"]).code, 1);
+    let r = run(&t, &["bucket", "rm", "b"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert_eq!(
+        r.stdout,
+        "Removed bucket b (a link; what it pointed at was not touched)\n"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "KEEP"
+    );
+    assert_eq!(run(&t, &["bucket", "create", "b"]).code, 0);
+    assert_eq!(fs::read_dir(t.home().join("buckets/b")).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn rm_f_warns_before_it_removes_and_a_late_failure_says_the_bucket_is_removed_and_what_is_left_where(
+) {
+    use std::os::unix::fs::PermissionsExt;
+    if !not_root() {
+        return;
+    }
+    let t = Tmp::new();
+    assert_eq!(run(&t, &["bucket", "create", "b"]).code, 0);
+    put(&t, "b/d/x.txt", "x");
+    let s = run(&t, &["serve", "-d", "--name", "web", "bucket:b"]);
+    assert_eq!(s.code, 0, "{}", s.stderr);
+    let inner = t.home().join("buckets/b/d");
+    fs::set_permissions(&inner, fs::Permissions::from_mode(0o500)).unwrap();
+    let r = run(&t, &["bucket", "rm", "-f", "b"]);
+    let tmp = t.home().join("buckets/.tmp");
+    let left_dirs: Vec<PathBuf> = fs::read_dir(&tmp)
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    for l in &left_dirs {
+        let _ = fs::set_permissions(l.join("d"), fs::Permissions::from_mode(0o700));
+    }
+    assert_eq!(r.code, 1, "{}", r.stderr);
+    let lines: Vec<&str> = r.stderr.lines().collect();
+    assert!(
+        lines[0].starts_with("warning: web (")
+            && lines[0].contains("serves bucket 'b': it keeps its last copy"),
+        "the warning comes first: {}",
+        r.stderr
+    );
+    assert!(
+        lines[1].contains("bucket 'b' IS removed, but its files are left in '")
+            && lines[1].contains("(delete that directory by hand"),
+        "{}",
+        r.stderr
+    );
+    assert!(!t.home().join("buckets/b").exists());
+    assert_eq!(left_dirs.len(), 1);
+    assert_eq!(run(&t, &["bucket", "create", "again"]).code, 0);
+}
+
+static STAGED_MODES: std::sync::Mutex<Vec<(PathBuf, u32)>> = std::sync::Mutex::new(Vec::new());
+fn record_staged_mode(p: &Path) -> bool {
+    let staged = p.to_string_lossy().contains("/.staging/") && p.is_file();
+    if staged {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(m) = fs::metadata(p) {
+                STAGED_MODES
+                    .lock()
+                    .unwrap()
+                    .push((p.to_path_buf(), m.permissions().mode() & 0o777));
+            }
+        }
+    }
+    false
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_file_is_flushed_before_it_gets_its_final_mode() {
+    use sitefile::tree::make_file;
+    use std::os::unix::fs::PermissionsExt;
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tmp::new();
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let b = Buckets::open(&store);
+    b.create("b").unwrap();
+    put(&t, "b/keep.txt", "k");
+    fs::set_permissions(
+        t.home().join("buckets/b/keep.txt"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    STAGED_MODES.lock().unwrap().clear();
+    *sitefile::bucket::FLUSH.lock().unwrap() = Some(record_staged_mode);
+    let r = b.apply(
+        "b",
+        &sitefile::bucket::BucketChange {
+            writes: vec![(
+                "/new.txt".to_string(),
+                make_file(b"n".to_vec(), "test", 0o755),
+            )],
+            delete_others: false,
+        },
+        true,
+        true,
+    );
+    *sitefile::bucket::FLUSH.lock().unwrap() = None;
+    r.unwrap();
+    let modes = STAGED_MODES.lock().unwrap().clone();
+    assert_eq!(modes.len(), 2, "one flush per staged file: {modes:?}");
+    for (p, m) in modes {
+        assert_eq!(
+            m,
+            0o600,
+            "{} was flushed before its final mode",
+            p.display()
+        );
+    }
+    let mode = |n: &str| {
+        fs::metadata(t.home().join("buckets/b").join(n))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("new.txt"), 0o755);
+    assert_eq!(mode("keep.txt"), 0o755);
+}

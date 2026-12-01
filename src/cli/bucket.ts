@@ -106,7 +106,8 @@ const rm: Command = {
       return 0;
     }
     if (v.recursive) usage('-r is for a directory inside a bucket (name/path); a bucket with files needs -f');
-    await buckets.realDir(name);
+    const isLink = (await buckets.kindOf(name)) === 'link'; // a link planted where the bucket should be: rm removes the link only
+    if (!isLink) await buckets.realDir(name);
     const reg = await ServerRegistry.open(store);
     const serving: Array<{ name: string; id: string }> = [];
     for (const s of await reg.all()) {
@@ -118,11 +119,12 @@ const rm: Command = {
         `bucket '${name}' is served by ${serving.map((s) => `${s.name} (${s.id})`).join(', ')}; stop ${serving.length === 1 ? 'it' : 'them'} first ("sitefile server rm ${serving[0]!.name}"), or use -f to remove the bucket anyway`,
       );
     }
-    const files = v.force ? await buckets.stats(name).then((s) => s.files, () => 0) : (await buckets.stats(name)).files;
+    const files = isLink ? 0 : v.force ? await buckets.stats(name).then((s) => s.files, () => 0) : (await buckets.stats(name)).files;
     if (files > 0 && !v.force) throw new SitefileError('E_CONFLICT', `bucket '${name}' holds ${files} file${files === 1 ? '' : 's'}; use -f to remove it and them`);
-    await buckets.remove(name);
+    // Said before the removal: if a late step fails after the bucket is gone, the person has been told what happens to the servers.
     for (const s of serving) process.stderr.write(`warning: ${s.name} (${s.id}) serves bucket '${name}': it keeps its last copy, and cannot be restarted until the bucket exists again\n`);
-    process.stdout.write(`Removed bucket ${name} (${files} file${files === 1 ? '' : 's'})\n`);
+    await buckets.remove(name);
+    process.stdout.write(isLink ? `Removed bucket ${name} (a link; what it pointed at was not touched)\n` : `Removed bucket ${name} (${files} file${files === 1 ? '' : 's'})\n`);
     return 0;
   },
 };

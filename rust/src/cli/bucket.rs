@@ -202,7 +202,11 @@ fn run_rm(v: &Parsed) -> Result<i32> {
             "-r is for a directory inside a bucket (name/path); a bucket with files needs -f",
         );
     }
-    buckets.real_dir(&name)?;
+    // A link planted where the bucket should be: rm removes the link only.
+    let is_link = buckets.kind_of(&name)? == Some("link");
+    if !is_link {
+        buckets.real_dir(&name)?;
+    }
     let reg = ServerRegistry::open(Some(store))?;
     let mut serving: Vec<(String, String)> = Vec::new();
     for s in reg.all()? {
@@ -223,7 +227,9 @@ fn run_rm(v: &Parsed) -> Result<i32> {
             ),
         ));
     }
-    let files = if v.flag("force") {
+    let files = if is_link {
+        0
+    } else if v.flag("force") {
         buckets.stats(&name).map(|s| s.0).unwrap_or(0)
     } else {
         buckets.stats(&name)?.0
@@ -237,14 +243,21 @@ fn run_rm(v: &Parsed) -> Result<i32> {
             ),
         ));
     }
-    buckets.remove(&name)?;
+    // Said before the removal: if a late step fails after the bucket is gone, the person has been told what happens to the servers.
     for (n, i) in &serving {
         err(&format!("warning: {n} ({i}) serves bucket '{name}': it keeps its last copy, and cannot be restarted until the bucket exists again\n"));
     }
-    out(&format!(
-        "Removed bucket {name} ({})\n",
-        plural(files, "file", "files")
-    ));
+    buckets.remove(&name)?;
+    if is_link {
+        out(&format!(
+            "Removed bucket {name} (a link; what it pointed at was not touched)\n"
+        ));
+    } else {
+        out(&format!(
+            "Removed bucket {name} ({})\n",
+            plural(files, "file", "files")
+        ));
+    }
     Ok(0)
 }
 
