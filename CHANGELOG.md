@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Fix: `serve -d` reported a worker that failed at once (for example `port N on 127.0.0.1 is already in use`) as `the server process exited before it was ready`, losing the reason. The worker writes its `error` to its record and then exits; the starter read the record first and asked whether the process had exited second, so it could see the old record and the exit. It now asks about the exit first and reads the record after, in both implementations (`awaitReady` in `src/servers.ts`, `await_ready` in `rust/src/servers.rs`). Regression tests model the interleaving exactly (#331).
+- Fix: `serve -d` reported a worker that failed at once (for example `port N on 127.0.0.1 is already in use`) as `the server process exited before it was ready`, losing the reason. The worker writes its `error` to its record and then exits; the starter read the record first and asked whether the process had exited second, so it could see the old record and the exit. It now asks about the exit first and reads the record after, in both implementations (`awaitReady` in `src/servers.ts`, `await_ready` in `rust/src/servers.rs`). Regression tests model the interleaving exactly (#331, PR #348).
 
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 
