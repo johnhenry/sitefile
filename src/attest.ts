@@ -4,7 +4,7 @@ import { sha256 } from './digest.js';
 import { SitefileError } from './errors.js';
 import { recipePath } from './recipe.js';
 import type { BuildResult, Pins } from './executor.js';
-import { canonicalJson, MEDIA } from './oci.js';
+import { canonicalJson, MEDIA, parsePlatforms } from './oci.js';
 import type { Tree } from './tree.js';
 import { SITEFILE_VERSION } from './version.js';
 
@@ -94,6 +94,8 @@ export interface BuildFacts {
 export interface AttestSubject {
   readonly digest: string;
   readonly size: number;
+  /** The subject's media type: an image manifest (default) or, for a multi-platform image, an image index. */
+  readonly mediaType?: string | undefined;
   /** The site's files (rooted at `/`) and where they sit in the image. */
   readonly files: Tree;
   readonly root: string;
@@ -144,7 +146,8 @@ export async function buildFacts(
     sitefileDigest: sha256(bytes),
     args,
     redactedArgs,
-    platform: options.platform ?? 'linux/amd64',
+    // A list is recorded sorted and without repeats, as the image index lists it.
+    platform: options.platform === undefined ? 'linux/amd64' : parsePlatforms(options.platform).join(','),
     imports,
     base: result.base ? { name: result.base.name, digest: result.base.manifestDigest } : undefined,
     images: result.images?.map((i) => ({ line: i.line, name: i.name, digest: i.digest, ...(i.import !== undefined ? { import: i.import } : {}) })),
@@ -216,7 +219,7 @@ export function sbomPredicate(subject: AttestSubject, facts: BuildFacts, epoch: 
 const enc = new TextEncoder();
 
 /** Wrap a predicate in an in-toto statement about `subject` and an OCI artifact manifest. */
-export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'size'>, predicateType: string, predicate: unknown): Referrer {
+export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'size' | 'mediaType'>, predicateType: string, predicate: unknown): Referrer {
   const statement = enc.encode(
     canonicalJson({ _type: ATTEST.statement, subject: [{ name: '_', digest: { sha256: hex(subject.digest) } }], predicateType, predicate }),
   );
@@ -229,7 +232,7 @@ export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'siz
       artifactType: ATTEST.inToto,
       config: { mediaType: ATTEST.emptyConfig, digest: EMPTY_DIGEST, size: EMPTY_JSON.byteLength },
       layers: [{ mediaType: ATTEST.inToto, digest: layerDigest, size: statement.byteLength, annotations }],
-      subject: { mediaType: MEDIA.manifest, digest: subject.digest, size: subject.size },
+      subject: { mediaType: subject.mediaType ?? MEDIA.manifest, digest: subject.digest, size: subject.size },
       annotations,
     }),
   );
