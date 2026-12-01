@@ -1,0 +1,6 @@
+# A base that exists for one platform only cannot be built for another: the same error in both implementations.
+FROM scratch
+COPY <<HTML /index.html
+<h1>hello</h1>
+HTML
+EXPORT / AS oci BASE ${REGISTRY}/conf/base:1 AT /srv/www

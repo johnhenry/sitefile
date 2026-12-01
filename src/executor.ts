@@ -37,8 +37,8 @@ import { sourceDateEpoch } from './archive-writers.js';
 import { encodeTree, isArchiveFormat } from './export-formats.js';
 import { effectiveRecipeNames, isDefaultRecipeNames, isFileSync, recipeNotFound, recipePath } from './recipe.js';
 import { buildFacts, makeAttestations, type AttestRequest, type Referrer } from './attest.js';
-import { ANN, buildOciImage, imageMeta, layoutTree, ociArchive, parseConfig, type BaseImage, type OciImage } from './oci.js';
-import { baseRef as parseBaseRef, readLayerBlobs, resolveBase, resolveFromImage, type FromImage } from './base-image.js';
+import { ANN, MEDIA, buildOciImage, buildOciIndex, imageMeta, layoutTree, layoutTreeIndex, ociArchive, ociIndexArchive, parseConfig, parsePlatforms, type BaseImage, type OciImage } from './oci.js';
+import { baseRef as parseBaseRef, readBaseBlobs, readLayerBlobs, resolveBase, resolveFromImage, type FromImage } from './base-image.js';
 import type { Credentials } from './registry-auth.js';
 import type { RegistryOptions } from './registry.js';
 import { Store } from './store.js';
@@ -180,6 +180,8 @@ export interface BuildResult {
   readonly lockfileWritten: boolean;
   /** The resolved BASE image (EXPORT ... AS oci BASE <image> or --base), whose blobs are in the store. */
   readonly base?: BaseImage;
+  /** With two or more `--platform`s: each platform's resolved BASE (`base` is the first platform's). */
+  readonly bases?: ReadonlyMap<string, BaseImage>;
   /** The `FROM image` stage bases this build read, in stage order (name and image digest). */
   readonly images?: readonly FromImageUse[];
   /** Allow-listed tools this build resolved. */
@@ -430,7 +432,8 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
     imageStore ??= options.store ?? (await Store.open());
     const r = await resolveFromImage(b.ref, b.at, b.local, {
       store: imageStore,
-      platform: options.platform,
+      // Only the files are read, the same for every platform: a list narrows an index to its first platform.
+      platform: parsePlatforms(options.platform)[0] ?? options.platform,
       lock,
       frozen: !!options.frozenLockfile,
       update: !!options.updateLock,
@@ -587,21 +590,35 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
   // BASE: the image to build on. Resolved after the files so a failing build never pulls anything; its
   // lockfile entry is saved together with the imports'.
   const baseSpan = baseRef ? begin(prof, `BASE ${baseRef}`, 'import') : undefined;
-  const base = baseRef
-    ? await resolveBase(baseRef, {
-        store: options.store ?? (await Store.open()),
-        platform: options.platform,
-        lock,
-        frozen: !!options.frozenLockfile,
-        update: !!options.updateLock,
-        vendor,
-        registry: {
-          ...options.registry,
-          allowPrivateNetwork: options.registry?.allowPrivateNetwork ?? policy.allowPrivateNetwork, network: options.registry?.network ?? policy.network,
-        },
-        warn,
-      })
-    : undefined;
+  const resolveFor = async (platform: string | undefined): Promise<BaseImage> =>
+    resolveBase(baseRef!, {
+      store: options.store ?? (await Store.open()),
+      platform,
+      lock,
+      frozen: !!options.frozenLockfile,
+      update: !!options.updateLock,
+      vendor,
+      registry: {
+        ...options.registry,
+        allowPrivateNetwork: options.registry?.allowPrivateNetwork ?? policy.allowPrivateNetwork, network: options.registry?.network ?? policy.network,
+      },
+      warn,
+    });
+  // Several platforms (`--platform a,b`): the BASE is resolved for each, one after the other (the tag is
+  // resolved and recorded once), and each platform's manifest builds on its own.
+  let base: BaseImage | undefined;
+  let bases: Map<string, BaseImage> | undefined;
+  if (baseRef) {
+    // The flag is checked only here, where a BASE needs it (a directory export with no BASE ignores it, as it always did).
+    const basePlatforms = parsePlatforms(options.platform);
+    if (basePlatforms.length > 1) {
+      bases = new Map();
+      for (const platform of basePlatforms) bases.set(platform, await resolveFor(platform));
+      base = bases.get(basePlatforms[0]!);
+    } else {
+      base = await resolveFor(options.platform);
+    }
+  }
   baseSpan?.end();
 
   const lockfileWritten = lock && !options.frozenLockfile ? await lock.save() : false;
@@ -616,6 +633,7 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
     tools,
     transformStats: stats,
     ...(base ? { base } : {}),
+    ...(bases ? { bases } : {}),
     ...(images.length ? { images } : {}),
     ...(steps ? { steps } : {}),
     ...(pins ? { pins } : {}),
@@ -768,15 +786,31 @@ async function exportBuild(
   const exportState = options.memo?.exportState;
   if (format !== 'directory') exportState?.clear();
   if (format === 'oci') {
-    const img = buildOciImage(result.output, {
+    const ociOptions = {
       root: options.ociRoot ?? result.plan.exportRoot,
       compression: options.ociCompression ?? sitefileCompression(result.plan, 'oci'),
       ...(options.ociLayers !== undefined ? { layers: options.ociLayers } : {}),
       platform: options.platform,
       epoch: sourceDateEpoch(),
       base: result.base,
+      ...(result.bases ? { bases: result.bases } : {}),
       ...(await imageMeta(options.contextDir, { git: !!options.gitLabels, ...(options.imageLabels ? { labels: options.imageLabels } : {}) })),
-    });
+    };
+    // Two or more platforms: one image index over a manifest per platform, the site layers shared.
+    if (parsePlatforms(options.platform).length > 1) {
+      const idx = buildOciIndex(result.output, ociOptions);
+      const baseBlobs = result.base ? await readBaseBlobs(options.store ?? (await Store.open()), idx.images.map((i) => i.image.baseLayers)) : undefined;
+      const first = idx.images[0]!.image;
+      const referrers = options.attest ? await imageAttestations(result, { manifestDigest: idx.indexDigest, manifestBytes: idx.indexBytes, configBytes: first.configBytes, root: first.root, mediaType: MEDIA.index }, options, options.attest) : [];
+      if (options.outDir.toLowerCase().endsWith('.tar')) {
+        const data = ociIndexArchive(idx, options.ociRefName, sourceDateEpoch(), baseBlobs, referrers);
+        const written = await exportFile(data, options.outDir, exportOptions);
+        return { ...result, format, outDir: written.outFile, bytes: written.bytes, fileDigest: sha256(data), manifestDigest: idx.indexDigest };
+      }
+      const written = await exportDirectory(layoutTreeIndex(idx, options.ociRefName, baseBlobs, referrers), options.outDir, exportOptions);
+      return { ...result, format, outDir: written.outDir, manifestDigest: idx.indexDigest };
+    }
+    const img = buildOciImage(result.output, ociOptions);
     // An image built on a BASE carries the base's layers: copy them in so the export is self-contained.
     const baseBlobs = result.base ? await readLayerBlobs(options.store ?? (await Store.open()), img.baseLayers) : undefined;
     const referrers = options.attest ? await imageAttestations(result, img, options, options.attest) : [];
@@ -830,14 +864,14 @@ export function sitefileCompression(plan: Pick<Plan, 'exportFormat' | 'exportCom
  */
 export async function imageAttestations(
   result: BuildResult,
-  img: Pick<OciImage, 'manifestDigest' | 'manifestBytes' | 'configBytes' | 'root'>,
+  img: Pick<OciImage, 'manifestDigest' | 'manifestBytes' | 'configBytes' | 'root'> & { readonly mediaType?: string },
   options: Pick<BuildOptions, 'contextDir' | 'sitefile' | 'label' | 'buildArgs' | 'platform'>,
   request: AttestRequest,
 ): Promise<Referrer[]> {
   if (!request.provenance && !request.sbom) return [];
   const facts = await buildFacts(result, options);
   const title = parseConfig(img.configBytes).labels[ANN.title];
-  return makeAttestations({ digest: img.manifestDigest, size: img.manifestBytes.byteLength, files: result.output, root: img.root, title }, facts, request, sourceDateEpoch());
+  return makeAttestations({ digest: img.manifestDigest, size: img.manifestBytes.byteLength, ...(img.mediaType !== undefined ? { mediaType: img.mediaType } : {}), files: result.output, root: img.root, title }, facts, request, sourceDateEpoch());
 }
 
 // ---------------------------------------------------------------- imports

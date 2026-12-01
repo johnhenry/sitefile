@@ -167,3 +167,10 @@ export async function readLayerBlobs(store: Store, layers: readonly Descriptor[]
   for (const l of layers) if (!out.has(l.digest)) out.set(l.digest, await store.readBlob(l.digest, l.size));
   return out;
 }
+
+/** {@link readLayerBlobs} for the base layers of several platforms (layers they share are read once). */
+export async function readBaseBlobs(store: Store, layers: ReadonlyArray<readonly Descriptor[]>): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>();
+  for (const l of layers) for (const [d, b] of await readLayerBlobs(store, l)) out.set(d, b);
+  return out;
+}

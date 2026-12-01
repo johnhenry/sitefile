@@ -750,6 +750,53 @@ mod tests {
     }
 
     #[test]
+    fn store_no_blob_a_live_index_image_needs_is_evicted() {
+        let d = TmpDir::new("limit-idx");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let both = OciOptions {
+            platform: Some("linux/amd64,linux/arm64".into()),
+            ..Default::default()
+        };
+        let site = mk(&[("/index.html", "shared layer")]);
+        let live = store.add_image(&site, &both).unwrap();
+        store
+            .tag(&live.id, &parse_local_ref("site:1").unwrap())
+            .unwrap();
+        let blobs_dir = home.join("blobs/sha256");
+        let names = || {
+            let mut v: Vec<String> = fs::read_dir(&blobs_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let live_blobs = names();
+        assert_eq!(live_blobs.len(), 1 + 2 + 2 + 1);
+        // an untagged single-platform image sharing the layer, and an untagged index image of other files
+        let solo_options = OciOptions {
+            labels: [("v".to_string(), "1".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        store.add_image(&site, &solo_options).unwrap();
+        store
+            .add_image(&mk(&[("/index.html", "other")]), &both)
+            .unwrap();
+        let r = enforce_cache_limit_at(home, 1, later()).unwrap();
+        assert!(r.items >= 2, "both untagged images are evicted");
+        let ids: Vec<String> = store.list().unwrap().into_iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![live.id.clone()]);
+        assert_eq!(
+            names(),
+            live_blobs,
+            "exactly the live index image blobs remain"
+        );
+        assert_eq!(store.load_tree(&live.id).unwrap().len(), 1);
+        assert_eq!(store.details(&live.id).unwrap().platforms.len(), 2);
+    }
+
+    #[test]
     fn an_unreadable_store_is_an_error_not_a_panic() {
         let d = TmpDir::new("limit-bad");
         let home = d.path();

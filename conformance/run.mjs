@@ -135,6 +135,15 @@ function cases() {
     ex('blog', { suffix: ':oci-bytes', out: 'site.oci.tar', compare: 'bytes' }),
     ex('blog', { suffix: ':oci-layers-bytes', out: 'site.oci.tar', args: ['--oci-layers', '8'], compare: 'bytes' }),
     ex('blog', { suffix: ':oci-layers-id', out: 'site.oci.tar', args: ['--oci-layers', '3', '--oci-compression', 'none'], compare: 'oci' }),
+    // Several platforms (issue #342): one image index over a manifest per platform, the site layers shared. The bytes
+    // (index, manifests, configs, layers) are compared, and the same with the layers split and uncompressed.
+    ex('blog', { suffix: ':oci-platforms-bytes', out: 'site.oci.tar', args: ['--platform', 'linux/amd64,linux/arm64'], compare: 'bytes' }),
+    ex('blog', { suffix: ':oci-platforms-order-bytes', out: 'site.oci.tar', args: ['--platform', 'linux/arm64,linux/amd64,linux/arm64'], compare: 'bytes' }),
+    ex('blog', { suffix: ':oci-platforms-id', out: 'site.oci.tar', args: ['--platform', 'linux/amd64,linux/arm64,linux/riscv64', '--oci-layers', '3', '--oci-compression', 'none'], compare: 'oci' }),
+    ex('blog', { suffix: ':oci-platforms-attest-id', out: 'site.oci.tar', args: ['--platform', 'linux/amd64,linux/arm64', '--sbom', '--provenance'], compare: 'oci' }),
+    ex('blog', { suffix: ':oci-platforms-layout', out: 'site-oci', args: ['--format', 'oci', '--platform', 'linux/amd64,linux/arm64', '--oci-root', '/usr/share/nginx/html'], compare: 'tree' }),
+    // A list that names one platform is that platform: the image it always was.
+    ex('blog', { suffix: ':oci-platforms-one-bytes', out: 'site.oci.tar', args: ['--platform', 'linux/amd64,linux/amd64'], compare: 'bytes' }),
     ex('blog', { suffix: ':oci-uncompressed-bytes', out: 'site.oci.tar', args: ['--oci-compression', 'none'], compare: 'bytes' }),
     ex('blog', { suffix: ':wbn', out: 'site.wbn', args: ['--base-url', 'https://blog.example/'], compare: 'bytes' }),
     ex('blog', { suffix: ':wbn-gzip', out: 'site.wbn.gz', args: ['--base-url', 'https://blog.example/'], compare: 'bytes' }),
@@ -217,10 +226,20 @@ async function outputOf(kind, outPath) {
     const text = (p) => new TextDecoder().decode(tree.get(p).bytes);
     const blob = (d) => `/blobs/sha256/${d.slice(7)}`;
     const index = JSON.parse(text('/index.json'));
-    const manifest = JSON.parse(text(blob(index.manifests[0].digest)));
+    let root = JSON.parse(text(blob(index.manifests[0].digest)));
     const refName = index.manifests[0].annotations?.['org.opencontainers.image.ref.name'] ?? '';
     const referrers = index.manifests.slice(1).map((m) => ` + ${m.artifactType ?? m.mediaType} ${m.digest}`).join('');
-    return { digest: `id ${index.manifests[0].digest} config ${manifest.config.digest} ${manifest.layers.length} layer(s) ${refName}${referrers}`, files: tree.size };
+    // A multi-platform image: the root is an image index; compare each platform's manifest, config and layer count.
+    let platforms = '';
+    if (index.manifests[0].mediaType === 'application/vnd.oci.image.index.v1+json') {
+      const parts = root.manifests.map((m) => {
+        const mf = JSON.parse(text(blob(m.digest)));
+        return ` [${m.platform.os}/${m.platform.architecture} ${m.digest} config ${mf.config.digest} ${mf.layers.length} layer(s)]`;
+      });
+      platforms = ` index${parts.join('')}`;
+      root = JSON.parse(text(blob(root.manifests[0].digest)));
+    }
+    return { digest: `id ${index.manifests[0].digest} config ${root.config.digest} ${root.layers.length} layer(s) ${refName}${platforms}${referrers}`, files: tree.size };
   }
   return { digest: tree.digest(), files: tree.size };
 }

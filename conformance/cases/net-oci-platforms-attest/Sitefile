@@ -1,0 +1,7 @@
+# --provenance and --sbom on an image for two platforms built on a multi-platform base: the attestations
+# record the base of each platform (base:linux/amd64, base:linux/arm64), not only the first.
+FROM scratch
+RENDER --escape=html <<HTML TO /index.html
+<h1>attested on two platforms</h1>
+HTML
+EXPORT / AS oci BASE ${REGISTRY}/conf/multibase:1 AT /srv/www

@@ -39,7 +39,7 @@ const images: Command = {
     if (v.json) {
       const out = rows.map(({ im, tag }) => {
         const [repository, t] = tag ? split(tag) : [null, null];
-        return { repository, tag: t, id: im.id, created: im.created, files: im.files, size: im.size };
+        return { repository, tag: t, id: im.id, created: im.created, files: im.files, size: im.size, ...(im.platforms.length > 1 ? { platforms: im.platforms } : {}) };
       });
       process.stdout.write(JSON.stringify(out, null, 2) + '\n');
       return 0;
@@ -49,10 +49,12 @@ const images: Command = {
       for (const { im } of rows) if (!seen.has(im.id)) (seen.add(im.id), process.stdout.write(`${shortId(im.id)}\n`));
       return 0;
     }
-    const head = ['REPOSITORY', 'TAG', 'IMAGE ID', ...(v.digests ? ['DIGEST'] : []), 'CREATED', 'FILES', 'SIZE'];
+    // A PLATFORMS column shows only when the store holds a multi-platform image: one row, the platforms listed.
+    const multi = list.some((im) => im.platforms.length > 1);
+    const head = ['REPOSITORY', 'TAG', 'IMAGE ID', ...(v.digests ? ['DIGEST'] : []), ...(multi ? ['PLATFORMS'] : []), 'CREATED', 'FILES', 'SIZE'];
     const body = rows.map(({ im, tag }) => {
       const [repo, t] = tag ? split(tag) : ['<none>', '<none>'];
-      return [repo, t, shortId(im.id), ...(v.digests ? [im.id] : []), relativeTime(im.created), String(im.files), humanSize(im.size)];
+      return [repo, t, shortId(im.id), ...(v.digests ? [im.id] : []), ...(multi ? [im.platforms.join(',')] : []), relativeTime(im.created), String(im.files), humanSize(im.size)];
     });
     process.stdout.write(table([head, ...body]));
     return 0;
@@ -63,7 +65,7 @@ const inspect: Command = {
   name: 'image inspect',
   summary: 'show an image manifest',
   usage: 'image inspect <ref|id> [--json]',
-  description: 'Show an image: its ID, tags, creation time, build metadata (ARG names only) and files.',
+  description: 'Show an image: its ID, tags, creation time, build metadata (ARG names only) and files. A multi-platform image (an image index) lists its platforms and shows the first one\'s manifest, config and layers.',
   flags: ['--json   machine-readable output'],
   options: { json: { type: 'boolean' } },
   async run(v, pos) {
@@ -81,6 +83,7 @@ const inspect: Command = {
         created: d.created,
         os: d.config.os,
         architecture: d.config.architecture,
+        ...(d.platforms.length > 1 ? { platforms: d.platforms } : {}),
         root: d.root,
         size: d.size,
         labels: d.config.labels,
@@ -97,7 +100,7 @@ const inspect: Command = {
       `ID:          ${id}`,
       `Tags:        ${d.tags.join(', ') || '<none>'}`,
       `Stored:      ${d.created} (${relativeTime(d.created)})`,
-      `Platform:    ${d.config.os}/${d.config.architecture}`,
+      d.platforms.length > 1 ? `Platforms:   ${d.platforms.join(', ')} (an image index; the layers below are the first platform's)` : `Platform:    ${d.config.os}/${d.config.architecture}`,
       `Root:        ${d.root}`,
       `Layer:       ${layer?.digest ?? '-'} (${humanSize(d.layerSize)} ${d.manifest.layers[siteLayerIndex(d.manifest, d.config)]?.mediaType === MEDIA.layerTar ? 'tar' : 'gzip'})`,
       `Diff ID:     ${d.config.diffIds[0] ?? '-'}`,

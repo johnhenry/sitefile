@@ -4,7 +4,7 @@ import { sha256 } from './digest.js';
 import { SitefileError } from './errors.js';
 import { recipePath } from './recipe.js';
 import type { BuildResult, Pins } from './executor.js';
-import { canonicalJson, MEDIA } from './oci.js';
+import { canonicalJson, MEDIA, parsePlatforms } from './oci.js';
 import type { Tree } from './tree.js';
 import { SITEFILE_VERSION } from './version.js';
 
@@ -81,6 +81,8 @@ export interface BuildFacts {
   /** Imports in declaration order with the digest the build used (Sitefile.lock's for remote ones). */
   readonly imports: ReadonlyArray<{ readonly name: string; readonly uri: string; readonly resolved?: string | undefined; readonly digest: string; readonly gitCommit?: string | undefined }>;
   readonly base?: { readonly name: string; readonly digest: string } | undefined;
+  /** With two or more platforms: each platform's BASE (name and manifest digest), in platform order. `base` is the first one's. */
+  readonly bases?: ReadonlyArray<{ readonly platform: string; readonly name: string; readonly digest: string }> | undefined;
   /** `FROM image` stage bases, in stage order (FROM line, image name, image digest). */
   /** `import`: the qualified name of the imported Sitefile (IMPORT … AS sitefile) whose stage it is. */
   readonly images?: ReadonlyArray<{ readonly line: number; readonly name: string; readonly digest: string; readonly import?: string | undefined }> | undefined;
@@ -94,6 +96,8 @@ export interface BuildFacts {
 export interface AttestSubject {
   readonly digest: string;
   readonly size: number;
+  /** The subject's media type: an image manifest (default) or, for a multi-platform image, an image index. */
+  readonly mediaType?: string | undefined;
   /** The site's files (rooted at `/`) and where they sit in the image. */
   readonly files: Tree;
   readonly root: string;
@@ -118,7 +122,7 @@ export function sitefilePathOf(contextDir: string, sitefile: string | undefined,
 
 /** Collect the facts for a finished build. Reads the Sitefile again to digest it. */
 export async function buildFacts(
-  result: Pick<BuildResult, 'resources' | 'base' | 'pins' | 'images'>,
+  result: Pick<BuildResult, 'resources' | 'base' | 'bases' | 'pins' | 'images'>,
   options: { readonly contextDir: string; readonly sitefile?: string | undefined; readonly recipeNames?: readonly string[] | undefined; readonly label?: string | undefined; readonly buildArgs?: Readonly<Record<string, string>> | undefined; readonly platform?: string | undefined },
 ): Promise<BuildFacts> {
   const file = sitefilePathOf(options.contextDir, options.sitefile, options.recipeNames);
@@ -144,9 +148,11 @@ export async function buildFacts(
     sitefileDigest: sha256(bytes),
     args,
     redactedArgs,
-    platform: options.platform ?? 'linux/amd64',
+    // A list is recorded sorted and without repeats, as the image index lists it.
+    platform: options.platform === undefined ? 'linux/amd64' : parsePlatforms(options.platform).join(','),
     imports,
     base: result.base ? { name: result.base.name, digest: result.base.manifestDigest } : undefined,
+    ...(result.bases && result.bases.size > 1 ? { bases: [...result.bases].map(([platform, b]) => ({ platform, name: b.name, digest: b.manifestDigest })) } : {}),
     images: result.images?.map((i) => ({ line: i.line, name: i.name, digest: i.digest, ...(i.import !== undefined ? { import: i.import } : {}) })),
     pins: result.pins,
     label: options.label ?? (path.relative(process.cwd(), file) || path.basename(file)),
@@ -178,8 +184,9 @@ export function provenancePredicate(facts: BuildFacts, epoch: number | undefined
     const pin = i.import === undefined ? facts.pins?.images?.[i.line] : undefined;
     deps.push({ name: i.import === undefined ? `from:${i.line}` : `from:${i.import}:${i.line}`, uri: i.name, digest: { sha256: hex(i.digest) }, ...(pin ? { annotations: { 'dev.sitefile.pin': pin } } : {}) });
   }
-  if (facts.base) {
-    deps.push({ name: 'base', uri: facts.base.name, digest: { sha256: hex(facts.base.digest) }, ...(facts.pins?.base ? { annotations: { 'dev.sitefile.pin': facts.pins.base } } : {}) });
+  // One BASE per platform when there are several (`base:<os>/<arch>`); a single-platform build keeps its one `base`.
+  for (const b of facts.bases ?? (facts.base ? [{ platform: undefined, ...facts.base }] : [])) {
+    deps.push({ name: b.platform === undefined ? 'base' : `base:${b.platform}`, uri: b.name, digest: { sha256: hex(b.digest) }, ...(facts.pins?.base ? { annotations: { 'dev.sitefile.pin': facts.pins.base } } : {}) });
   }
   const runDetails: Record<string, unknown> = { builder: { id: ATTEST.builderId, version: { sitefile: SITEFILE_VERSION } } };
   if (epoch !== undefined) runDetails.metadata = { startedOn: isoOf(epoch), finishedOn: isoOf(epoch) };
@@ -194,7 +201,9 @@ export function sbomPredicate(subject: AttestSubject, facts: BuildFacts, epoch: 
   };
   if (epoch !== undefined) metadata.timestamp = isoOf(epoch);
   const components: Array<Record<string, unknown>> = [];
-  if (facts.base) components.push({ type: 'container', 'bom-ref': 'base', name: facts.base.name, version: facts.base.digest });
+  for (const b of facts.bases ?? (facts.base ? [{ platform: undefined, ...facts.base }] : [])) {
+    components.push({ type: 'container', 'bom-ref': b.platform === undefined ? 'base' : `base:${b.platform}`, name: b.name, version: b.digest });
+  }
   const prefix = `${facts.label}:`;
   for (const [p, n] of subject.files.entries()) {
     const name = subject.root === '/' ? p : subject.root + p;
@@ -216,7 +225,7 @@ export function sbomPredicate(subject: AttestSubject, facts: BuildFacts, epoch: 
 const enc = new TextEncoder();
 
 /** Wrap a predicate in an in-toto statement about `subject` and an OCI artifact manifest. */
-export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'size'>, predicateType: string, predicate: unknown): Referrer {
+export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'size' | 'mediaType'>, predicateType: string, predicate: unknown): Referrer {
   const statement = enc.encode(
     canonicalJson({ _type: ATTEST.statement, subject: [{ name: '_', digest: { sha256: hex(subject.digest) } }], predicateType, predicate }),
   );
@@ -229,7 +238,7 @@ export function attestationReferrer(subject: Pick<AttestSubject, 'digest' | 'siz
       artifactType: ATTEST.inToto,
       config: { mediaType: ATTEST.emptyConfig, digest: EMPTY_DIGEST, size: EMPTY_JSON.byteLength },
       layers: [{ mediaType: ATTEST.inToto, digest: layerDigest, size: statement.byteLength, annotations }],
-      subject: { mediaType: MEDIA.manifest, digest: subject.digest, size: subject.size },
+      subject: { mediaType: subject.mediaType ?? MEDIA.manifest, digest: subject.digest, size: subject.size },
       annotations,
     }),
   );

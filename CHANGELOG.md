@@ -43,6 +43,31 @@
   `serve --respond-stdin` is refused with `-d`, `--watch`, `-p`, TLS and auth flags; `--throttle` streams a large file in
   slices instead of reading it whole. Over a port the bytes are unchanged. docs/CLI.md, "The site handler".
 
+- **Multi-platform images** (johnhenry/sitefile#342): `--platform` takes a list (`--platform linux/amd64,linux/arm64`).
+  With two or more platforms the build writes one OCI image index over one manifest per platform. The site layer is one
+  blob shared by every manifest; with `BASE` each platform's manifest uses that platform's base layers (the base is
+  resolved per platform; `Sitefile.lock` records its tag once). The index lists the platforms sorted by `os/arch`, so the
+  order given never changes the image, and both implementations write the same index bytes. The image ID is the index
+  digest; `-t`, `images` (one row, a `PLATFORMS` column that appears only when such an image is stored),
+  `image inspect`, `save --format oci` / `build -o x.oci.tar` (the index, every manifest, the layers once), `serve`,
+  `rmi`, `image prune` and the cache size limit treat it as one image, `push` sends the index (each manifest by digest,
+  shared and base layers once or mounted), and `--provenance` / `--sbom` attest the index (the provenance and the SBOM
+  record each platform's base, as `base:linux/amd64`, `base:linux/arm64`, ...; a single-platform build keeps its one
+  `base` entry, byte for byte). `pull --platform` narrows an
+  index as before. A build with no `--platform`, one platform, or a list naming one platform produces exactly the bytes
+  and image ID it did. Both implementations, with conformance cases `example/blog:oci-platforms-*`, `net-oci-platforms`, `net-oci-platforms-single` and
+  `err-platform-list`. docs/CLI.md, "Multi-platform images". Not done: running the result on real amd64 and arm64
+  engines needs a container engine (CI's `engine:` tests); the index is checked against the image-spec structure and
+  pushed to and pulled from the in-process test registry. **Open decision, not changed**: for a files-only image with no
+  `--platform`, dropping the amd64 claim (or writing an index over the common pair) would change every existing image
+  ID, so the default stays `linux/amd64`. `--platform` is still checked only where an image, a `BASE` or an
+  attestation needs it: `sitefile build -o dist/ --platform bogus` on a directory export builds as before.
+  **Downgrade hazard**: the store has no format version that an older sitefile checks (`oci-layout` is only created,
+  never read), so an older sitefile that runs `tag`, `rmi` or `build -t` on a store holding a multi-platform image
+  rewrites that entry as a plain image. A newer sitefile then refuses the image with an `E_STORE` that says what
+  happened; rebuild it (`build -t <name> --platform ...`) or pull it again. Do not share one `SITEFILE_HOME` between
+  versions.
+
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 
 - Tests: the Brotli parity check accepts node:zlib Brotli 1.2.1, which newer Node 26 releases bundle: it writes the same bytes as the vendored 1.2.0 (pinned digests and a 130-file corpus). The bytes are checked first, and an unverified version still fails (#335, #336).

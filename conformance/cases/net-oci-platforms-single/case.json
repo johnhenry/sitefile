@@ -1,0 +1,6 @@
+{
+  "network": true,
+  "steps": [
+    ["build", "${CTX}", "-o", "${OUT}/site.oci.tar", "--platform", "linux/amd64,linux/arm64", "--allow-private-network", "--no-lockfile"]
+  ]
+}

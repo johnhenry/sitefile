@@ -3,7 +3,7 @@ import type { AttestRequest } from '../attest.js';
 import { SitefileError } from '../errors.js';
 import { imageAttestations, sitefileCompression, type BuildOptions, type BuildResult } from '../executor.js';
 import type { OciCompression } from '../language/ast.js';
-import { imageMeta } from '../oci.js';
+import { imageMeta, MEDIA } from '../oci.js';
 import { parseLocalRef } from '../ref.js';
 import { shortId, Store } from '../store.js';
 
@@ -44,12 +44,14 @@ export async function storeBuildAsImage(
     platform: info.platform,
     epoch: sourceDateEpoch(),
     base: result.base,
+    ...(result.bases ? { bases: result.bases } : {}),
     ...(await imageMeta(info.contextDir, { git: !!info.gitLabels, ...(info.labels ? { labels: info.labels } : {}) })),
   });
   if (info.attest && (info.attest.provenance || info.attest.sbom)) {
     const manifestBytes = await store.readBlob(id);
     const d = await store.details(id);
-    const img = { manifestDigest: id, manifestBytes, configBytes: await store.readBlob(d.manifest.config.digest), root: d.root };
+    // A multi-platform image is attested as the index (its image ID); the config is the first platform's.
+    const img = { manifestDigest: id, manifestBytes, configBytes: await store.readBlob(d.manifest.config.digest), root: d.root, ...(d.platforms.length > 1 ? { mediaType: MEDIA.index } : {}) };
     const opts = { contextDir: info.contextDir, ...info.build, ...(info.platform !== undefined ? { platform: info.platform } : {}) };
     await store.putReferrers(id, await imageAttestations(result, img, opts, info.attest));
   }

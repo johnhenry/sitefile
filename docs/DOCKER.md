@@ -49,7 +49,8 @@ This replaces the usual "install Node, run npm build" stage. That way the final 
 
 A files-only image is labelled `linux/amd64` by default (it's metadata only: the files are the same on every
 platform). If you build the Dockerfile for arm64, label the image to match with `sitefile build --platform
-linux/arm64`, or Docker warns about the mismatch.
+linux/arm64`, or Docker warns about the mismatch. To cover both with one tag, pass a list:
+`sitefile build --platform linux/amd64,linux/arm64` writes one image index over a manifest per platform.
 
 ## 3. What it adds that a Dockerfile can't
 
@@ -78,9 +79,11 @@ linux/arm64`, or Docker warns about the mismatch.
     index.
   - sitefile doesn't sign anything. Sign the image and its attestations with cosign or notation, as you would any other
     image.
-- **Platforms.** An image is built for one platform (`--platform`, default `linux/amd64`). The site layer is the same
-  bytes for every platform, so a registry stores it once; only the base image differs by platform. For a multi-platform
-  tag, build once per platform.
+- **Platforms.** An image is built for one platform by default (`--platform`, default `linux/amd64`). A list
+  (`--platform linux/amd64,linux/arm64`) writes one image index with a manifest per platform: the site layer is the
+  same blob in all of them, so a registry stores it once, and with a `BASE` each manifest uses that platform's base
+  layers. One `push` sends the index (see [CLI.md](CLI.md#multi-platform-images)). Which engines then run it natively is
+  the engine's call on the index; the index structure is checked here, not an engine's behaviour.
 
 ## 5. Where Docker stays the right tool
 

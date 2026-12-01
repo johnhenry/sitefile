@@ -1,0 +1,1 @@
+{ "out": "site.oci.tar", "args": ["--platform", "linux/amd64,"] }

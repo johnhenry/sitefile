@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { ATTEST, referrersTag, type Referrer, type ReferrerDescriptor } from './attest.js';
 import { isSitefileError, SitefileError } from './errors.js';
-import { canonicalJson, type Descriptor, MEDIA, parseConfig, type ParsedManifest, parseManifest, parsePlatform, siteLayerIndices } from './oci.js';
+import { canonicalJson, type Descriptor, MEDIA, parseConfig, type ParsedManifest, parseIndex, parseManifest, parsePlatform, siteLayerIndices } from './oci.js';
 import { parseRef, withDefaultRegistry, type ImageRef } from './ref.js';
 import type { RegistryClient } from './registry.js';
 import { shortId, Store } from './store.js';
@@ -171,59 +171,82 @@ export interface PushResult {
   readonly attestations: number;
 }
 
-/** Push a stored image to `ref` (a registry reference): blobs that are missing, then the manifest. */
+/**
+ * Push a stored image to `ref` (a registry reference): blobs that are missing, then the manifest. A
+ * multi-platform image (an image index) pushes every platform's blobs and manifest (by digest, the shared site
+ * layers once), then the index under the tag.
+ */
 export async function pushImage(store: Store, client: RegistryClient, id: string, ref: ImageRef, o: PushOptions = {}): Promise<PushResult> {
   const say = o.onEvent ?? (() => undefined);
   const repo = ref.name;
   if (ref.digest !== undefined && ref.digest !== id) {
     throw new SitefileError('E_USAGE', `the reference pins ${ref.digest} but the local image is ${id}`);
   }
-  const manifestBytes = await store.readBlob(id);
-  const parsed = parseManifest(manifestBytes);
-  const ann = parsed.annotations['org.opencontainers.image.base.name'];
-  // Layers of the BASE image can be mounted from its repository when it lives on this registry.
-  let mountFrom: string | undefined;
-  let baseLayers = new Set<string>();
-  if (ann) {
-    try {
-      const b = withDefaultRegistry(parseRef(ann));
-      if (b.registry === client.registry && b.name !== repo) {
-        mountFrom = b.name;
-        // Every layer but the site layers (`--oci-layers` may give several).
-        const site = new Set(siteLayerIndices(parsed, parseConfig(await store.readBlob(parsed.config.digest))));
-        baseLayers = new Set(parsed.layers.filter((_, i) => !site.has(i)).map((l) => l.digest));
-      }
-    } catch {
-      /* not a reference we understand */
-    }
-  }
+  const rootBytes = await store.readBlob(id);
+  const rootType = mediaTypeOf(rootBytes);
+  const children = rootType === MEDIA.index ? parseIndex(rootBytes).manifests : undefined;
+  if (!children) parseManifest(rootBytes); // a corrupt image fails before any request
   await client.ping();
   const counts = { uploaded: 0, mounted: 0, existing: 0 };
   const seen = new Set<string>();
-  for (const d of [parsed.config, ...parsed.layers]) {
-    if (seen.has(d.digest)) continue;
-    seen.add(d.digest);
-    if (await client.hasBlob(repo, d.digest)) {
-      counts.existing++;
-      say(`${shortId(d.digest)}: layer already exists`);
-      continue;
+  const pushBlobsOf = async (manifestBytes: Uint8Array): Promise<void> => {
+    const parsed = parseManifest(manifestBytes);
+    const ann = parsed.annotations['org.opencontainers.image.base.name'];
+    // Layers of the BASE image can be mounted from its repository when it lives on this registry.
+    let mountFrom: string | undefined;
+    let baseLayers = new Set<string>();
+    if (ann) {
+      try {
+        const b = withDefaultRegistry(parseRef(ann));
+        if (b.registry === client.registry && b.name !== repo) {
+          mountFrom = b.name;
+          // Every layer but the site layers (`--oci-layers` may give several).
+          const site = new Set(siteLayerIndices(parsed, parseConfig(await store.readBlob(parsed.config.digest))));
+          baseLayers = new Set(parsed.layers.filter((_, i) => !site.has(i)).map((l) => l.digest));
+        }
+      } catch {
+        /* not a reference we understand */
+      }
     }
-    if (!(await store.hasBlob(d.digest, d.size))) throw new SitefileError('E_STORE', `blob ${d.digest} is missing from the local store; cannot push`);
-    const r = await client.pushBlob(repo, d, { length: d.size, open: () => store.blobStream(d.digest) }, baseLayers.has(d.digest) ? mountFrom : undefined);
-    counts[r]++;
-    say(`${shortId(d.digest)}: ${r === 'mounted' ? 'mounted from ' + mountFrom : 'pushed'} (${d.size} bytes)`);
+    for (const d of [parsed.config, ...parsed.layers]) {
+      if (seen.has(d.digest)) continue;
+      seen.add(d.digest);
+      if (await client.hasBlob(repo, d.digest)) {
+        counts.existing++;
+        say(`${shortId(d.digest)}: layer already exists`);
+        continue;
+      }
+      if (!(await store.hasBlob(d.digest, d.size))) throw new SitefileError('E_STORE', `blob ${d.digest} is missing from the local store; cannot push`);
+      const r = await client.pushBlob(repo, d, { length: d.size, open: () => store.blobStream(d.digest) }, baseLayers.has(d.digest) ? mountFrom : undefined);
+      counts[r]++;
+      say(`${shortId(d.digest)}: ${r === 'mounted' ? 'mounted from ' + mountFrom : 'pushed'} (${d.size} bytes)`);
+    }
+  };
+  if (children) {
+    for (const c of children) {
+      const bytes = await store.readBlob(c.digest, c.size);
+      await pushBlobsOf(bytes);
+      const put = await client.putManifest(repo, c.digest, bytes, MEDIA.manifest);
+      if (put !== c.digest) throw new SitefileError('E_INTEGRITY', `the registry reports digest ${put}, expected ${c.digest}`);
+      say(`${shortId(c.digest)}: ${c.platform} manifest pushed`);
+    }
+  } else {
+    await pushBlobsOf(rootBytes);
   }
-  let mediaType: string = MEDIA.manifest;
-  try {
-    const j = JSON.parse(Buffer.from(manifestBytes).toString('utf8')) as { mediaType?: unknown };
-    if (typeof j.mediaType === 'string') mediaType = j.mediaType;
-  } catch {
-    /* parseManifest already succeeded */
-  }
-  const digest = await client.putManifest(repo, ref.tag ?? ref.digest ?? 'latest', manifestBytes, mediaType);
+  const digest = await client.putManifest(repo, ref.tag ?? ref.digest ?? 'latest', rootBytes, rootType ?? MEDIA.manifest);
   if (digest !== id) throw new SitefileError('E_INTEGRITY', `the registry reports digest ${digest}, expected ${id}`);
   const attestations = await pushReferrers(client, repo, id, await store.referrers(id), say);
-  return { digest, size: manifestBytes.byteLength, ...counts, attestations };
+  return { digest, size: rootBytes.byteLength, ...counts, attestations };
+}
+
+/** The `mediaType` a manifest or index document declares, if any. */
+function mediaTypeOf(bytes: Uint8Array): string | undefined {
+  try {
+    const j = JSON.parse(Buffer.from(bytes).toString('utf8')) as { mediaType?: unknown };
+    return typeof j.mediaType === 'string' ? j.mediaType : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
