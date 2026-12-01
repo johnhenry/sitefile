@@ -224,6 +224,15 @@ fn is_link(st: &Meta) -> bool {
     st.file_type().is_symlink()
 }
 
+/// [`lstat_opt`] for a path another process may be deleting right now (the displaced tree of a finished swap): on
+/// Windows a file in the middle of its deletion answers "access denied", which here means it is going away.
+fn lstat_vanishing(p: &Path) -> Result<Option<Meta>> {
+    match lstat_opt(p) {
+        Err(e) if cfg!(windows) && e.detail.contains("(os error 5)") => Ok(None),
+        r => r,
+    }
+}
+
 fn lstat_opt(p: &Path) -> Result<Option<Meta>> {
     match crate::platform::lstat(p) {
         Ok(m) => Ok(Some(m)),
@@ -798,10 +807,11 @@ impl Buckets {
     /// A journal that is unreadable, empty, garbage or not UTF-8 names no token: the state is decided from D, O and
     /// J's existence alone. Running recovery again changes nothing.
     fn needs_recovery(&self, name: &str) -> Result<bool> {
-        if lstat_opt(&self.journal_of(name))?.is_some() {
+        if lstat_vanishing(&self.journal_of(name))?.is_some() {
             return Ok(true);
         }
-        Ok(lstat_opt(&self.old_of(name))?.is_some() && lstat_opt(&self.dir_of(name)?)?.is_none())
+        Ok(lstat_vanishing(&self.old_of(name))?.is_some()
+            && lstat_opt(&self.dir_of(name)?)?.is_none())
     }
 
     /// Recover for a writer: under the lock, before it works on the bucket.
