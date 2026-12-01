@@ -126,6 +126,11 @@ items on Unix and supplies a Windows stand-in for each. On Windows:
   paths, like `./site` and `/site`. A Sitefile on another drive than the
   working directory is shown by its absolute path in messages (Node's
   `path.relative` does the same).
+- **A JavaScript plugin's Node gets `SystemRoot`, and no other variable.** Node 26.14 aborts at start
+  (`Assertion failed: ncrypto::CSPRNG`) with an empty environment on Windows, as Python's `os.urandom` does without
+  it. libuv adds `SystemRoot` itself when the TypeScript CLI starts a plugin with `env: {}`; std's `Command` does not,
+  so the Rust host passes it (`windows_system_root` in `rust/src/plugins/host.rs`). It is the path of the Windows
+  directory, not a secret; the plugin's `process.env` is otherwise empty.
 - **The binary asks for an 8 MiB main-thread stack** (`/STACK`, set in
   `build.rs` for MSVC), the size Linux and macOS give by default.
 - A symlink loop is recognised by Windows' `ERROR_CANT_RESOLVE_FILENAME`

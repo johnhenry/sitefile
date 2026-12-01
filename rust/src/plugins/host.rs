@@ -37,6 +37,22 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+
+/// What a plugin's Node is given of the environment on Windows: `SystemRoot` and nothing else. Node
+/// (OpenSSL's random number generator, started with every process since Node 26.14) aborts without
+/// it, as Python's `os.urandom` does; libuv adds it itself when the TypeScript CLI starts a plugin with
+/// an empty environment, std's `Command` does not. It is a path to the Windows directory, not a secret.
+/// Elsewhere the environment stays empty.
+#[cfg(windows)]
+fn windows_system_root() -> Vec<(&'static str, std::ffi::OsString)> {
+    std::env::var_os("SystemRoot")
+        .map(|v| vec![("SystemRoot", v)])
+        .unwrap_or_default()
+}
+#[cfg(not(windows))]
+fn windows_system_root() -> Vec<(&'static str, std::ffi::OsString)> {
+    Vec::new()
+}
 use serde_json::{json, Map, Value};
 
 use crate::error::{ErrorCode, Result, SitefileError, SourceSpan};
@@ -575,6 +591,7 @@ impl PluginProcess {
             ])
             .current_dir(&dir)
             .env_clear()
+            .envs(windows_system_root())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1390,7 +1407,7 @@ mod tests {
     await t('write', () => fs.writeFile(new URL('./written.txt', import.meta.url), 'x'));
     await t('spawn', async () => (await import('node:child_process')).execFileSync('/bin/echo', ['x']));
     await t('net', () => new Promise(async (res, rej) => { const s = (await import('node:net')).connect(80, '1.1.1.1'); s.on('connect', () => { s.destroy(); res(); }); s.on('error', rej); }));
-    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING');
+    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING' && k.toUpperCase() !== 'SYSTEMROOT');
     return JSON.stringify(out);
   }"#;
         std::env::set_var("SITEFILE_SECRET_PROBE", "hunter2");
