@@ -1,6 +1,6 @@
 // `_redirects` and `_headers` as `sitefile serve` reads them (docs/CLI.md, "serve").
 // Ported as the rules section of rust/src/server.rs.
-import { safeSegments } from './server.js';
+import { safeSegments } from './site-handler.js';
 import type { Tree } from './tree.js';
 
 /** A segment of a `_redirects` source: a literal (decoded) or a `:placeholder`. */
