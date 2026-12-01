@@ -1,8 +1,6 @@
 # Changelog
 
-## 0.0.8 (2026-12-01)
-
-- Fix: on Windows, a plugin or tool that starts Node exited with code 134 (`Assertion failed: ncrypto::CSPRNG(nullptr, 0)`) on Node 26.14.0, because the scrubbed environment had no `SystemRoot`. On Windows only, the environment of a JavaScript plugin's Node process (and its `--version` check) and of a `TOOL` now also holds `SystemRoot`, copied from the build's environment (nothing is added if it has none); on other platforms the environment is unchanged, and no other variable is passed on. Both implementations (`src/plugins/env.ts`, `rust/src/plugins/env.rs`), with unit tests that run the Windows case on any system (johnhenry/sitefile#350).
+## Unreleased
 
 - **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #351, commit 6a6102a0):
   `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
@@ -19,6 +17,10 @@
   or is served needs `-f`. `bucket snapshot` leaves hidden files out by default (an image serves every file it holds; `--include-hidden` opts in), a `--batch` swap is journaled and recovered so no crash point loses the old tree, every conflict of `restore` and `put <dir>` (empty directories included) is found before the first write, one planted link marks only its own bucket in `bucket ls`, a reload reads only the files that changed, and `--max-bytes` caps what `serve`, `snapshot` and `restore` hold in memory. `cache du` lists the `buckets` (never evictable). Both implementations, with conformance
   cases `ok-bucket` and `err-bucket-*`, `examples/buckets/`, and the decisions in docs/CLI.md, "Buckets". The
   conformance step cases gained `stdin`, `scrub` and `expect`.
+
+## 0.0.8 (2026-12-01)
+
+- Fix: on Windows, a plugin or tool that starts Node exited with code 134 (`Assertion failed: ncrypto::CSPRNG(nullptr, 0)`) on Node 26.14.0, because the scrubbed environment had no `SystemRoot`. On Windows only, the environment of a JavaScript plugin's Node process (and its `--version` check) and of a `TOOL` now also holds `SystemRoot`, copied from the build's environment (nothing is added if it has none); on other platforms the environment is unchanged, and no other variable is passed on. Both implementations (`src/plugins/env.ts`, `rust/src/plugins/env.rs`), with unit tests that run the Windows case on any system (johnhenry/sitefile#350).
 
 - **`IMPORT … AS sitefile` and the language server use the recipe name list** (johnhenry/sitefile#334): a
   Sitefile imported from a local directory, a Git repository or a directory nested in either is the first
