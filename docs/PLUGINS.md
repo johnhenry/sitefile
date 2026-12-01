@@ -102,7 +102,15 @@ node --permission --allow-fs-read=<the plugin's folder> --max-old-space-size=<Mi
 | read files in its own folder (helpers, fonts, data) | read other files, including your project |
 | import `node:` built-ins and files in its folder | write files, spawn processes, use workers or native addons |
 | use CPU, and memory up to `--plugin-memory` (default 1 GiB) | open network connections |
-| | see environment variables (it gets an empty environment) |
+| | see environment variables (it gets an empty environment; see below for Windows) |
+
+**The environment of a plugin's process and of a tool.** On Linux and macOS a
+JavaScript plugin gets an empty environment and a `TOOL` gets `PATH=/usr/bin:/bin`
+only. On Windows each also gets `SystemRoot`, copied from the build's own
+environment (and left out if the build has none): a Windows process without it
+cannot load the system's random number provider, and Node 26.14 then stops at
+start-up with exit code 134 (`Assertion failed: ncrypto::CSPRNG`). Nothing else
+is passed on, so no variable of yours reaches a plugin or a tool.
 
 Each call has a time limit (`--plugin-timeout`, default 60 s) and results are
 capped at 64 MiB. Processes are stopped when the build ends.
@@ -484,7 +492,7 @@ sitefile build --allow-exec ffmpeg=/opt/bin/ffmpeg # or an absolute path
   position.)
 - Per call: a fresh temp directory (removed afterwards) holding the input;
   working directory = that directory; environment = `PATH=/usr/bin:/bin` only
-  (none of your variables or secrets; the OS may add its own); stdin closed;
+  (plus `SystemRoot` on Windows; none of your variables or secrets; the OS may add its own); stdin closed;
   killed after `--plugin-timeout` (default 60 s); output larger than 64 MiB (or
   not a regular file, or missing) is rejected. stdout/stderr are kept to their
   tail and shown as build warnings (`[tool ffmpeg] …`, at most 20 lines each);

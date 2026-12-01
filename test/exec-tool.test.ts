@@ -153,7 +153,9 @@ test('argv placeholders, no shell, scrubbed environment, temp-dir cwd, closed st
   const got = JSON.parse(text(r.output.get('/out.json')?.bytes)) as { argv: string[]; env: Record<string, string>; cwd: string; files: string[]; stdinIsNull: boolean };
   assert.deepEqual(got.argv, ['-i', 'input.txt', '--size=640x480', '--note=a b', hostile, '$(whoami)', ';', '%{pts}', '{unknown}']);
   // Only PATH (macOS adds __CF_USER_TEXT_ENCODING itself); the build's own environment does not leak.
-  assert.deepEqual(Object.keys(got.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING'), ['PATH']);
+  // On Windows also SystemRoot, which a Node child needs to start (#350).
+  const kept = Object.keys(got.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').map((k) => k.toLowerCase()).sort();
+  assert.deepEqual(kept, process.platform === 'win32' ? ['path', 'systemroot'] : ['path']);
   assert.ok(!('SITEFILE_SECRET_PROBE' in got.env));
   assert.match(path.basename(got.cwd), /^sitefile-tool-/);
   assert.deepEqual(got.files, ['input.txt']);

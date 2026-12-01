@@ -37,7 +37,8 @@ impl Default for ToolPolicy {
     }
 }
 
-/// The environment given to every tool: nothing but a fixed PATH (tools are started by absolute path).
+/// The environment given to every tool: nothing but a fixed PATH (tools are started by absolute path);
+/// on Windows also `SystemRoot` (see `env.rs`).
 pub const TOOL_ENV: &[(&str, &str)] = &[("PATH", "/usr/bin:/bin")];
 
 /// An allow-listed program, resolved to an absolute real path.
@@ -356,6 +357,7 @@ pub fn run_tool(
     for (k, v) in TOOL_ENV {
         cmd.env(k, v);
     }
+    cmd.envs(super::env::startup_env());
 
     let mut spawn_error: Option<String> = None;
     let mut timed_out = false;
@@ -754,13 +756,25 @@ switch (mode) {{
                 "{unknown}"
             ])
         );
-        let env: Vec<&String> = got["env"]
+        let mut env: Vec<String> = got["env"]
             .as_object()
             .unwrap()
             .keys()
             .filter(|k| *k != "__CF_USER_TEXT_ENCODING")
+            .map(|k| k.to_ascii_lowercase())
             .collect();
-        assert_eq!(env, vec!["PATH"]);
+        env.sort();
+        // PATH only; on Windows also SystemRoot, which Node needs to start (#350).
+        // The probe secret set above never reaches the tool on any platform.
+        if cfg!(windows) {
+            assert_eq!(env, vec!["path", "systemroot"]);
+        } else {
+            assert_eq!(env, vec!["path"]);
+        }
+        assert!(!got["env"]
+            .as_object()
+            .unwrap()
+            .contains_key("SITEFILE_SECRET_PROBE"));
         assert_eq!(got["env"]["PATH"], "/usr/bin:/bin");
         let cwd = got["cwd"].as_str().unwrap();
         assert!(Path::new(cwd)

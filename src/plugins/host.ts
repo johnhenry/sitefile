@@ -3,6 +3,7 @@ import { realpath, stat } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { SitefileError, type SourceSpan } from '../errors.js';
+import { pluginEnv } from './env.js';
 import { WasmPlugin } from './wasm.js';
 
 /**
@@ -66,7 +67,7 @@ export async function checkNode(node: string | undefined, timeoutMs: number): Pr
     throw new Error(`could not start: no Node binary at ${given}`);
   }
   const out = await new Promise<string>((resolve, reject) =>
-    execFile(real, ['--version'], { env: {}, timeout: timeoutMs, maxBuffer: 4096 }, (e, stdout) => (e ? reject(e) : resolve(String(stdout)))),
+    execFile(real, ['--version'], { env: pluginEnv(), timeout: timeoutMs, maxBuffer: 4096 }, (e, stdout) => (e ? reject(e) : resolve(String(stdout)))),
   ).catch(() => undefined);
   const parsed = out === undefined ? undefined : parseNodeVersion(out);
   if (!parsed) throw new Error(`could not start: ${real} --version did not print a Node version; ${choose}`);
@@ -216,7 +217,7 @@ class PluginProcess {
     this.child = spawn(
       node,
       ['--permission', `--allow-fs-read=${dir}`, `--max-old-space-size=${policy.maxMemoryMiB}`, '--disable-warning=ExperimentalWarning', '--input-type=module', '-e', RUNNER],
-      { cwd: dir, env: {}, stdio: ['pipe', 'pipe', 'pipe'] },
+      { cwd: dir, env: pluginEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
     );
     this.child.stdout.setEncoding('utf8');
     this.child.stderr.setEncoding('utf8');
