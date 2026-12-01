@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`createSiteHandler`: what `serve` answers, as a `(Request) => Response`** (johnhenry/sitefile#339): the rules that
+- **`createSiteHandler`: what `serve` answers, as a `(Request) => Response`** (johnhenry/sitefile#339, PR #347): the rules that
   decide what a path answers (clean URLs, `404.html`, `_redirects`, `_headers`, ETags and `304`, byte ranges,
   precompressed sidecars, `.dcz` deltas, `--compress`, `--spa`, `--base`, `--rewrite-base`, host profiles, CORS,
   `--isolate`, cache previews, proxy rules) moved out of the Node listener into `src/site-handler.ts`, which imports no
