@@ -2537,6 +2537,8 @@ fn bucket_rm_cannot_resurrect_a_bucket_whatever_step_a_crash_stops_at() {
     }
 }
 
+// (Unix only: Windows cannot open a directory to age it.)
+#[cfg(unix)]
 #[test]
 fn the_sweep_never_takes_another_buckets_staged_tree() {
     let t = Tmp::new();
