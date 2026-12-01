@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.9 (2026-12-01)
+## Unreleased
 
 - **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #PRNUM): the
   subset of Compose that means something for a site. `services.<name>.image` is the image to serve, `build` a
@@ -20,6 +20,8 @@
   implementations (`src/compose-file.ts`, `rust/src/compose_file.rs`, `up` in each), with a differential fixture
   of 126 inputs (`rust/tests/fixtures/compose`) that both test suites check and conformance cases `compose-up`,
   `compose-ps` and eleven `err-compose-*`; docs/CLI.md, "A Compose file".
+
+## 0.0.9 (2026-12-01)
 
 - **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #351, commit 6a6102a0):
   `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
