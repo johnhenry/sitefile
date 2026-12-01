@@ -5,8 +5,8 @@
 - **`createSiteHandler`: what `serve` answers, as a `(Request) => Response`** (johnhenry/sitefile#339, PR #347): the rules that
   decide what a path answers (clean URLs, `404.html`, `_redirects`, `_headers`, ETags and `304`, byte ranges,
   precompressed sidecars, `.dcz` deltas, `--compress`, `--spa`, `--base`, `--rewrite-base`, host profiles, CORS,
-  `--isolate`, cache previews, proxy rules) moved out of the Node listener into `src/site-handler.ts`, which imports no
-  `node:` module and does not use `Buffer`. `createSiteHandler(tree, options)` is exported from the package and from
+  `--isolate`, cache previews, proxy rules) moved out of the Node listener into `src/site-core.ts` (with `src/site-handler.ts` as its public face), which import no
+  `node:` module and do not use `Buffer`. `createSiteHandler(tree, options)` is exported from the package and from
   `@johnhenry/sitefile/site-handler`; `createSiteResponder` is the same on request parts, which `serve` uses. The tree
   is any `SiteTree` (`get`, `isFile`, `isDirectory`, `entries`); a large file and a byte range are a stream of views of
   the tree's bytes. `src/server.ts` keeps what needs a socket or Node: listener, `Host` allow-list, IP rules, basic
@@ -16,7 +16,15 @@
   and `Response::body` is a `Body` whose whole files and ranges are windows onto the tree's bytes, not copies. Output
   over a port does not change by one byte (the serve tests and conformance are unchanged); the conformance runner now
   also answers every serve case's requests with the handler alone (`serve --respond-stdin`, a hidden flag) and requires
-  the same bytes, in both implementations. docs/CLI.md, "The site handler".
+  the same bytes, in both implementations. The handler is a library entry point, so it does not rely on the CLI having
+  checked anything: `base` and `rewriteBase` are normalized by the handler and it throws at construction for a value it
+  cannot normalize (never "serve everything at `/`"); a proxy target must be https and public by its literal host
+  (`proxy.allow` widens that) before the injected `fetch` is called, which gets `redirect: 'manual'` and no cookie,
+  authorization or host, and a failed or refused proxy request is a `502` whose body never says why; the `Host` header is
+  used, and checked, only with `allowedHosts` (otherwise the origin written by `--rewrite-base` is the request URL's).
+  `@johnhenry/sitefile/site-handler` exports `createSiteHandler`, `createSiteResponder` and their types, and nothing else.
+  `serve --respond-stdin` is refused with `-d`, `--watch`, `-p`, TLS and auth flags; `--throttle` streams a large file in
+  slices instead of reading it whole. Over a port the bytes are unchanged. docs/CLI.md, "The site handler".
 
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 

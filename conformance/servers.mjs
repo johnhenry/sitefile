@@ -266,9 +266,11 @@ export async function startServers(root, dir) {
 // the port and each request's time (`1.2ms`) are replaced by fixed text; `expectLog`
 // lists lines both logs must contain.
 //
-// Every request is also answered by the site handler alone (`serve --respond-stdin`, hidden: no listener, so no `Host`
-// allow-list, authentication or IP rules): its answer must equal the server's, byte for byte, in each implementation. A
-// request the adapter answers itself is marked `"adapter": true`; a case that is all adapter has `"handler": false`.
+// Every request is also answered by the site handler alone (`serve --respond-stdin`, hidden: no listener, so no
+// authentication or IP rules; the `Host` allow-list is the handler's own when `allowedHosts` is set, as the CLI sets it): its answer must equal the server's, byte for byte, in each implementation. A
+// request the adapter answers itself is marked `"adapter": true`; a case that is all adapter has `"handler": false`. The
+// handler-alone run leaves out `-p`, `--auth`, `--auth-file`, `--tls-cert` and `--tls-key` (`--respond-stdin` refuses them), so
+// a case whose answers depend on one of them (a non-loopback bind adds `noindex`) is `"handler": false` too.
 
 const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive']);
 
@@ -334,6 +336,16 @@ function startServe(cmd, argv, env, cwd) {
       reject(new Error(`serve exited (${code}): ${err || out}`));
     });
   });
+}
+
+/** The flags that belong to a listener, which `serve --respond-stdin` refuses: left out of the handler-alone run (a flag with a value takes it along). */
+function withoutListenerFlags(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (['-p', '--publish', '--auth', '--auth-file', '--tls-cert', '--tls-key'].includes(args[i])) i++;
+    else if (!/^--(?:publish|auth|auth-file|tls-cert|tls-key)=/.test(args[i])) out.push(args[i]);
+  }
+  return out;
 }
 
 /**
@@ -412,7 +424,7 @@ export async function runServeCase(c, { impls, tmp, root }) {
       // what the adapter answers itself (a request marked `"adapter": true`, or a case with `"handler": false`).
       if (c.handler !== false) {
         const asked = c.requests.map((r) => ({ method: r.method ?? 'GET', target: r.target, headers: { host: `127.0.0.1:${server.port}`, ...Object.fromEntries(Object.entries(r.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])) } }));
-        direct[impl] = await respondDirect(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context, asked);
+        direct[impl] = await respondDirect(cmd, ['serve', ...withoutListenerFlags(c.args ?? []), `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context, asked);
       }
     } catch (e) {
       detail.push(`${impl}: ${e.message}`);

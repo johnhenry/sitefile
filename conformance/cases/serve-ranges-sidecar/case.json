@@ -1,0 +1,11 @@
+{
+  "command": "serve",
+  "requests": [
+    { "target": "/big.js", "headers": { "accept-encoding": "br" }, "expect": { "status": 200, "body": "BR", "headers": { "content-encoding": "br", "vary": "accept-encoding", "content-length": "2" } } },
+    { "target": "/big.js", "headers": { "accept-encoding": "br", "range": "bytes=0-9" }, "expect": { "status": 206, "body": "xxxxxxxxxx", "headers": { "content-encoding": null, "content-range": "bytes 0-9/2000", "content-length": "10", "vary": "accept-encoding" } } },
+    { "target": "/big.js", "headers": { "accept-encoding": "gzip", "range": "bytes=-5" }, "expect": { "status": 206, "body": "xxxxx", "headers": { "content-encoding": null, "content-range": "bytes 1995-1999/2000" } } },
+    { "target": "/big.js", "headers": { "accept-encoding": "br", "range": "bytes=2000-" }, "expect": { "status": 416, "headers": { "content-range": "bytes */2000", "content-encoding": null } } },
+    { "target": "/big.js", "headers": { "accept-encoding": "br", "range": "bytes=0-1,5-6" }, "expect": { "status": 200, "headers": { "content-encoding": null, "content-length": "2000", "content-range": null } } },
+    { "method": "HEAD", "target": "/big.js", "headers": { "accept-encoding": "br", "range": "bytes=0-9" }, "expect": { "status": 200, "body": "", "headers": { "content-encoding": null, "content-length": "2000" } } }
+  ]
+}
