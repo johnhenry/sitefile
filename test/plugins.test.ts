@@ -8,6 +8,8 @@ import { isSitefileError, type ErrorCode } from '../src/errors.js';
 import { parseProgram } from '../src/language/validate.js';
 import { sha256 } from '../src/digest.js';
 import { digestFolder, pluginFolderIntegrity } from '../src/plugins/cache.js';
+import { startupEnv, pluginEnv, toolEnv } from '../src/plugins/env.js';
+import { TOOL_ENV } from '../src/plugins/exec.js';
 import { checkNode, parseNodeVersion, MIN_NODE } from '../src/plugins/host.js';
 import { runCli, tmpDir } from './helpers/cli.js';
 
@@ -123,7 +125,7 @@ test('sandbox: no reads outside the plugin folder, no writes, processes, network
     await t('write', () => fs.writeFile(new URL('./written.txt', import.meta.url), 'x'));
     await t('spawn', async () => (await import('node:child_process')).execFileSync('/bin/echo', ['x']));
     await t('net', () => new Promise(async (res, rej) => { const s = (await import('node:net')).connect(80, '1.1.1.1'); s.on('connect', () => { s.destroy(); res(); }); s.on('error', rej); }));
-    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING');
+    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING').map((k) => k.toLowerCase());
     return JSON.stringify(out);
   }`;
   const r = await run({
@@ -140,8 +142,23 @@ test('sandbox: no reads outside the plugin folder, no writes, processes, network
     write: 'denied',
     spawn: 'denied',
     net: 'denied',
-    env: [],
+    // Nothing of the build's environment; on Windows Node needs SystemRoot to start (#350).
+    env: process.platform === 'win32' ? ['systemroot'] : [],
   });
+});
+
+test('startupEnv: Windows keeps exactly SystemRoot, every other platform nothing (#350)', () => {
+  const parent = { SystemRoot: 'C:\\Windows', windir: 'C:\\Windows', SystemDrive: 'C:', PATH: 'C:\\Windows\\System32', NPM_TOKEN: 'hunter2' };
+  assert.deepEqual(startupEnv('win32', parent), { SystemRoot: 'C:\\Windows' });
+  assert.deepEqual(startupEnv('win32', { SYSTEMROOT: 'D:\\WIN' }), { SystemRoot: 'D:\\WIN' });
+  assert.deepEqual(startupEnv('win32', { PATH: 'x', NPM_TOKEN: 't' }), {});
+  assert.deepEqual(startupEnv('win32', { SystemRoot: '' }), {});
+  for (const platform of ['linux', 'darwin', 'freebsd']) assert.deepEqual(startupEnv(platform, parent), {});
+  assert.deepEqual(pluginEnv('linux', parent), {});
+  assert.deepEqual(pluginEnv('win32', parent), { SystemRoot: 'C:\\Windows' });
+  assert.deepEqual(toolEnv(TOOL_ENV, 'linux', parent), { PATH: '/usr/bin:/bin' });
+  assert.deepEqual(toolEnv(TOOL_ENV, 'darwin', parent), { PATH: '/usr/bin:/bin' });
+  assert.deepEqual(toolEnv(TOOL_ENV, 'win32', parent), { PATH: '/usr/bin:/bin', SystemRoot: 'C:\\Windows' });
 });
 
 test('plugin errors, bad results, timeouts and placement rules', async () => {

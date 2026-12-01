@@ -37,22 +37,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-
-/// What a plugin's Node is given of the environment on Windows: `SystemRoot` and nothing else. Node
-/// (OpenSSL's random number generator, started with every process since Node 26.14) aborts without
-/// it, as Python's `os.urandom` does; libuv adds it itself when the TypeScript CLI starts a plugin with
-/// an empty environment, std's `Command` does not. It is a path to the Windows directory, not a secret.
-/// Elsewhere the environment stays empty.
-#[cfg(windows)]
-fn windows_system_root() -> Vec<(&'static str, std::ffi::OsString)> {
-    std::env::var_os("SystemRoot")
-        .map(|v| vec![("SystemRoot", v)])
-        .unwrap_or_default()
-}
-#[cfg(not(windows))]
-fn windows_system_root() -> Vec<(&'static str, std::ffi::OsString)> {
-    Vec::new()
-}
 use serde_json::{json, Map, Value};
 
 use crate::error::{ErrorCode, Result, SitefileError, SourceSpan};
@@ -153,6 +137,7 @@ pub fn check_node(
     let mut child = Command::new(&real)
         .arg("--version")
         .env_clear()
+        .envs(super::env::startup_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -591,7 +576,7 @@ impl PluginProcess {
             ])
             .current_dir(&dir)
             .env_clear()
-            .envs(windows_system_root())
+            .envs(super::env::startup_env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1407,7 +1392,7 @@ mod tests {
     await t('write', () => fs.writeFile(new URL('./written.txt', import.meta.url), 'x'));
     await t('spawn', async () => (await import('node:child_process')).execFileSync('/bin/echo', ['x']));
     await t('net', () => new Promise(async (res, rej) => { const s = (await import('node:net')).connect(80, '1.1.1.1'); s.on('connect', () => { s.destroy(); res(); }); s.on('error', rej); }));
-    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING' && k.toUpperCase() !== 'SYSTEMROOT');
+    out.env = Object.keys(process.env).filter((k) => k !== '__CF_USER_TEXT_ENCODING');
     return JSON.stringify(out);
   }"#;
         std::env::set_var("SITEFILE_SECRET_PROBE", "hunter2");
@@ -1418,9 +1403,21 @@ mod tests {
         let (mut h, _) = host_with(&file, PluginPolicy::default());
         let got: Value =
             serde_json::from_str(&text(&h.call("p", &req("/r.json"), None).unwrap())).unwrap();
+        // No variable of the build's reaches the plugin; on Windows Node needs SystemRoot to start (#350).
+        let env: Vec<String> = if cfg!(windows) {
+            let names = got["env"].as_array().unwrap();
+            assert_eq!(names.len(), 1);
+            assert!(names[0]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case("SystemRoot"));
+            vec![names[0].as_str().unwrap().to_string()]
+        } else {
+            vec![]
+        };
         assert_eq!(
             got,
-            json!({ "readOwn": "allowed", "readContext": "denied", "readEtc": "denied", "write": "denied", "spawn": "denied", "net": "denied", "env": [] })
+            json!({ "readOwn": "allowed", "readContext": "denied", "readEtc": "denied", "write": "denied", "spawn": "denied", "net": "denied", "env": env })
         );
         assert!(!root.join("plugins/written.txt").exists());
         drop(h); // stop Node: Windows can\'t remove its working directory
