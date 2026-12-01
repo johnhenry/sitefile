@@ -1057,11 +1057,12 @@ export function answerResponse(a: SiteAnswer): Response {
   const headers = new Headers();
   for (const [k, v] of Object.entries(a.headers)) {
     // `Headers` refuses what cannot be sent (a name that is not a token, a value outside ISO 8859-1 or with a line break): left out.
-    try {
-      if (Array.isArray(v)) for (const x of v) headers.append(k, x);
-      else headers.set(k, String(v));
-    } catch {
-      continue;
+    for (const x of Array.isArray(v) ? v : [String(v)]) {
+      try {
+        headers.append(k, x);
+      } catch {
+        continue;
+      }
     }
   }
   const status = a.status >= 200 && a.status <= 599 ? a.status : 502;

@@ -761,6 +761,7 @@ pub const SERVE: Command = Command {
         "--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)",
         "--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)",
         "--qr              print a QR code of the network URL (with -p 0.0.0.0:...), else of the local URL",
+        "--stdio           no listener: answer one JSON request per line on standard input with one JSON response per line",
         "--watch           build the context, serve it, rebuild on change and live-reload pages (also with -d)",
         "-f, --file <path>            Sitefile path (--watch; default <context>/Sitefile)",
         "--target <stage>             build up to this stage and serve its whole tree (--watch)",

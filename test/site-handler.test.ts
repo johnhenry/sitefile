@@ -8,7 +8,8 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createSiteHandler, siteTreeFromFiles, hostProfile, Tree, makeFile } from '../src/index.js';
 import { closeServer, createSiteServer, listen, siteHandlerOptions, type SiteServerOptions } from '../src/server.js';
-import { parseStdioRequest, STDIO_BAD_REQUEST, stdioFetchRequest, StdioSite } from '../src/serve-stdio.js';
+import { parseStdioRequest, STDIO_BAD_REQUEST, stdioFetchRequest, stdioResponseLine, StdioSite } from '../src/serve-stdio.js';
+import { answerResponse } from '../src/site-handler.js';
 
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
 const FILES: Record<string, string> = {
@@ -333,6 +334,11 @@ test('serve --stdio lines', async () => {
   assert.ok(!fetchable('/a', {}));
   assert.ok(!fetchable('/a', { host: 'h', 'x-a': ' padded ' }));
   assert.ok(!fetchable('/a', { host: 'h' }, 'get'));
+  // A response line is what a fetch Response carries (the same vector as rust/src/site_handler.rs).
+  const odd = answerResponse({ status: 200, headers: { 'x-b': [' two ', 'three'], 'set-cookie': ['a=1', 'b=2'], 'bad name': 'x', 'x-wide': '\u2192', a: '1' }, body: enc('hi'), note: '' });
+  assert.equal(await stdioResponseLine(odd), '{"status":200,"headers":[["a","1"],["set-cookie","a=1"],["set-cookie","b=2"],["x-b","two, three"]],"body":"aGk="}');
+  assert.ok((await stdioResponseLine(answerResponse({ status: 999, headers: {}, body: undefined, note: '' }))).startsWith('{"status":502,'));
+  assert.ok((await stdioResponseLine(answerResponse({ status: 304, headers: {}, body: enc('x'), note: '' }))).endsWith('"body":""}'));
   const site = new StdioSite(tree);
   assert.equal(await site.answer('nope'), STDIO_BAD_REQUEST);
   const etag = tree.get('/data.bin')!.digest.replace('sha256:', '');
