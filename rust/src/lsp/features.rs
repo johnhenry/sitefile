@@ -932,8 +932,9 @@ fn file_uri(p: &std::path::Path) -> String {
     s
 }
 
-/// Go to the stage of a local Sitefile imported AS sitefile: `<dir>/Sitefile` next to this document
-/// (the build context is the document's directory), read from disk.
+/// Go to the stage of a local Sitefile imported AS sitefile: the first recipe name (`Sitefile` unless the
+/// list was changed, see `recipe::recipe_names`) that exists in `<dir>` next to this document (the build
+/// context is the document's directory), read from disk.
 fn imported_definition(ix: &Index, uri: &str, r: &crate::lsp::index::ImportedRef) -> Option<Value> {
     let dir = imported_dir(ix, &r.import)?;
     let base = crate::lsp::uri_path(uri)?;
@@ -944,7 +945,10 @@ fn imported_definition(ix: &Index, uri: &str, r: &crate::lsp::index::ImportedRef
         }
         path.push(seg);
     }
-    path.push("Sitefile");
+    let name = crate::recipe::recipe_names()
+        .into_iter()
+        .find(|n| path.join(n).is_file())?;
+    path.push(name);
     let text = std::fs::read_to_string(&path).ok()?;
     let other = crate::lsp::index::build(&Lines::new(&text));
     let d = other

@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **`IMPORT … AS sitefile` and the language server use the recipe name list** (johnhenry/sitefile#334): a
+  Sitefile imported from a local directory, a Git repository or a directory nested in either is the first
+  existing name of the configured list (`SITEFILE_RECIPE_NAMES`, `BuildOptions.recipeNames` / `recipe_names`,
+  `setRecipeNames` / `set_recipe_names`) instead of a literal `Sitefile`, in build, `vendor`, `outdated`,
+  `why` and `inspect`; messages and origins of the imported recipe use the name read. The error for a
+  directory with none of them names every file tried; with the default list it is unchanged. The language
+  server's go to definition on `name+stage` uses the list too. The TypeScript side of the list was already
+  in place (PR #333); there is nothing left under Known differences. Both implementations, with conformance
+  cases `recipe-names-import`, `recipe-names-import-inspect`, `err-recipe-names-import-missing` and
+  `net-recipe-names-import-git`.
+
 - Fix: `serve -d` reported a worker that failed at once (for example `port N on 127.0.0.1 is already in use`) as `the server process exited before it was ready`, losing the reason. The worker writes its `error` to its record and then exits; the starter read the record first and asked whether the process had exited second, so it could see the old record and the exit. It now asks about the exit first and reads the record after, in both implementations (`awaitReady` in `src/servers.ts`, `await_ready` in `rust/src/servers.rs`). Regression tests model the interleaving exactly (#331, PR #348).
 
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).

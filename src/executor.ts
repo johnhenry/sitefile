@@ -468,6 +468,7 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
     pins: {},
     exec: { plugins, toolPolicy, stats, fetchPolicy: policy },
     fromImage,
+    recipeNames: effectiveRecipeNames(options.recipeNames),
   };
   const root: Importer = {
     name: undefined,
@@ -1080,8 +1081,42 @@ export interface LabelScope {
 }
 
 /** The label an imported Sitefile's messages and file origins use. */
-export function sitefileLabel(scope: LabelScope): string {
-  return scope.prefix + path.posix.join(scope.dir, 'Sitefile');
+export function sitefileLabel(scope: LabelScope, name = 'Sitefile'): string {
+  return scope.prefix + path.posix.join(scope.dir, name);
+}
+
+/**
+ * The recipe an `IMPORT … AS sitefile` reads from a directory (#334): the first of `names` that exists
+ * there, same list as the build's own (`BuildOptions.recipeNames`, `setRecipeNames`, `$SITEFILE_RECIPE_NAMES`).
+ * A missing name and a directory of that name are skipped (as for the build's own recipe); a symlink escape or
+ * any other failure is an error.
+ */
+async function readRecipeIn(local: LocalContext, names: readonly string[], span: SourceSpan): Promise<{ name: string; bytes: Uint8Array } | undefined> {
+  for (const name of names) {
+    try {
+      if ((await local.stat(name, span)) !== 'file') continue;
+      return { name, bytes: (await local.readFile(name, span)).bytes };
+    } catch (e) {
+      if (!(e instanceof SitefileError && e.code === 'E_NOT_FOUND')) throw e;
+    }
+  }
+  return undefined;
+}
+
+/** The first of `names` that is a file of `tree` at directory `at` (`/` or `/dir`). */
+function findRecipeInTree(tree: Tree, at: string, names: readonly string[]): { name: string; bytes: Uint8Array } | undefined {
+  for (const name of names) {
+    const file = at === '/' ? `/${name}` : `${at}/${name}`;
+    const bytes = tree.isFile(file) ? tree.get(file)?.bytes : undefined;
+    if (bytes !== undefined) return { name, bytes };
+  }
+  return undefined;
+}
+
+/** `IMPORT x: <dir> has no Sitefile` with the default list (its original text), else naming every name tried. */
+function noRecipeInImport(spec: ImportSpec, display: string, names: readonly string[]): SitefileError {
+  const what = isDefaultRecipeNames(names) ? 'has no Sitefile' : `has no recipe (tried: ${names.join(', ')})`;
+  return new SitefileError('E_NOT_FOUND', `IMPORT ${spec.name}: ${display} ${what}`, spec.span);
 }
 
 /** The label scope of the build's own Sitefile. */
@@ -1190,6 +1225,8 @@ interface UnitsEnv {
   readonly pins: Record<string, 'integrity' | 'lockfile' | 'commit'>;
   readonly exec: Pick<ExecEnv, 'plugins' | 'toolPolicy' | 'stats' | 'fetchPolicy'>;
   readonly fromImage: (base: ImageStageBase, unit: string) => Promise<FromImage>;
+  /** The recipe names an imported directory is searched for (the build's list). */
+  readonly recipeNames: readonly string[];
 }
 
 /** Who imports a Sitefile: the build's own Sitefile or another imported one. */
@@ -1258,16 +1295,6 @@ async function loadSitefileImport(spec: ImportSpec, importer: Importer, refs: re
   } else {
     throw new SitefileError('E_PROTOCOL', `IMPORT ${spec.name}: AS sitefile reads a context directory or a git+https:// repository, not a URL`, spec.span);
   }
-  const label = sitefileLabel(scope);
-  const seen = importer.chain.findIndex((c) => c.id === id);
-  if (seen !== -1) {
-    const cycle = [...importer.chain.slice(seen).map((c) => c.label), label];
-    throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile import cycle: ${cycle.join(' -> ')}`, spec.span);
-  }
-  if (importer.chain.length > MAX_SITEFILE_IMPORT_DEPTH) {
-    throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile imports nest more than ${MAX_SITEFILE_IMPORT_DEPTH} levels deep`, spec.span);
-  }
-
   // Its context: the directory, sandboxed (its own .sitefileignore applies; what the build writes is skipped).
   const ignore = ['.git'];
   for (const s of env.skip) {
@@ -1275,14 +1302,17 @@ async function loadSitefileImport(spec: ImportSpec, importer: Importer, refs: re
     if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) ignore.push(rel.split(path.sep).join('/'));
   }
   const local = await LocalContext.open(hostDir, { ignore, allowHardlinks: env.allowHardlinks });
-  let sitefileBytes: Uint8Array;
-  try {
-    sitefileBytes = (await local.readFile('Sitefile', spec.span)).bytes;
-  } catch (e) {
-    if (e instanceof SitefileError && e.code === 'E_NOT_FOUND') {
-      throw new SitefileError('E_NOT_FOUND', `IMPORT ${spec.name}: ${display} has no Sitefile`, spec.span, { cause: e });
-    }
-    throw e;
+  const found = await readRecipeIn(local, env.recipeNames, spec.span);
+  if (found === undefined) throw noRecipeInImport(spec, display, env.recipeNames);
+  const sitefileBytes = found.bytes;
+  const label = sitefileLabel(scope, found.name);
+  const seen = importer.chain.findIndex((c) => c.id === id);
+  if (seen !== -1) {
+    const cycle = [...importer.chain.slice(seen).map((c) => c.label), label];
+    throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile import cycle: ${cycle.join(' -> ')}`, spec.span);
+  }
+  if (importer.chain.length > MAX_SITEFILE_IMPORT_DEPTH) {
+    throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile imports nest more than ${MAX_SITEFILE_IMPORT_DEPTH} levels deep`, spec.span);
   }
   const { plan: p } = planImportedSitefile(spec, new TextDecoder().decode(sitefileBytes), label, refs);
   p.warnings.forEach(env.remote.warn);
@@ -1347,7 +1377,7 @@ async function loadSitefileImport(spec: ImportSpec, importer: Importer, refs: re
 
 /** The resource an `AS sitefile` import stands for (provenance): its Sitefile, with the unit's digest. */
 function unitResource(unit: Unit): Resource {
-  return { kind: 'file', bytes: unit.sitefileBytes, mode: 0o644, basename: 'Sitefile', provenance: { ...unit.provenance, digest: unit.digest } };
+  return { kind: 'file', bytes: unit.sitefileBytes, mode: 0o644, basename: path.posix.basename(unit.label), provenance: { ...unit.provenance, digest: unit.digest } };
 }
 
 function isHostDirectory(p: string): boolean {
@@ -1362,9 +1392,10 @@ function isHostDirectory(p: string): boolean {
  * Where an imported Sitefile is read from by `vendor` and `outdated`, which never build it: a directory of
  * a local context, or a directory of a Git tree held in memory.
  */
-export type SitefileSource =
+export type SitefileSource = { readonly names: readonly string[] } & (
   | { readonly kind: 'local'; readonly local: LocalContext; readonly scope: LabelScope; readonly label: string; readonly chain: ReadonlyArray<{ readonly id: string; readonly label: string }> }
-  | { readonly kind: 'tree'; readonly tree: Tree; readonly dir: string; readonly scope: LabelScope; readonly label: string; readonly chain: ReadonlyArray<{ readonly id: string; readonly label: string }> };
+  | { readonly kind: 'tree'; readonly tree: Tree; readonly dir: string; readonly scope: LabelScope; readonly label: string; readonly chain: ReadonlyArray<{ readonly id: string; readonly label: string }> }
+);
 
 /** The source of the build's own Sitefile, for {@link readImportedSitefile}. */
 export async function rootSitefileSource(options: BuildOptions, label: string, sitefilePath: string): Promise<SitefileSource> {
@@ -1373,7 +1404,7 @@ export async function rootSitefileSource(options: BuildOptions, label: string, s
   });
   const local = await LocalContext.open(contextReal, { ignore: ['.git'], allowHardlinks: options.allowHardlinks ?? false });
   const id = options.sitefile === undefined ? contextReal : await realpathLoose(sitefilePath);
-  return { kind: 'local', local, scope: rootScope(options, label), label, chain: [{ id, label }] };
+  return { kind: 'local', names: effectiveRecipeNames(options.recipeNames), local, scope: rootScope(options, label), label, chain: [{ id, label }] };
 }
 
 /**
@@ -1390,7 +1421,7 @@ export async function readImportedSitefile(
   let scope: LabelScope;
   let id: string;
   let display: string;
-  let bytes: Uint8Array | undefined;
+  let found: { name: string; bytes: Uint8Array } | undefined;
   let make: (label: string, chain: SitefileSource['chain']) => SitefileSource;
   if (spec.location.kind === 'git') {
     const loc = spec.location;
@@ -1402,8 +1433,8 @@ export async function readImportedSitefile(
     const tree = Tree.fromFiles(selection.files.map(([p, f]) => [p, makeFile(f.bytes, 'git', f.mode)] as const));
     scope = { prefix: `git+${loc.repo}#${commit}:`, dir: loc.path };
     id = `${scope.prefix}${loc.path}`;
-    bytes = tree.get('/Sitefile')?.bytes;
-    make = (label, chain) => ({ kind: 'tree', tree, dir: '', scope, label, chain });
+    found = findRecipeInTree(tree, '/', from.names);
+    make = (label, chain) => ({ kind: 'tree', names: from.names, tree, dir: '', scope, label, chain });
   } else if (spec.location.kind === 'local') {
     const rel = spec.location.path;
     display = rel === '' ? `'./'` : `'./${rel}'`;
@@ -1415,14 +1446,8 @@ export async function readImportedSitefile(
       const real = await from.local.realPath(rel, spec.span);
       id = real;
       const local = await LocalContext.open(real, { ignore: ['.git'] });
-      bytes = await local.readFile('Sitefile', spec.span).then(
-        (f) => f.bytes,
-        (e: unknown) => {
-          if (e instanceof SitefileError && e.code === 'E_NOT_FOUND') return undefined;
-          throw e;
-        },
-      );
-      make = (label, chain) => ({ kind: 'local', local, scope, label, chain });
+      found = await readRecipeIn(local, from.names, spec.span);
+      make = (label, chain) => ({ kind: 'local', names: from.names, local, scope, label, chain });
     } else {
       const dir = path.posix.join(from.dir, rel).replace(/^\.$/, '');
       const at = dir === '' ? '/' : '/' + dir;
@@ -1431,14 +1456,16 @@ export async function readImportedSitefile(
       }
       if (!from.tree.isDirectory(at)) throw new SitefileError('E_NOT_FOUND', `'${display.slice(1, -1)}' does not exist in the build context`, spec.span);
       id = `${from.scope.prefix}${scope.dir}`;
-      bytes = from.tree.get(at === '/' ? '/Sitefile' : `${at}/Sitefile`)?.bytes;
+      found = findRecipeInTree(from.tree, at, from.names);
       const tree = from.tree;
-      make = (label, chain) => ({ kind: 'tree', tree, dir, scope, label, chain });
+      make = (label, chain) => ({ kind: 'tree', names: from.names, tree, dir, scope, label, chain });
     }
   } else {
     throw new SitefileError('E_PROTOCOL', `IMPORT ${spec.name}: AS sitefile reads a context directory or a git+https:// repository, not a URL`, spec.span);
   }
-  const label = sitefileLabel(scope);
+  if (found === undefined) throw noRecipeInImport(spec, display, from.names);
+  const bytes = found.bytes;
+  const label = sitefileLabel(scope, found.name);
   const seen = from.chain.findIndex((c) => c.id === id);
   if (seen !== -1) {
     throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile import cycle: ${[...from.chain.slice(seen).map((c) => c.label), label].join(' -> ')}`, spec.span);
@@ -1446,7 +1473,6 @@ export async function readImportedSitefile(
   if (from.chain.length > MAX_SITEFILE_IMPORT_DEPTH) {
     throw new SitefileError('E_VALIDATION', `IMPORT ${spec.name}: Sitefile imports nest more than ${MAX_SITEFILE_IMPORT_DEPTH} levels deep`, spec.span);
   }
-  if (bytes === undefined) throw new SitefileError('E_NOT_FOUND', `IMPORT ${spec.name}: ${display} has no Sitefile`, spec.span);
   const { plan: p } = planImportedSitefile(spec, new TextDecoder().decode(bytes), label, refs);
   return { plan: p, source: make(label, [...from.chain, { id, label }]) };
 }

@@ -1,0 +1,5 @@
+# IMPORT … AS sitefile from Git reads the configured recipe names (#334): the repository's theme/ has a
+# Stockerfile and no Sitefile, and so does the directory it imports. Run with SITEFILE_RECIPE_NAMES=Stockerfile,Sitefile.
+IMPORT theme FROM git+${HTTPS}/named-stages.git#v1:theme AS sitefile
+STAGE site FROM theme+assets
+EXPORT /

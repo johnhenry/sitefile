@@ -164,6 +164,16 @@ export async function startServers(root, dir) {
       'README.md': 'shared stages\n',
     });
     gitRepos.set('/stages.git', stages);
+    // The same shape with another recipe name, for net-recipe-names-import-git (#334): theme/ has a Stockerfile
+    // only and imports ./inner (a Stockerfile too), so a Git checkout and a tree inside it are both searched.
+    const named = new gitServer.MemRepo();
+    const namedCommit = named.commit({
+      'theme/Stockerfile': 'IMPORT inner FROM ./inner AS sitefile\nSTAGE assets FROM inner+leaf\nRENDER <<CSS TO /theme.css\n:root { --from: git-stockerfile; }\nCSS\nEXPORT /\n',
+      'theme/inner/Stockerfile': 'STAGE leaf\nRENDER <<TXT TO /leaf.txt\ninner Stockerfile\nTXT\nEXPORT /\n',
+      'README.md': 'named stages\n',
+    });
+    named.tag('v1', namedCommit);
+    gitRepos.set('/named-stages.git', named);
     // The other origin reports whether any credential arrived.
     other = https.createServer({ cert, key }, (req, res) => {
       const got = req.headers['x-api-key'] !== undefined || req.headers.authorization !== undefined;

@@ -104,6 +104,17 @@ fn the_default_is_sitefile_and_a_process_wide_list_is_used_in_order() {
         .unwrap()
         .file
         .ends_with("Stockerfile"));
+    // The language server's go to definition on `theme+stage` follows the same list.
+    t.write("theme/Stockerfile", "STAGE assets\nEXPORT /\n");
+    let src = "IMPORT theme FROM ./theme AS sitefile\nSTAGE s FROM theme+assets\nEXPORT /\n";
+    let ix = sitefile::lsp::index::build(&sitefile::lsp::text::Lines::new(src));
+    let uri = format!("file://{}", t.0.join("Stockerfile").display());
+    let d = sitefile::lsp::features::definition(&ix, &uri, 1, 20).expect("definition");
+    assert!(
+        d["uri"].as_str().unwrap().ends_with("Stockerfile")
+            && d["uri"].as_str().unwrap().contains("theme"),
+        "{d}"
+    );
     // An explicit list on the options beats the process-wide one.
     assert_eq!(
         built(&opts(&ctx, names(&["Sitefile"]))),
@@ -189,6 +200,100 @@ fn the_error_names_the_files_tried() {
         e.message(),
         format!("cannot read Sitefile '{}'", t.0.join("Sitefile").display())
     );
+}
+
+// ------------------------------------------------------- IMPORT … AS sitefile (#334)
+
+const THEME: &str = "STAGE assets\nRENDER <<T TO /t.txt\nfrom NAME\nT\nEXPORT /\n";
+
+fn theme(name: &str) -> String {
+    THEME.replace("NAME", name)
+}
+
+fn content(o: &BuildOptions, path: &str) -> String {
+    let r = build(o).unwrap();
+    String::from_utf8(r.output.get(path).unwrap().bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn an_imported_directory_is_searched_by_the_same_list() {
+    let t = Tmp::new();
+    t.write(
+        "Stockerfile",
+        "IMPORT a FROM ./a AS sitefile\nIMPORT b FROM ./b AS sitefile\nSTAGE s FROM a+assets\nCOPY --from=b+assets / /b/\nEXPORT /\n",
+    );
+    t.write("a/Stockerfile", &theme("a-stockerfile"));
+    t.write("b/Stockerfile", &theme("b-stockerfile"));
+    t.write("b/Sitefile", &theme("b-sitefile"));
+    let ctx = t.0.display().to_string();
+    let o = opts(&ctx, names(&["Stockerfile", "Sitefile"]));
+    assert_eq!(content(&o, "/t.txt"), "from a-stockerfile\n");
+    assert_eq!(content(&o, "/b/t.txt"), "from b-stockerfile\n");
+    let r = build(&o).unwrap();
+    assert!(
+        r.output
+            .get("/t.txt")
+            .unwrap()
+            .origin
+            .contains("a/Stockerfile:2 RENDER"),
+        "{:?}",
+        r.output.get("/t.txt").unwrap().origin
+    );
+    // The other order reads b's Sitefile.
+    t.write(
+        "Sitefile",
+        "IMPORT b FROM ./b AS sitefile\nSTAGE s FROM b+assets\nEXPORT /\n",
+    );
+    let o = opts(&ctx, names(&["Sitefile", "Stockerfile"]));
+    assert_eq!(content(&o, "/t.txt"), "from b-sitefile\n");
+}
+
+#[test]
+fn an_imported_directory_without_a_name_of_the_list() {
+    let t = Tmp::new();
+    t.write(
+        "Sitefile",
+        "IMPORT a FROM ./a AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n",
+    );
+    t.write("a/Stockerfile", &theme("a"));
+    let ctx = t.0.display().to_string();
+    // The default list reads only Sitefile, with the message it always had.
+    let e = build(&opts(&ctx, names(DEFAULT_RECIPE_NAMES)))
+        .err()
+        .unwrap();
+    assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
+    assert!(
+        e.message().ends_with("IMPORT a: './a' has no Sitefile"),
+        "{}",
+        e.message()
+    );
+    // A longer list names everything it tried.
+    t.write("a/Stockerfile", "");
+    fs::remove_file(t.0.join("a/Stockerfile")).unwrap();
+    t.write("a/x.txt", "x");
+    let e = build(&opts(&ctx, names(&["Stockerfile", "Sitefile"])))
+        .err()
+        .unwrap();
+    assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
+    assert!(
+        e.message()
+            .ends_with("IMPORT a: './a' has no recipe (tried: Stockerfile, Sitefile)"),
+        "{}",
+        e.message()
+    );
+    // A directory of that name is skipped; a symlink out of the imported directory is refused.
+    t.write("a/Sitefile", &theme("a-sitefile"));
+    t.write("a/Stockerfile/x", "x");
+    let o = opts(&ctx, names(&["Stockerfile", "Sitefile"]));
+    assert_eq!(content(&o, "/t.txt"), "from a-sitefile\n");
+    #[cfg(unix)]
+    {
+        fs::remove_dir_all(t.0.join("a/Stockerfile")).unwrap();
+        t.write("outside/Stockerfile", &theme("outside"));
+        std::os::unix::fs::symlink("../outside/Stockerfile", t.0.join("a/Stockerfile")).unwrap();
+        let e = build(&o).err().unwrap();
+        assert_ne!(e.code, ErrorCode::E_NOT_FOUND, "{}", e.message());
+    }
 }
 
 // ------------------------------------------------------------------ the CLI
