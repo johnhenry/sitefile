@@ -24,7 +24,7 @@
 //! grace period and fail. When the starting process exits first (the CLI),
 //! the worker is re-parented and keeps running.
 
-use crate::bucket::{bucket_label, parse_bucket_source, scan_directory, Buckets};
+use crate::bucket::{bucket_label, parse_bucket_source, scan_directory, BucketReadCache, Buckets};
 use crate::digest::sha256;
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::export::exporter::random_hex;
@@ -69,6 +69,9 @@ pub enum ServerSource {
         name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix: Option<String>,
+        /// `--max-bytes`: most bytes held in memory (absent: the default).
+        #[serde(default, rename = "maxBytes", skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<u64>,
     },
 }
 
@@ -969,12 +972,48 @@ pub fn load_served_tree_with(
         ServerSource::Archive { path } => {
             load_archive_tree_opts(Path::new(path), &DEFAULT_ARCHIVE_LIMITS, options)
         }
-        ServerSource::Bucket { name, prefix } => {
-            let segs = bucket_prefix_segments(prefix.as_deref());
-            let tree = Buckets::open(store).load_tree(name, &segs)?;
-            served(tree, &bucket_label(name, prefix.as_deref()), options)
-        }
+        ServerSource::Bucket { .. } => load_bucket_served(store, source, options, None),
     }
+}
+
+/// The tree a bucket source serves. With a `cache` (a server's files read so far) only the files that changed are read
+/// and the rest is shared with the last load.
+pub fn load_bucket_served(
+    store: &Store,
+    source: &ServerSource,
+    options: &ServedTreeOptions,
+    cache: Option<&mut BucketReadCache>,
+) -> Result<Tree> {
+    let ServerSource::Bucket {
+        name,
+        prefix,
+        max_bytes,
+    } = source
+    else {
+        return Err(SitefileError::plain(E_SERVER, "not a bucket source"));
+    };
+    let segs = bucket_prefix_segments(prefix.as_deref());
+    let tree = Buckets::open(store).load_tree(name, &segs, cache, *max_bytes, false)?;
+    served(tree, &bucket_label(name, prefix.as_deref()), options)
+}
+
+/// [`load_served_site`], where a bucket source reads only the files that changed since `cache` (a server's files
+/// read so far) and shares the rest.
+pub fn load_served_site_cached(
+    store: &Store,
+    source: &ServerSource,
+    options: &ServedTreeOptions,
+    cache: &std::sync::Mutex<BucketReadCache>,
+) -> Result<ServedSite> {
+    if matches!(source, ServerSource::Bucket { .. }) {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let tree = load_bucket_served(store, source, options, Some(&mut guard))?;
+        return Ok(ServedSite {
+            tree,
+            content: None,
+        });
+    }
+    load_served_site(store, source, options)
 }
 
 /// The segments of a bucket source's prefix (`docs/en`), none for the whole bucket.
@@ -1031,12 +1070,11 @@ pub fn served_last_modified(store: &Store, source: &ServerSource) -> Option<i64>
             walk(Path::new(path), &mut newest);
             newest
         }
-        ServerSource::Bucket { name, prefix } => {
+        ServerSource::Bucket { name, prefix, .. } => {
             let segs = bucket_prefix_segments(prefix.as_deref());
             let dir = Buckets::open(store).resolve_directory(name, &segs).ok()?;
             let mut newest = None;
-            let files =
-                scan_directory(&dir, &format!("bucket:{name}"), &segs, false).unwrap_or_default();
+            let files = scan_directory(&dir, name, &segs, None).unwrap_or_default();
             for f in files {
                 if f.path
                     .split('/')
@@ -1161,7 +1199,11 @@ pub fn resolve_source(store: &Store, arg: &str) -> Result<(String, ServerSource)
             .resolve_directory(&name, &bucket_prefix_segments(prefix.as_deref()))?;
         return Ok((
             bucket_label(&name, prefix.as_deref()),
-            ServerSource::Bucket { name, prefix },
+            ServerSource::Bucket {
+                name,
+                prefix,
+                max_bytes: None,
+            },
         ));
     }
     if looks_like_dir(arg) {

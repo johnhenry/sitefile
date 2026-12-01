@@ -3,7 +3,10 @@
 // The tests that start detached servers are Unix-only (docs/RUST.md, "Windows"); their helpers go unused on Windows.
 #![cfg_attr(not(unix), allow(dead_code, unused_imports))]
 
-use sitefile::bucket::{check_bucket_name, check_bucket_path, parse_bucket_source};
+use sitefile::bucket::{
+    check_bucket_name, check_bucket_path, follow_bucket, parse_bucket_source, read_regular,
+    BucketReadCache, Buckets, BEFORE_READ, FILE_READS,
+};
 use sitefile::error::ErrorCode;
 use std::fs;
 use std::io::{Read, Write};
@@ -622,8 +625,11 @@ fn expect_escape(r: &Out, what: &str) {
     assert_eq!(r.code, 1, "{what}: {}", r.stderr);
     assert!(
         r.stderr.starts_with("error[E_PATH_ESCAPE]: ")
-            && r.stderr
-                .contains("is a symbolic link; a bucket never follows symbolic links\n"),
+            && (r
+                .stderr
+                .contains("is a symbolic link; a bucket never follows symbolic links\n")
+                || (r.stderr.contains("has a link at /")
+                    && r.stderr.contains("remove it with \"sitefile bucket rm b/"))),
         "{what}: {}",
         r.stderr
     );
@@ -773,8 +779,12 @@ fn a_planted_hard_link_is_not_read_and_replacing_it_leaves_the_other_name_alone(
         assert_eq!(r.code, 1, "{what}: {}", r.stderr);
         assert!(
             r.stderr.starts_with("error[E_HARDLINK]: ")
-                && r.stderr
-                    .contains("has 2 hard links and may alias a file outside the bucket"),
+                && (r
+                    .stderr
+                    .contains("has 2 hard links and may alias a file outside the bucket")
+                    || r.stderr.contains(
+                        "has a link at /hard.txt: remove it with \"sitefile bucket rm b/hard.txt\""
+                    )),
             "{what}: {}",
             r.stderr
         );
@@ -919,7 +929,7 @@ fn snapshot_needs_a_tag_applies_labels_warns_about_hidden_files_and_leaks_nothin
         ],
     );
     assert_eq!(r.code, 0, "{}", r.stderr);
-    assert_eq!(r.stderr, "warning: the snapshot holds a hidden file (/.env); a bucket does not serve hidden files, but an image does\n");
+    assert_eq!(r.stderr, "warning: left out 1 hidden file (/.env); --include-hidden puts it in the image, which serves every file it holds\n");
     let info = run(&t, &["image", "inspect", "b:1", "--json"]).stdout;
     assert!(
         info.contains("\"root\": \"/www\"") || info.contains("\"/www\""),
@@ -1108,7 +1118,7 @@ fn serve_bucket_honours_site_files_hides_hidden_files_follows_changes_and_keeps_
         assert_eq!(get(port, "/").2, "v2");
         assert_eq!(get(port, "/planted/secret.txt").0, 404);
         let logs = run(&t, &["server", "logs", "bs"]).stdout;
-        assert!(logs.contains("warning: error[E_PATH_ESCAPE]: 'bucket:site/planted' is a symbolic link; a bucket never follows symbolic links; serving the last good copy"), "{logs}");
+        assert!(logs.contains("warning: error[E_PATH_ESCAPE]: bucket 'site' has a link at /planted: remove it with \"sitefile bucket rm site/planted\"; serving the last good copy"), "{logs}");
         fs::remove_file(t.home().join("buckets/site/planted")).unwrap();
         put(&t, "site/index.html", "v3");
         until(port, "/", |_, b| b == "v3");
@@ -1379,4 +1389,645 @@ fn buckets_are_left_alone_by_the_image_commands() {
         (Some(2), Some(0))
     );
     assert!(row["bytes"].as_u64().unwrap() >= 7);
+}
+
+/// The tests that read buckets in this process share the read counter and the read hook: one at a time.
+static LIB: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+// ---------------------------------------------------------------- review fixes: swap, hidden files, conflicts, links, size
+
+fn run_env(t: &Tmp, args: &[&str], env: &[(&str, &str)]) -> Out {
+    let o = Command::new(BIN)
+        .args(args)
+        .current_dir(t.path())
+        .env("SITEFILE_HOME", t.home())
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    Out {
+        code: o.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&o.stdout).into(),
+        stderr: String::from_utf8_lossy(&o.stderr).into(),
+    }
+}
+
+/// Everything under a bucket on disk, directories (empty ones too) and file contents: two equal states mean no byte changed.
+fn disk_state(t: &Tmp, name: &str) -> Vec<String> {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
+        let mut names: Vec<_> = fs::read_dir(dir).unwrap().flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for e in names {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if e.file_type().unwrap().is_dir() {
+                out.push(format!("d {rel}/{n}"));
+                walk(&e.path(), &format!("{rel}/{n}"), out);
+            } else {
+                out.push(format!(
+                    "f {rel}/{n} {}",
+                    fs::read_to_string(e.path()).unwrap()
+                ));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&t.home().join("buckets").join(name), "", &mut out);
+    out
+}
+
+fn set_mtime_old(p: &Path) {
+    // Two hours ago, as a long-dead crash would have left it.
+    let f = fs::File::open(p).unwrap();
+    f.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+}
+
+#[test]
+fn a_crash_at_any_point_of_a_batch_swap_loses_nothing() {
+    for (point, want_new) in [
+        ("swap-journal", false),
+        ("swap-displaced", false),
+        ("swap-placed", true),
+    ] {
+        let t = Tmp::new();
+        run(&t, &["bucket", "create", "b"]);
+        put(&t, "b/a.txt", "old");
+        put(&t, "b/keep/k.txt", "keep");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(src.join("fresh.txt"), "fresh").unwrap();
+        let crashed = run_env(
+            &t,
+            &[
+                "bucket",
+                "put",
+                "b",
+                src.to_str().unwrap(),
+                "--overwrite",
+                "--batch",
+            ],
+            &[("SITEFILE_TEST_CRASH", point)],
+        );
+        assert_eq!(crashed.code, 86, "{point}: {}", crashed.stderr);
+        for d in [".tmp", ".staging", ".swap"] {
+            if let Ok(rd) = fs::read_dir(t.home().join("buckets").join(d)) {
+                for e in rd.flatten() {
+                    set_mtime_old(&e.path());
+                }
+            }
+        }
+        assert_eq!(run(&t, &["bucket", "create", "other"]).code, 0, "{point}");
+        let ls = run(&t, &["bucket", "ls", "b", "-q"]);
+        assert_eq!(ls.code, 0, "{point}: {}", ls.stderr);
+        if want_new {
+            assert_eq!(ls.stdout, "/a.txt\n/fresh.txt\n/keep/k.txt\n", "{point}");
+            assert_eq!(
+                run(&t, &["bucket", "get", "b/a.txt"]).stdout,
+                "new",
+                "{point}"
+            );
+        } else {
+            assert_eq!(ls.stdout, "/a.txt\n/keep/k.txt\n", "{point}");
+            assert_eq!(
+                run(&t, &["bucket", "get", "b/a.txt"]).stdout,
+                "old",
+                "{point}"
+            );
+        }
+        assert_eq!(
+            run(&t, &["bucket", "get", "b/keep/k.txt"]).stdout,
+            "keep",
+            "{point}"
+        );
+        assert_eq!(
+            fs::read_dir(t.home().join("buckets/.swap"))
+                .unwrap()
+                .count(),
+            0,
+            "{point}"
+        );
+        fs::write(src.join("a.txt"), "newer").unwrap();
+        let again = run(
+            &t,
+            &[
+                "bucket",
+                "put",
+                "b",
+                src.to_str().unwrap(),
+                "--overwrite",
+                "--batch",
+            ],
+        );
+        assert_eq!(again.code, 0, "{point}: {}", again.stderr);
+        assert_eq!(
+            run(&t, &["bucket", "get", "b/a.txt"]).stdout,
+            "newer",
+            "{point}"
+        );
+        assert_eq!(
+            run(&t, &["bucket", "get", "b/keep/k.txt"]).stdout,
+            "keep",
+            "{point}"
+        );
+    }
+}
+
+#[test]
+fn a_crash_after_the_first_rename_is_recovered_by_a_reader() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/a.txt", "old");
+    let src = t.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "new").unwrap();
+    let crashed = run_env(
+        &t,
+        &[
+            "bucket",
+            "put",
+            "b",
+            src.to_str().unwrap(),
+            "--overwrite",
+            "--batch",
+        ],
+        &[("SITEFILE_TEST_CRASH", "swap-displaced")],
+    );
+    assert_eq!(crashed.code, 86);
+    assert!(
+        !exists(&t.home().join("buckets/b")),
+        "the crash left no bucket directory"
+    );
+    assert_eq!(run(&t, &["bucket", "get", "b/a.txt"]).stdout, "old");
+    assert_eq!(
+        fs::read_to_string(t.home().join("buckets/b/a.txt")).unwrap(),
+        "old"
+    );
+}
+
+#[test]
+fn a_reader_during_batch_sees_the_old_tree_or_the_new_one_never_neither() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    use sitefile::tree::make_file;
+    let t = Tmp::new();
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let b = Buckets::open(&store);
+    b.create("b").unwrap();
+    b.put_file("b", &["f.txt".into()], &mut "v0".as_bytes(), 0o644, 100)
+        .unwrap();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (d2, s2) = (done.clone(), store.clone());
+    let reader = std::thread::spawn(move || {
+        let b = Buckets::open(&s2);
+        let (mut reads, mut seen) = (0, std::collections::BTreeSet::new());
+        while !d2.load(Ordering::SeqCst) {
+            let (bytes, _) = b
+                .get("b", &["f.txt".into()])
+                .expect("get never fails during a swap");
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(text.starts_with('v'), "{text}");
+            let tree = b
+                .load_tree("b", &[], None, None, false)
+                .expect("load never fails during a swap");
+            assert!(String::from_utf8_lossy(&tree.get("/f.txt").unwrap().bytes).starts_with('v'));
+            seen.insert(text);
+            reads += 1;
+        }
+        (reads, seen.len())
+    });
+    for i in 1..=40 {
+        std::thread::sleep(Duration::from_millis(8));
+        let change = sitefile::bucket::BucketChange {
+            writes: vec![(
+                "/f.txt".to_string(),
+                make_file(format!("v{i}").into_bytes(), "test", 0o644),
+            )],
+            delete_others: false,
+        };
+        b.apply("b", &change, true, true).unwrap();
+    }
+    done.store(true, Ordering::SeqCst);
+    let (reads, versions) = reader.join().unwrap();
+    assert!(
+        reads > 10 && versions > 1,
+        "{reads} reads, {versions} versions"
+    );
+}
+
+#[test]
+fn restore_refuses_before_writing_when_an_empty_directory_is_in_the_way() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "src"]);
+    put(&t, "src/a.txt", "first");
+    put(&t, "src/index.html", "page");
+    put(&t, "src/docs/guide.txt", "guide");
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "src", "-t", "img:1"]).code,
+        0
+    );
+    run(&t, &["bucket", "create", "dst"]);
+    fs::create_dir(t.home().join("buckets/dst/index.html")).unwrap();
+    let before = disk_state(&t, "dst");
+    for extra in [
+        vec![],
+        vec!["--overwrite"],
+        vec!["--batch"],
+        vec!["--overwrite", "--batch", "--delete"],
+    ] {
+        let mut args = vec!["bucket", "restore", "img:1", "dst"];
+        args.extend(extra.iter());
+        let r = run(&t, &args);
+        assert_eq!(
+            r.stderr, "error[E_CONFLICT]: cannot write '/index.html': it is a directory\n",
+            "{extra:?}"
+        );
+        assert_eq!(
+            disk_state(&t, "dst"),
+            before,
+            "{extra:?}: byte-identical after the refusal"
+        );
+    }
+    fs::remove_dir(t.home().join("buckets/dst/index.html")).unwrap();
+    fs::create_dir(t.home().join("buckets/dst/Docs")).unwrap();
+    let before = disk_state(&t, "dst");
+    for extra in [vec![], vec!["--overwrite"], vec!["--batch"]] {
+        let mut args = vec!["bucket", "restore", "img:1", "dst"];
+        args.extend(extra.iter());
+        let r = run(&t, &args);
+        assert_eq!(r.stderr, "error[E_PATH_COLLISION]: '/docs' differs only in case from '/Docs'; case-insensitive file systems cannot hold both\n", "{extra:?}");
+        assert_eq!(disk_state(&t, "dst"), before, "{extra:?}");
+    }
+    let dir = t.path().join("d");
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::write(dir.join("a.txt"), "x").unwrap();
+    fs::write(dir.join("docs/g.txt"), "x").unwrap();
+    let r = run(
+        &t,
+        &["bucket", "put", "dst", dir.to_str().unwrap(), "--overwrite"],
+    );
+    assert_eq!(r.code, 1);
+    assert_eq!(disk_state(&t, "dst"), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn one_planted_link_makes_that_bucket_say_so_and_the_others_are_still_listed() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "good"]);
+    put(&t, "good/index.html", "fine");
+    run(&t, &["bucket", "create", "bad"]);
+    put(&t, "bad/index.html", "fine");
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, t.home().join("buckets/bad/planted")).unwrap();
+    let sentence =
+        "bucket 'bad' has a link at /planted: remove it with \"sitefile bucket rm bad/planted\"";
+    let r = run(&t, &["bucket", "ls"]);
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stdout
+            .starts_with("NAME  FILES  SIZE  CREATED\nbad   -      -     "),
+        "{}",
+        r.stdout
+    );
+    assert!(r.stdout.contains("\ngood  1      4B    "), "{}", r.stdout);
+    assert_eq!(r.stderr, format!("warning: {sentence}\n"));
+    let json: serde_json::Value =
+        serde_json::from_str(&run(&t, &["bucket", "ls", "--json"]).stdout).unwrap();
+    assert_eq!(json[0]["problem"], sentence);
+    assert!(json[1].get("problem").is_none());
+    let src = t.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("n.txt"), "n").unwrap();
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "good", "-t", "g:1"]).code,
+        0
+    );
+    for args in [
+        vec!["bucket", "restore", "g:1", "bad"],
+        vec!["bucket", "put", "bad", src.to_str().unwrap()],
+        vec!["bucket", "snapshot", "bad", "-t", "b:1"],
+        vec!["bucket", "ls", "bad"],
+        vec!["serve", "-d", "bucket:bad"],
+    ] {
+        let r = run(&t, &args);
+        assert_eq!(
+            r.stderr,
+            format!("error[E_PATH_ESCAPE]: {sentence}\n"),
+            "{args:?}"
+        );
+    }
+    assert_eq!(run(&t, &["bucket", "rm", "bad/planted"]).code, 0);
+    assert_eq!(run(&t, &["bucket", "ls"]).stderr, "");
+    assert_eq!(
+        run(&t, &["bucket", "put", "bad", src.to_str().unwrap()]).code,
+        0
+    );
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_link_makes_the_bucket_say_so_in_ls() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "bad"]);
+    put(&t, "bad/a.txt", "a");
+    let outside = t.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("s.txt"), "s").unwrap();
+    fs::hard_link(outside.join("s.txt"), t.home().join("buckets/bad/hard.txt")).unwrap();
+    let r = run(&t, &["bucket", "ls"]);
+    assert_eq!(r.code, 0);
+    assert_eq!(r.stderr, "warning: bucket 'bad' has a link at /hard.txt: remove it with \"sitefile bucket rm bad/hard.txt\"\n");
+}
+
+#[test]
+fn snapshot_leaves_hidden_files_out_so_an_image_never_serves_a_dotfile() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "page");
+    put(&t, "b/.env", "TOKEN=1");
+    put(&t, "b/.git/config", "[core]");
+    put(&t, "b/sub/.secret", "s");
+    put(&t, "b/.well-known/security.txt", "contact");
+    let r = run(&t, &["bucket", "snapshot", "b", "-t", "b:1"]);
+    assert!(
+        r.stdout.starts_with("Tagged b:1 ") && r.stdout.ends_with(" (2 files)\n"),
+        "{}",
+        r.stdout
+    );
+    assert_eq!(r.stderr, "warning: left out 3 hidden files (/.env, /.git/config, /sub/.secret); --include-hidden puts them in the image, which serves every file it holds\n");
+    let status = |image: &str, target: &str| -> i64 {
+        let req = format!("[{{\"method\":\"GET\",\"target\":\"{target}\"}}]");
+        let a = run_stdin(&t, &["serve", image, "--respond-stdin"], &req);
+        let v: serde_json::Value = serde_json::from_str(&a.stdout).unwrap();
+        v[0]["status"].as_i64().unwrap()
+    };
+    for p in ["/.env", "/.git/config", "/sub/.secret"] {
+        assert_eq!(status("b:1", p), 404, "{p}");
+    }
+    assert_eq!(status("b:1", "/.well-known/security.txt"), 200);
+    assert_eq!(status("b:1", "/"), 200);
+    assert_eq!(
+        run(
+            &t,
+            &["bucket", "snapshot", "b", "-t", "b:2", "--include-hidden"]
+        )
+        .code,
+        0
+    );
+    assert_eq!(status("b:2", "/.env"), 200);
+}
+
+#[test]
+fn snapshot_equals_build_of_the_recipe_that_copies_the_files_without_the_hidden_ones() {
+    let t = Tmp::new();
+    let ctx = t.path().join("ctx/site");
+    fs::create_dir_all(ctx.join("files/.well-known")).unwrap();
+    fs::create_dir_all(ctx.join("files/sub/.cache")).unwrap();
+    for (p, c) in [
+        ("index.html", "i"),
+        (".env", "e"),
+        (".well-known/s.txt", "s"),
+        ("sub/a.css", "a"),
+        ("sub/.dot", "d"),
+        ("sub/.cache/x", "x"),
+    ] {
+        fs::write(ctx.join("files").join(p), c).unwrap();
+    }
+    fs::write(
+        ctx.join("Sitefile"),
+        "FROM scratch\nCOPY --exclude=.* --exclude=!.well-known ./files/ /\nEXPORT /\n",
+    )
+    .unwrap();
+    assert_eq!(
+        run(&t, &["build", ctx.to_str().unwrap(), "-t", "site:built"]).code,
+        0
+    );
+    run(&t, &["bucket", "create", "site"]);
+    assert_eq!(
+        run(
+            &t,
+            &["bucket", "put", "site", ctx.join("files").to_str().unwrap()]
+        )
+        .code,
+        0
+    );
+    assert_eq!(
+        run(&t, &["bucket", "snapshot", "site", "-t", "site:snap"]).code,
+        0
+    );
+    let list = run(&t, &["images", "--digests"]).stdout;
+    let id_of = |tag: &str| -> String {
+        list.lines()
+            .find(|l| l.split_whitespace().take(2).collect::<Vec<_>>() == ["site", tag])
+            .and_then(|l| l.split_whitespace().nth(3))
+            .unwrap_or_else(|| panic!("no {tag} in {list}"))
+            .to_string()
+    };
+    assert_eq!(id_of("snap"), id_of("built"));
+}
+
+#[test]
+fn a_reload_reads_only_the_files_that_changed_and_a_size_cap_is_an_error_before_any_read() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tmp::new();
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let b = Buckets::open(&store);
+    b.create("big").unwrap();
+    for i in 0..20 {
+        b.put_file(
+            "big",
+            &["d".into(), format!("f{i}.txt")],
+            &mut format!("file {i}").as_bytes(),
+            0o644,
+            100,
+        )
+        .unwrap();
+    }
+    let mut cache = BucketReadCache::new();
+    let reads = || FILE_READS.load(Ordering::SeqCst);
+    let r0 = reads();
+    let t1 = b
+        .load_tree("big", &[], Some(&mut cache), None, false)
+        .unwrap();
+    assert_eq!(reads() - r0, 20, "the first load reads every file");
+    let r0 = reads();
+    let t2 = b
+        .load_tree("big", &[], Some(&mut cache), None, false)
+        .unwrap();
+    assert_eq!(reads() - r0, 0, "an unchanged bucket reads no file");
+    for (p, n) in t1.entries() {
+        assert!(
+            std::sync::Arc::ptr_eq(&t2.get(p).unwrap().bytes, &n.bytes),
+            "{p} is the same bytes, not a copy"
+        );
+    }
+    b.put_file(
+        "big",
+        &["d".into(), "f3.txt".into()],
+        &mut "changed!".as_bytes(),
+        0o644,
+        100,
+    )
+    .unwrap();
+    let r0 = reads();
+    let t3 = b
+        .load_tree("big", &[], Some(&mut cache), None, false)
+        .unwrap();
+    assert_eq!(reads() - r0, 1, "one changed file, one read");
+    assert_eq!(&t3.get("/d/f3.txt").unwrap().bytes[..], b"changed!");
+    assert!(std::sync::Arc::ptr_eq(
+        &t3.get("/d/f4.txt").unwrap().bytes,
+        &t2.get("/d/f4.txt").unwrap().bytes
+    ));
+    let r0 = reads();
+    let e = b.load_tree("big", &[], None, Some(10), false).unwrap_err();
+    assert_eq!(e.code, ErrorCode::E_TOO_LARGE);
+    assert!(
+        e.message().starts_with("bucket:big holds ")
+            && e.message()
+                .ends_with(" bytes, more than the limit of 10 (--max-bytes raises it)"),
+        "{}",
+        e.message()
+    );
+    assert_eq!(
+        reads() - r0,
+        0,
+        "nothing is read once the listing shows it is too big"
+    );
+}
+
+#[test]
+fn max_bytes_caps_serve_snapshot_and_restore() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/index.html", "0123456789");
+    assert_eq!(run(&t, &["bucket", "snapshot", "b", "-t", "b:1"]).code, 0);
+    let big = "error[E_TOO_LARGE]: bucket:b holds 10 bytes, more than the limit of 5 (--max-bytes raises it)\n";
+    assert_eq!(
+        run(
+            &t,
+            &["bucket", "snapshot", "b", "-t", "b:2", "--max-bytes", "5"]
+        )
+        .stderr,
+        big
+    );
+    assert_eq!(
+        run(&t, &["serve", "-d", "--max-bytes", "5", "bucket:b"]).stderr,
+        big
+    );
+    assert_eq!(
+        run(&t, &["bucket", "restore", "b:1", "c", "--max-bytes", "5"]).stderr,
+        "error[E_TOO_LARGE]: the image holds 10 bytes, more than the limit of 5 (--max-bytes raises it)\n"
+    );
+    assert_eq!(run(&t, &["serve", "--max-bytes", "5", "b:1"]).code, 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_swapped_in_after_the_listing_cannot_hang_a_read() {
+    let t = Tmp::new();
+    let file = t.path().join("f");
+    fs::write(&file, "x").unwrap();
+    let st = sitefile::platform::lstat(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&file)
+        .status()
+        .unwrap()
+        .success());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f2 = file.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(
+            read_regular(&f2, &st, "'f'")
+                .map(|_| ())
+                .map_err(|e| e.message()),
+        );
+    });
+    let got = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the read hung on a FIFO");
+    assert!(got.is_err(), "{got:?}");
+    run(&t, &["bucket", "create", "b"]);
+    assert!(Command::new("mkfifo")
+        .arg(t.home().join("buckets/b/pipe"))
+        .status()
+        .unwrap()
+        .success());
+    let r = run(&t, &["bucket", "ls", "b"]);
+    assert!(
+        r.stderr.starts_with(
+            "error[E_UNSUPPORTED_FILE]: 'bucket:b/pipe' is not a regular file or directory"
+        ),
+        "{}",
+        r.stderr
+    );
+}
+
+fn vanish_b(p: &Path) {
+    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if p.file_name().is_some_and(|n| n == "vanishing-b") && !ONCE.swap(true, Ordering::SeqCst) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+#[test]
+fn a_file_that_vanishes_mid_read_is_looked_at_again_and_a_follower_retries_a_failed_reload() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tmp::new();
+    let store = sitefile::store::Store::open(t.home()).unwrap();
+    let b = Buckets::open(&store);
+    b.create("v").unwrap();
+    for n in ["vanishing-a", "vanishing-b", "vanishing-c"] {
+        b.put_file("v", &[n.into()], &mut n.as_bytes(), 0o644, 100)
+            .unwrap();
+    }
+    *BEFORE_READ.lock().unwrap() = Some(vanish_b);
+    let tree = b.load_tree("v", &[], None, None, false).unwrap();
+    *BEFORE_READ.lock().unwrap() = None;
+    assert_eq!(
+        tree.entries().map(|(p, _)| p.clone()).collect::<Vec<_>>(),
+        ["/vanishing-a", "/vanishing-c"]
+    );
+    // The follower: a reload that fails is tried again without any change, and the error is reported once.
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let errors = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (c2, e2, s2, st2) = (calls.clone(), errors.clone(), stop.clone(), store.clone());
+    let h = std::thread::spawn(move || {
+        follow_bucket(
+            &st2,
+            "v",
+            &s2,
+            Duration::from_millis(20),
+            Duration::from_millis(60),
+            &mut || {
+                if c2.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                    return Err(sitefile::error::SitefileError::plain(
+                        ErrorCode::E_NOT_FOUND,
+                        "a file vanished",
+                    ));
+                }
+                Ok(())
+            },
+            &mut |_| {
+                e2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    fs::write(t.home().join("buckets/v/vanishing-a"), "changed").unwrap(); // a change: the second call, which fails
+    let start = Instant::now();
+    while calls.load(Ordering::SeqCst) < 3 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    stop.store(true, Ordering::SeqCst);
+    h.join().unwrap();
+    assert!(
+        calls.load(Ordering::SeqCst) >= 3,
+        "the failed reload was retried"
+    );
+    assert_eq!(errors.load(Ordering::SeqCst), 1);
 }

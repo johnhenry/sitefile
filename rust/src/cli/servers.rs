@@ -11,9 +11,9 @@ use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::executor::{build, BuildOptions, Callback, LockfileSetting};
 use crate::server::{format_url, listen_shared, LiveReload, SiteServerOptions};
 use crate::servers::{
-    check_site_files, is_running, load_served_site, resolve_source, restart_detached,
-    serve_detached_with, served_last_modified, DetachedServe, ServedTreeOptions, ServerRegistry,
-    ServerState,
+    check_site_files, is_running, load_served_site, load_served_site_cached, resolve_source,
+    restart_detached, serve_detached_with, served_last_modified, DetachedServe, ServedTreeOptions,
+    ServerRegistry, ServerState,
 };
 pub use crate::servers::{parse_publish, stop_server};
 use crate::store::{now_iso, Store};
@@ -640,6 +640,7 @@ const SERVE_OPTS: &[OptSpec] = &[
     string("country"),
     flag("strict-site-files"),
     flag("keep-os-metadata"),
+    string("max-bytes"),
     strings("allowed-host"),
     strings("proxy"),
     strings("allow-hosts"),
@@ -759,6 +760,7 @@ pub const SERVE: Command = Command {
         "--html-handling <mode>       auto, force-slash, drop-slash or none: canonical page URLs (Cloudflare's modes)",
         "--country <code>  the country _redirects Country= conditions match (there is no geolocation locally)",
         "--strict-site-files  refuse to serve when a _redirects or _headers line would be ignored",
+        "--max-bytes <n>  a bucket: most bytes it may hold in memory (default 2147483648; a larger bucket is an error)",
         "--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)",
         "--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)",
         "--qr              print a QR code of the network URL (with -p 0.0.0.0:...), else of the local URL",
@@ -1041,11 +1043,26 @@ fn run_serve(v: &Parsed) -> Result<i32> {
         return usage("--name needs -d (only detached servers are tracked)");
     }
     let store = Store::open_default()?;
-    let (label, source) = if watch_detached {
+    let (label, mut source) = if watch_detached {
         watched_directory(v.positionals.first().map(String::as_str).unwrap_or("."))?
     } else {
         resolve_source(&store, &v.positionals[0])?
     };
+    if let Some(raw) = v.str("max-bytes") {
+        let crate::servers::ServerSource::Bucket { max_bytes, .. } = &mut source else {
+            return usage("--max-bytes is for a bucket (bucket:<name>)");
+        };
+        if raw.is_empty()
+            || raw.len() > 15
+            || !raw.bytes().all(|b| b.is_ascii_digit())
+            || raw.parse::<u64>().unwrap_or(0) < 1
+        {
+            return usage(format!(
+                "--max-bytes expects a number of bytes (at least 1), got '{raw}'"
+            ));
+        }
+        *max_bytes = Some(raw.parse().unwrap_or(0));
+    }
     let (watch_build, watch_page) = if watch_detached {
         detached_watch_of(v, &source)?
     } else {
@@ -1061,13 +1078,16 @@ fn run_serve(v: &Parsed) -> Result<i32> {
     let keep_os_metadata = v.flag("keep-os-metadata");
     let warn = |m: &str| err(&format!("warning: {m}\n"));
     if !v.flag("detach") {
-        let site = load_served_site(
+        // A bucket server's files read so far: a reload reads only what changed and shares the rest.
+        let bucket_cache = Arc::new(std::sync::Mutex::new(crate::bucket::BucketReadCache::new()));
+        let site = load_served_site_cached(
             &store,
             &source,
             &ServedTreeOptions {
                 keep_os_metadata,
                 warn: Some(&warn),
             },
+            &bucket_cache,
         )?;
         let tree = site.tree;
         if profile.is_none_or(|p| p.site_files) {
@@ -1160,20 +1180,21 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             crate::servers::ServerSource::Bucket { name, .. } => {
                 let (name, source, label) = (name.clone(), source.clone(), label.clone());
                 let (shared, modified, live) = (shared.clone(), modified.clone(), live.clone());
-                let stop = stop_follow.clone();
+                let (stop, bucket_cache) = (stop_follow.clone(), bucket_cache.clone());
                 Some(std::thread::spawn(move || {
                     let Ok(store) = Store::open_default() else {
                         return;
                     };
                     let warn = |m: &str| err(&format!("warning: {m}\n"));
                     let mut reload = || -> Result<()> {
-                        let next = load_served_site(
+                        let next = load_served_site_cached(
                             &store,
                             &source,
                             &ServedTreeOptions {
                                 keep_os_metadata,
                                 warn: Some(&warn),
                             },
+                            &bucket_cache,
                         )?;
                         let current = shared.read().map(|t| t.clone()).unwrap_or_default();
                         if next.tree.digest() == current.digest() {
@@ -1211,7 +1232,15 @@ fn run_serve(v: &Parsed) -> Result<i32> {
                             e.message()
                         ))
                     };
-                    crate::bucket::follow_bucket(&store, &name, &stop, &mut reload, &mut on_error);
+                    crate::bucket::follow_bucket(
+                        &store,
+                        &name,
+                        &stop,
+                        Duration::from_millis(crate::bucket::BUCKET_POLL_MS),
+                        Duration::from_millis(1000),
+                        &mut reload,
+                        &mut on_error,
+                    );
                 }))
             }
             _ => None,
@@ -2082,6 +2111,8 @@ pub fn serve_worker(id: &str) -> i32 {
         })
     });
     let current: crate::server::SharedTree = Arc::new(RwLock::new(Arc::new(Tree::empty())));
+    // A bucket server's files read so far: a reload reads only what changed and shares the rest.
+    let bucket_cache = Arc::new(std::sync::Mutex::new(crate::bucket::BucketReadCache::new()));
     let modified: Arc<RwLock<Option<i64>>> = Arc::new(RwLock::new(None));
     // A build context's `--base` / `--rewrite-base`, else what the last good build gives.
     let base: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(state.base.clone()));
@@ -2104,13 +2135,14 @@ pub fn serve_worker(id: &str) -> i32 {
                 content: None,
             }
         } else {
-            load_served_site(
+            load_served_site_cached(
                 &reg.store,
                 &state.source,
                 &ServedTreeOptions {
                     keep_os_metadata: state.keep_os_metadata,
                     warn: Some(&warn),
                 },
+                &bucket_cache,
             )?
         };
         let tree = site.tree;
@@ -2288,18 +2320,20 @@ pub fn serve_worker(id: &str) -> i32 {
                     let (name, state, store) = (name.clone(), state.clone(), reg.store.clone());
                     let (current, modified, live) =
                         (current.clone(), modified.clone(), live.clone());
-                    let stop = stop_watch.clone();
+                    let (stop, bucket_cache) = (stop_watch.clone(), bucket_cache.clone());
                     Some(std::thread::spawn(move || {
                         let warn = move |m: &str| stamp(&format!("warning: {m}"));
                         let mut reload = || -> Result<()> {
-                            let next = crate::servers::load_served_tree_with(
+                            let next = load_served_site_cached(
                                 &store,
                                 &state.source,
                                 &ServedTreeOptions {
                                     keep_os_metadata: state.keep_os_metadata,
                                     warn: Some(&warn),
                                 },
-                            )?;
+                                &bucket_cache,
+                            )?
+                            .tree;
                             let cur = current.read().map(|t| t.clone()).unwrap_or_default();
                             if next.digest() == cur.digest() {
                                 return Ok(());
@@ -2345,6 +2379,8 @@ pub fn serve_worker(id: &str) -> i32 {
                             &store,
                             &name,
                             &stop,
+                            Duration::from_millis(crate::bucket::BUCKET_POLL_MS),
+                            Duration::from_millis(1000),
                             &mut reload,
                             &mut on_error,
                         );

@@ -16,7 +16,7 @@
   segment; paths refuse `..`, absolute and backslash paths, NUL, non-portable names and case collisions; a bucket never
   follows a symbolic link nor reads a hard-linked file; `restore` and a directory `put` never replace different content
   without `--overwrite`; `put` from stdin is limited (`--max-bytes`, default 256 MiB); `rm` of a bucket that holds files
-  or is served needs `-f`. `cache du` lists the `buckets` (never evictable). Both implementations, with conformance
+  or is served needs `-f`. `bucket snapshot` leaves hidden files out by default (an image serves every file it holds; `--include-hidden` opts in), a `--batch` swap is journaled and recovered so no crash point loses the old tree, every conflict of `restore` and `put <dir>` (empty directories included) is found before the first write, one planted link marks only its own bucket in `bucket ls`, a reload reads only the files that changed, and `--max-bytes` caps what `serve`, `snapshot` and `restore` hold in memory. `cache du` lists the `buckets` (never evictable). Both implementations, with conformance
   cases `ok-bucket` and `err-bucket-*`, `examples/buckets/`, and the decisions in docs/CLI.md, "Buckets". The
   conformance step cases gained `stdin`, `scrub` and `expect`.
 

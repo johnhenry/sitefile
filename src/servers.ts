@@ -14,7 +14,7 @@ import { LocalContext } from './resources/local.js';
 import { DEFAULT_ARCHIVE_LIMITS, type ArchiveLimits } from './resources/types.js';
 import { Store } from './store.js';
 import { Tree } from './tree.js';
-import { bucketLabel, Buckets, scanDirectory } from './bucket.js';
+import { bucketLabel, Buckets, scanDirectory, type BucketReadCache } from './bucket.js';
 import type { CachePreview } from './server.js';
 import type { AuthEntry } from './serve-auth.js';
 
@@ -56,7 +56,7 @@ export interface ServerState {
     /** zip, tar, tar.gz/tgz, a Web Bundle or an OCI image archive; read again on every start, as a directory is. */
     | { readonly kind: 'archive'; readonly path: string }
     /** A bucket of the store (and a directory of it), read by name; the server follows its changes. */
-    | { readonly kind: 'bucket'; readonly name: string; readonly prefix?: string };
+    | { readonly kind: 'bucket'; readonly name: string; readonly prefix?: string; /** `--max-bytes`: most bytes held in memory (absent: the default). */ readonly maxBytes?: number };
   readonly spa: boolean;
   /** `--spa-exclude`: request paths that never fall back (absent: none). */
   readonly spaExclude?: readonly string[];
@@ -278,6 +278,8 @@ export interface ServedTreeOptions {
   readonly keepOsMetadata?: boolean;
   /** Told how many OS metadata files were skipped. */
   readonly warn?: (message: string) => void;
+  /** A bucket server's files read so far: a reload reads only the files that changed and shares the rest. */
+  readonly bucketCache?: BucketReadCache;
 }
 
 /** `tree` as served: without OS metadata (unless kept; with a warning naming `origin`) and hidden files except `.well-known`. */
@@ -451,7 +453,14 @@ export async function loadServedTree(store: Store, source: ServerState['source']
     case 'archive':
       return loadArchiveTree(source.path, DEFAULT_ARCHIVE_LIMITS, options);
     case 'bucket':
-      return served(await Buckets.open(store).loadTree(source.name, source.prefix === undefined ? [] : source.prefix.split('/')), bucketLabel(source.name, source.prefix), options);
+      return served(
+        await Buckets.open(store).loadTree(source.name, source.prefix === undefined ? [] : source.prefix.split('/'), {
+          ...(options.bucketCache ? { cache: options.bucketCache } : {}),
+          ...(source.maxBytes !== undefined ? { maxBytes: source.maxBytes } : {}),
+        }),
+        bucketLabel(source.name, source.prefix),
+        options,
+      );
   }
 }
 
@@ -506,10 +515,9 @@ export async function servedLastModified(store: Store, source: ServerState['sour
       const dir = await b.resolveDirectory(source.name, prefix).catch(() => undefined);
       if (dir === undefined) return undefined;
       let newest: number | undefined;
-      for (const f of await scanDirectory(dir, bucketLabel(source.name), prefix, false).catch(() => [])) {
+      for (const f of await scanDirectory(dir, source.name, prefix).catch(() => [])) {
         if (f.path.split('/').some((seg) => seg.startsWith('.') && seg !== '.well-known')) continue;
-        const st = await fs.lstat(path.join(dir, ...f.path.slice(1).split('/'))).catch(() => undefined);
-        if (st?.isFile()) newest = Math.max(newest ?? 0, secs(st.mtimeMs));
+        newest = Math.max(newest ?? 0, secs(f.st.mtimeMs));
       }
       return newest;
     }

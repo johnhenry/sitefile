@@ -1,0 +1,1 @@
+{"steps":[["serve","--max-bytes","5","./","--respond-stdin"]]}

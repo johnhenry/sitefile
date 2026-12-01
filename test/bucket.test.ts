@@ -1,19 +1,20 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { Buckets, checkBucketName, checkBucketPath, parseBucketSource } from '../src/bucket.js';
+import { BucketRace, Buckets, bucketHooks, bucketStats, checkBucketName, checkBucketPath, parseBucketSource, readRegular, type BucketReadCache } from '../src/bucket.js';
+import { followBucket } from '../src/bucket-follow.js';
 import { SitefileError } from '../src/errors.js';
 import { loadServedTree } from '../src/servers.js';
 import { Store } from '../src/store.js';
 import { cliPath, repoRoot, tmpDir, type CliResult } from './helpers/cli.js';
 
 /** Run the CLI with an isolated SITEFILE_HOME and optional stdin. */
-function cli(home: string, args: string[], stdin?: string | Buffer, cwd = repoRoot): Promise<CliResult> {
+function cli(home: string, args: string[], stdin?: string | Buffer, cwd = repoRoot, env: Record<string, string> = {}): Promise<CliResult> {
   return new Promise((resolve) => {
-    const child = execFile(process.execPath, [cliPath, ...args], { cwd, env: { ...process.env, SITEFILE_HOME: home }, encoding: 'utf8' }, (err, stdout, stderr) => {
+    const child = execFile(process.execPath, [cliPath, ...args], { cwd, env: { ...process.env, SITEFILE_HOME: home, ...env }, encoding: 'utf8' }, (err, stdout, stderr) => {
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, stdout, stderr });
     });
     child.stdin?.on('error', () => undefined);
@@ -271,7 +272,7 @@ test('a symbolic link planted in a bucket is never followed by get, ls, serve, s
   await fs.symlink(path.join(outside, 'secret.txt'), path.join(bdir, 'linkfile'));
   const expectEscape = (r: CliResult, what: string): void => {
     assert.equal(r.code, 1, `${what}: ${r.stderr}`);
-    assert.match(r.stderr, /^error\[E_PATH_ESCAPE\]: .*is a symbolic link; a bucket never follows symbolic links\n/, what);
+    assert.match(r.stderr, /^error\[E_PATH_ESCAPE\]: .*(is a symbolic link; a bucket never follows symbolic links|has a link at \/\S+: remove it with "sitefile bucket rm b\/\S+")\n/, what);
     assert.ok(!r.stdout.includes('SECRET') && !r.stderr.includes('SECRET'), what);
   };
   expectEscape(await cli(home, ['bucket', 'get', 'b/linkfile']), 'get a linked file');
@@ -332,7 +333,7 @@ test('a hard link planted in a bucket is not read; replacing it leaves the other
   await fs.link(secret, path.join(home, 'buckets', 'b', 'hard.txt'));
   const expectLink = (r: CliResult, what: string): void => {
     assert.equal(r.code, 1, `${what}: ${r.stderr}`);
-    assert.match(r.stderr, /^error\[E_HARDLINK\]: .*has 2 hard links and may alias a file outside the bucket/, what);
+    assert.match(r.stderr, /^error\[E_HARDLINK\]: .*(has 2 hard links and may alias a file outside the bucket|has a link at \/hard\.txt: remove it with "sitefile bucket rm b\/hard\.txt")/, what);
     assert.ok(!r.stdout.includes('SECRET'), what);
   };
   expectLink(await cli(home, ['bucket', 'get', 'b/hard.txt']), 'get');
@@ -395,12 +396,17 @@ test('snapshot: a tag is required, labels and root apply, hidden files warn, not
   assert.equal((await cli(home, ['bucket', 'snapshot', 'nope', '-t', 'x:1'])).stderr, 'error[E_NOT_FOUND]: no such bucket: nope\n');
   r = await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:1', '--label', 'org.example.k=v', '--oci-root', '/www']);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, 'warning: the snapshot holds a hidden file (/.env); a bucket does not serve hidden files, but an image does\n');
+  assert.equal(r.stderr, 'warning: left out 1 hidden file (/.env); --include-hidden puts it in the image, which serves every file it holds\n');
   const info = JSON.parse((await cli(home, ['image', 'inspect', 'b:1', '--json'])).stdout) as { root: string; labels: Record<string, string>; files: Array<{ path: string }> };
   assert.equal(info.root, '/www');
   assert.equal(info.labels['org.example.k'], 'v');
   assert.equal(info.labels['org.opencontainers.image.title'], 'b');
-  assert.deepEqual(info.files.map((f) => f.path), ['/.env', '/.well-known/security.txt', '/index.html']);
+  assert.deepEqual(info.files.map((f) => f.path), ['/.well-known/security.txt', '/index.html']);
+  // --include-hidden puts it in, and says so.
+  r = await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:all', '--include-hidden']);
+  assert.equal(r.stderr, 'warning: the snapshot holds a hidden file (/.env); a bucket does not serve hidden files, but an image does\n');
+  const all = JSON.parse((await cli(home, ['image', 'inspect', 'b:all', '--json'])).stdout) as { files: Array<{ path: string }> };
+  assert.deepEqual(all.files.map((f) => f.path), ['/.env', '/.well-known/security.txt', '/index.html']);
   // No path of the store, no bucket directory and no cache entry in any blob; no cache directory at all.
   for (const blob of await fs.readdir(path.join(home, 'blobs', 'sha256'))) {
     const text = (await fs.readFile(path.join(home, 'blobs', 'sha256', blob))).toString('latin1');
@@ -524,7 +530,7 @@ test('serve bucket: serves the files, honours _redirects and _headers, serves a 
     assert.equal(await (await fetch(base)).text(), 'v2');
     assert.equal((await fetch(base + 'planted/secret.txt')).status, 404);
     const logs = (await cli(home, ['server', 'logs', 'bs'])).stdout;
-    assert.match(logs, /warning: error\[E_PATH_ESCAPE\]: 'bucket:site\/planted' is a symbolic link; a bucket never follows symbolic links; serving the last good copy/);
+    assert.match(logs, /warning: error\[E_PATH_ESCAPE\]: bucket 'site' has a link at \/planted: remove it with "sitefile bucket rm site\/planted"; serving the last good copy/);
     await fs.unlink(path.join(home, 'buckets', 'site', 'planted'));
     await put(home, 'site/index.html', 'v3');
     await until('', (t) => t === 'v3');
@@ -689,4 +695,317 @@ test('library: Buckets and loadServedTree agree, and a prefix tree is re-rooted'
   assert.equal((await code(loadServedTree(store, { kind: 'bucket', name: 'lib', prefix: 'zz' }))).code, 'E_NOT_FOUND');
   assert.equal((await code(b.create('lib'))).code, 'E_CONFLICT');
   assert.equal((await code(b.putFile('lib', ['a'], (async function* () { yield enc.encode('x'); })(), 0o644, 100))).code, 'E_CONFLICT');
+});
+
+// ---------------------------------------------------------------- review fixes: swap, hidden files, conflicts, links, size
+
+/** Everything under a bucket on disk, directories (empty ones too) and file contents: two equal snapshots mean no byte changed. */
+async function diskState(home: string, name: string): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dir: string, rel: string): Promise<void> => {
+    for (const e of (await fs.readdir(dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        out.push(`d ${rel}/${e.name}`);
+        await walk(p, `${rel}/${e.name}`);
+      } else out.push(`f ${rel}/${e.name} ${await fs.readFile(p, 'utf8')}`);
+    }
+  };
+  await walk(path.join(home, 'buckets', name), '');
+  return out;
+}
+
+test('a crash at any point of a --batch swap loses nothing: the next command recovers, and the sweep never takes the displaced tree', async () => {
+  const points: Array<[string, 'old' | 'new']> = [['swap-journal', 'old'], ['swap-displaced', 'old'], ['swap-placed', 'new']];
+  for (const [point, want] of points) {
+    const home = await newHome();
+    await cli(home, ['bucket', 'create', 'b']);
+    await put(home, 'b/a.txt', 'old');
+    await put(home, 'b/keep/k.txt', 'keep');
+    const src = await tmpDir();
+    await fs.writeFile(path.join(src, 'a.txt'), 'new');
+    await fs.writeFile(path.join(src, 'fresh.txt'), 'fresh');
+    const crashed = await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch'], undefined, repoRoot, { SITEFILE_TEST_CRASH: point });
+    assert.equal(crashed.code, 86, `${point}: ${crashed.stderr}`);
+    // The displaced tree keeps its old mtime when renamed: age everything in the scratch directories by two hours,
+    // as a long-dead crash would have, and let create sweep.
+    const old = new Date(Date.now() - 2 * 3_600_000);
+    for (const d of ['.tmp', '.staging', '.swap']) for (const n of await fs.readdir(path.join(home, 'buckets', d)).catch(() => [])) await fs.utimes(path.join(home, 'buckets', d, n), old, old);
+    assert.equal((await cli(home, ['bucket', 'create', 'other'])).code, 0, point);
+    const ls = await cli(home, ['bucket', 'ls', 'b', '-q']);
+    assert.equal(ls.code, 0, `${point}: ${ls.stderr}`);
+    if (want === 'old') {
+      assert.equal(ls.stdout, '/a.txt\n/keep/k.txt\n', point);
+      assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'old', point);
+    } else {
+      assert.equal(ls.stdout, '/a.txt\n/fresh.txt\n/keep/k.txt\n', point);
+      assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'new', point);
+    }
+    assert.equal((await cli(home, ['bucket', 'get', 'b/keep/k.txt'])).stdout, 'keep', point);
+    assert.deepEqual(await fs.readdir(path.join(home, 'buckets', '.swap')), [], `${point}: journal and displaced tree are gone`);
+    // A second --batch works.
+    await fs.writeFile(path.join(src, 'a.txt'), 'newer');
+    const again = await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch']);
+    assert.equal(again.code, 0, `${point}: ${again.stderr}`);
+    assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'newer', point);
+    assert.equal((await cli(home, ['bucket', 'get', 'b/keep/k.txt'])).stdout, 'keep', point);
+  }
+});
+
+test('a crash after the first rename is also recovered by get, ls and serve, which do not need a writer first', async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/a.txt', 'old');
+  const src = await tmpDir();
+  await fs.writeFile(path.join(src, 'a.txt'), 'new');
+  assert.equal((await cli(home, ['bucket', 'put', 'b', src, '--overwrite', '--batch'], undefined, repoRoot, { SITEFILE_TEST_CRASH: 'swap-displaced' })).code, 86);
+  assert.equal(await fs.stat(path.join(home, 'buckets', 'b')).then(() => true, () => false), false, 'the crash left no bucket directory');
+  assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'old');
+  assert.equal(await fs.readFile(path.join(home, 'buckets', 'b', 'a.txt'), 'utf8'), 'old');
+});
+
+test('a reader during --batch sees the old tree or the new one, never neither', async () => {
+  const home = await newHome();
+  const store = await Store.open(home);
+  const b = Buckets.open(store);
+  await b.create('b');
+  const enc = new TextEncoder();
+  await b.putFile('b', ['f.txt'], (async function* () { yield enc.encode('v0'); })(), 0o644, 100);
+  const file = (text: string) => ({ bytes: enc.encode(text), mode: 0o644, digest: '', origin: 'test' });
+  const { makeFile } = await import('../src/tree.js');
+  let done = false;
+  let reads = 0;
+  const seen = new Set<string>();
+  const reader = (async () => {
+    while (!done) {
+      const got = Buffer.from((await b.get('b', ['f.txt'])).bytes).toString();
+      const tree = await b.loadTree('b');
+      const viaTree = Buffer.from(tree.get('/f.txt')!.bytes).toString();
+      assert.match(got, /^v\d+$/);
+      assert.match(viaTree, /^v\d+$/);
+      seen.add(got);
+      reads++;
+    }
+  })();
+  void file;
+  for (let i = 1; i <= 40; i++) {
+    await new Promise((ok) => setTimeout(ok, 8));
+    await b.apply('b', { writes: [['/f.txt', makeFile(enc.encode(`v${i}`), 'test')]], deleteOthers: false }, { overwrite: true, batch: true });
+  }
+  done = true;
+  await reader;
+  assert.ok(reads > 10 && seen.size > 1, `the reader ran during the swaps (${reads} reads, ${seen.size} versions)`);
+});
+
+test('restore and put <dir> refuse before writing anything when an empty directory is in the way, in every conflict case', async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'src']);
+  await put(home, 'src/a.txt', 'first');
+  await put(home, 'src/index.html', 'page');
+  await put(home, 'src/docs/guide.txt', 'guide');
+  assert.equal((await cli(home, ['bucket', 'snapshot', 'src', '-t', 'img:1'])).code, 0);
+
+  // 1. An empty directory where the image has a file.
+  await cli(home, ['bucket', 'create', 'dst']);
+  await fs.mkdir(path.join(home, 'buckets', 'dst', 'index.html'));
+  let before = await diskState(home, 'dst');
+  for (const extra of [[], ['--overwrite'], ['--batch'], ['--overwrite', '--batch', '--delete']]) {
+    const r = await cli(home, ['bucket', 'restore', 'img:1', 'dst', ...extra]);
+    assert.equal(r.stderr, "error[E_CONFLICT]: cannot write '/index.html': it is a directory\n", extra.join(' '));
+    assert.deepEqual(await diskState(home, 'dst'), before, `${extra.join(' ')}: byte-identical after the refusal`);
+  }
+  // 2. An empty directory that differs only in case from where a file goes.
+  await fs.rmdir(path.join(home, 'buckets', 'dst', 'index.html'));
+  await fs.mkdir(path.join(home, 'buckets', 'dst', 'Docs'));
+  before = await diskState(home, 'dst');
+  for (const extra of [[], ['--overwrite'], ['--batch']]) {
+    const r = await cli(home, ['bucket', 'restore', 'img:1', 'dst', ...extra]);
+    assert.equal(r.stderr, "error[E_PATH_COLLISION]: '/docs' differs only in case from '/Docs'; case-insensitive file systems cannot hold both\n", extra.join(' '));
+    assert.deepEqual(await diskState(home, 'dst'), before, `${extra.join(' ')}: byte-identical after the refusal`);
+  }
+  // The same for putting a directory.
+  const dir = await tmpDir();
+  await fs.mkdir(path.join(dir, 'docs'));
+  await fs.writeFile(path.join(dir, 'a.txt'), 'x');
+  await fs.writeFile(path.join(dir, 'docs', 'g.txt'), 'x');
+  const r = await cli(home, ['bucket', 'put', 'dst', dir, '--overwrite']);
+  assert.equal(r.code, 1);
+  assert.deepEqual(await diskState(home, 'dst'), before);
+});
+
+test('one planted link makes that bucket say so, not every bucket fail: ls lists the others, and restore, put <dir> and snapshot refuse with the same sentence', { skip: process.platform === 'win32' }, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'good']);
+  await put(home, 'good/index.html', 'fine');
+  await cli(home, ['bucket', 'create', 'bad']);
+  await put(home, 'bad/index.html', 'fine');
+  const outside = await tmpDir();
+  await fs.symlink(outside, path.join(home, 'buckets', 'bad', 'planted'));
+  const sentence = `bucket 'bad' has a link at /planted: remove it with "sitefile bucket rm bad/planted"`;
+  let r = await cli(home, ['bucket', 'ls']);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^NAME +FILES +SIZE +CREATED\nbad +- +- +.*\ngood +1 +4B +/);
+  assert.equal(r.stderr, `warning: ${sentence}\n`);
+  const json = JSON.parse((await cli(home, ['bucket', 'ls', '--json'])).stdout) as Array<{ name: string; files: number; problem?: string }>;
+  assert.deepEqual(json.map((b) => [b.name, b.files, b.problem]), [['bad', 0, sentence], ['good', 1, undefined]]);
+  await fs.writeFile(path.join(outside, 'x.txt'), 'x');
+  const src = await tmpDir();
+  await fs.writeFile(path.join(src, 'n.txt'), 'n');
+  assert.equal((await cli(home, ['bucket', 'snapshot', 'good', '-t', 'g:1'])).code, 0);
+  for (const args of [['bucket', 'restore', 'g:1', 'bad'], ['bucket', 'put', 'bad', src], ['bucket', 'snapshot', 'bad', '-t', 'b:1'], ['bucket', 'ls', 'bad'], ['serve', '-d', 'bucket:bad']]) {
+    r = await cli(home, args);
+    assert.equal(r.stderr, `error[E_PATH_ESCAPE]: ${sentence}\n`, args.join(' '));
+  }
+  assert.equal((await cli(home, ['bucket', 'rm', 'bad'])).code, 1, 'a bucket with a link and files still needs -f');
+  assert.equal((await cli(home, ['bucket', 'rm', 'bad/planted'])).code, 0, 'the sentence names the way out');
+  r = await cli(home, ['bucket', 'ls']);
+  assert.equal(r.stderr, '');
+  assert.equal((await cli(home, ['bucket', 'put', 'bad', src])).code, 0);
+  assert.deepEqual(await fs.readdir(outside), ['x.txt']);
+});
+
+test('a hard link makes the bucket say so in ls, with the same sentence', { skip: process.platform === 'win32' }, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'bad']);
+  await put(home, 'bad/a.txt', 'a');
+  const outside = await tmpDir();
+  await fs.writeFile(path.join(outside, 's.txt'), 's');
+  await fs.link(path.join(outside, 's.txt'), path.join(home, 'buckets', 'bad', 'hard.txt'));
+  const r = await cli(home, ['bucket', 'ls']);
+  assert.equal(r.code, 0);
+  assert.equal(r.stderr, `warning: bucket 'bad' has a link at /hard.txt: remove it with "sitefile bucket rm bad/hard.txt"\n`);
+});
+
+test('snapshot leaves hidden files out by default, so a snapshot served from an image never serves a dotfile', async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/index.html', 'page');
+  await put(home, 'b/.env', 'TOKEN=1');
+  await put(home, 'b/.git/config', '[core]');
+  await put(home, 'b/sub/.secret', 's');
+  await put(home, 'b/.well-known/security.txt', 'contact');
+  const r = await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:1']);
+  assert.equal(r.stdout.replace(/[0-9a-f]{12}/, 'ID'), 'Tagged b:1 ID (2 files)\n');
+  assert.equal(r.stderr, 'warning: left out 3 hidden files (/.env, /.git/config, /sub/.secret); --include-hidden puts them in the image, which serves every file it holds\n');
+  const serve = async (image: string, target: string): Promise<number> => {
+    const a = await cli(home, ['serve', image, '--respond-stdin'], JSON.stringify([{ method: 'GET', target }]));
+    return (JSON.parse(a.stdout) as Array<{ status: number }>)[0]!.status;
+  };
+  for (const t of ['/.env', '/.git/config', '/sub/.secret']) assert.equal(await serve('b:1', t), 404, t);
+  assert.equal(await serve('b:1', '/.well-known/security.txt'), 200);
+  assert.equal(await serve('b:1', '/'), 200);
+  // Opting in puts them in the image, and the image then serves them: that is what the flag and its warning are for.
+  assert.equal((await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:2', '--include-hidden'])).code, 0);
+  assert.equal(await serve('b:2', '/.env'), 200);
+});
+
+test('snapshot of a bucket equals build of the recipe that copies its files without the hidden ones', async () => {
+  const home = await newHome();
+  const ctx = path.join(await tmpDir(), 'site');
+  await fs.mkdir(path.join(ctx, 'files', '.well-known'), { recursive: true });
+  await fs.mkdir(path.join(ctx, 'files', 'sub', '.cache'), { recursive: true });
+  for (const [p, c] of Object.entries({ 'index.html': 'i', '.env': 'e', '.well-known/s.txt': 's', 'sub/a.css': 'a', 'sub/.dot': 'd', 'sub/.cache/x': 'x' })) await fs.writeFile(path.join(ctx, 'files', p), c);
+  await fs.writeFile(path.join(ctx, 'Sitefile'), "FROM scratch\nCOPY --exclude=.* --exclude=!.well-known ./files/ /\nEXPORT /\n");
+  assert.equal((await cli(home, ['build', ctx, '-t', 'site:built'])).code, 0);
+  await cli(home, ['bucket', 'create', 'site']);
+  assert.equal((await cli(home, ['bucket', 'put', 'site', path.join(ctx, 'files')])).code, 0);
+  assert.equal((await cli(home, ['bucket', 'snapshot', 'site', '-t', 'site:snap'])).code, 0);
+  const refs = await (await Store.open(home)).refs();
+  assert.equal(refs['site:snap'], refs['site:built']);
+});
+
+test('a large bucket: a reload reads only the files that changed and shares the rest, and a size cap is a clear error before any read', async () => {
+  const home = await newHome();
+  const store = await Store.open(home);
+  const b = Buckets.open(store);
+  await b.create('big');
+  const enc = new TextEncoder();
+  for (let i = 0; i < 20; i++) await b.putFile('big', ['d', `f${i}.txt`], (async function* () { yield enc.encode(`file ${i}`); })(), 0o644, 100);
+  const cache: BucketReadCache = new Map();
+  const reads = (): number => bucketStats.fileReads;
+  let r0 = reads();
+  const t1 = await b.loadTree('big', [], { cache });
+  assert.equal(reads() - r0, 20, 'the first load reads every file');
+  r0 = reads();
+  const t2 = await b.loadTree('big', [], { cache });
+  assert.equal(reads() - r0, 0, 'an unchanged bucket reads no file');
+  for (const [p, n] of t1.entries()) assert.equal(t2.get(p)!.bytes, n.bytes, `${p} is the same bytes, not a copy`);
+  await b.putFile('big', ['d', 'f3.txt'], (async function* () { yield enc.encode('changed!'); })(), 0o644, 100);
+  r0 = reads();
+  const t3 = await b.loadTree('big', [], { cache });
+  assert.equal(reads() - r0, 1, 'one changed file, one read');
+  assert.equal(Buffer.from(t3.get('/d/f3.txt')!.bytes).toString(), 'changed!');
+  assert.equal(t3.get('/d/f4.txt')!.bytes, t2.get('/d/f4.txt')!.bytes);
+  r0 = reads();
+  const e = await code(b.loadTree('big', [], { maxBytes: 10 }));
+  assert.equal(e.code, 'E_TOO_LARGE');
+  assert.match(e.message, /^bucket:big holds \d+ bytes, more than the limit of 10 \(--max-bytes raises it\)$/);
+  assert.equal(reads() - r0, 0, 'nothing is read once the listing shows it is too big');
+});
+
+test('--max-bytes caps serve, snapshot and restore with a clear error', async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/index.html', '0123456789');
+  assert.equal((await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:1'])).code, 0);
+  let r = await cli(home, ['bucket', 'snapshot', 'b', '-t', 'b:2', '--max-bytes', '5']);
+  assert.equal(r.stderr, 'error[E_TOO_LARGE]: bucket:b holds 10 bytes, more than the limit of 5 (--max-bytes raises it)\n');
+  r = await cli(home, ['serve', '-d', '--max-bytes', '5', 'bucket:b']);
+  assert.equal(r.stderr, 'error[E_TOO_LARGE]: bucket:b holds 10 bytes, more than the limit of 5 (--max-bytes raises it)\n');
+  r = await cli(home, ['bucket', 'restore', 'b:1', 'c', '--max-bytes', '5']);
+  assert.equal(r.stderr, 'error[E_TOO_LARGE]: the image holds 10 bytes, more than the limit of 5 (--max-bytes raises it)\n');
+  assert.equal((await cli(home, ['serve', '--max-bytes', '5', 'b:1'])).code, 2);
+  r = await cli(home, ['serve', '-d', '--max-bytes', '10', 'bucket:b']);
+  assert.equal(r.code, 0, r.stderr);
+});
+
+test('a FIFO swapped in after the listing cannot hang a read (the open does not block), and a planted FIFO is refused', { skip: process.platform === 'win32' }, async () => {
+  const dir = await tmpDir();
+  const file = path.join(dir, 'f');
+  await fs.writeFile(file, 'x');
+  const st = await fs.lstat(file);
+  await fs.rm(file);
+  execFileSync('mkfifo', [file]);
+  const outcome = await Promise.race([readRegular(file, st, "'f'").then(() => 'read', (e: unknown) => (e instanceof BucketRace ? 'refused' : String(e))), new Promise((ok) => setTimeout(() => ok('hung'), 3000))]);
+  assert.equal(outcome, 'refused');
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  execFileSync('mkfifo', [path.join(home, 'buckets', 'b', 'pipe')]);
+  const r = await cli(home, ['bucket', 'ls', 'b']);
+  assert.match(r.stderr, /^error\[E_UNSUPPORTED_FILE\]: 'bucket:b\/pipe' is not a regular file or directory/);
+});
+
+test('a file that vanishes while the bucket is read is looked at again, and a follower retries a failed reload', async () => {
+  const home = await newHome();
+  const store = await Store.open(home);
+  const b = Buckets.open(store);
+  await b.create('b');
+  const enc = new TextEncoder();
+  for (const n of ['a', 'b', 'c']) await b.putFile('b', [n], (async function* () { yield enc.encode(n); })(), 0o644, 10);
+  let hits = 0;
+  bucketHooks.beforeRead = async (f) => {
+    if (path.basename(f) === 'b' && hits++ === 0) await fs.rm(f); // mid-scan ENOENT, once
+  };
+  try {
+    const t = await b.loadTree('b');
+    assert.deepEqual(t.entries().map(([p]) => p), ['/a', '/c'], 'the second look finds the file gone and lists the rest');
+  } finally {
+    delete bucketHooks.beforeRead;
+  }
+  // The follower: a reload that fails is tried again without any change, and the error is reported once.
+  let calls = 0;
+  const errors: unknown[] = [];
+  const stop = followBucket(store, { kind: 'bucket', name: 'b' }, {
+    pollMs: 20,
+    retryMs: 60,
+    reload: async () => {
+      if (++calls === 2) throw new SitefileError('E_NOT_FOUND', 'a file vanished');
+    },
+    onError: (e) => errors.push(e),
+  });
+  await fs.writeFile(path.join(home, 'buckets', 'b', 'a'), 'changed'); // a change: the second call, which fails
+  for (let i = 0; i < 100 && calls < 3; i++) await new Promise((ok) => setTimeout(ok, 30));
+  stop();
+  assert.ok(calls >= 3, `the failed reload was retried (${calls} calls)`);
+  assert.equal(errors.length, 1);
 });

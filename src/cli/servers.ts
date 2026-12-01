@@ -16,7 +16,7 @@ import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry }
 import type { Plan } from '../planner.js';
 import { Store } from '../store.js';
 import { Tree } from '../tree.js';
-import { bucketLabel, Buckets, parseBucketSource } from '../bucket.js';
+import { bucketLabel, Buckets, parseBucketSource, type BucketReadCache } from '../bucket.js';
 import { followBucket } from '../bucket-follow.js';
 import { transformCacheDir } from './cache.js';
 import { requireArgs, str, strs, table, usage, usageError, type Command, type ParsedValues } from './common.js';
@@ -234,6 +234,7 @@ const run: Command = {
     '--html-handling <mode>       auto, force-slash, drop-slash or none: canonical page URLs (Cloudflare\'s modes)',
     '--country <code>  the country _redirects Country= conditions match (there is no geolocation locally)',
     '--strict-site-files  refuse to serve when a _redirects or _headers line would be ignored',
+    '--max-bytes <n>  a bucket: most bytes it may hold in memory (default 2147483648; a larger bucket is an error)',
     '--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)',
     '--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)',
     '--qr              print a QR code of the network URL (with -p 0.0.0.0:...), else of the local URL',
@@ -269,6 +270,7 @@ const run: Command = {
     country: { type: 'string' },
     'strict-site-files': { type: 'boolean' },
     'keep-os-metadata': { type: 'boolean' },
+    'max-bytes': { type: 'string' },
     'allowed-host': { type: 'string', multiple: true },
     proxy: { type: 'string', multiple: true },
     'allow-hosts': { type: 'string', multiple: true },
@@ -360,14 +362,23 @@ const run: Command = {
     const name = str(v.name);
     if (name !== undefined && !v.detach) usage('--name needs -d (only detached servers are tracked)');
     const store = await Store.open();
-    const { label, source } = watchDetached ? await watchedDirectory(pos[0] ?? '.') : await resolveSource(store, pos[0] as string);
+    const resolved = watchDetached ? await watchedDirectory(pos[0] ?? '.') : await resolveSource(store, pos[0] as string);
+    const label = resolved.label;
+    let source = resolved.source;
+    const maxBytes = str(v['max-bytes']);
+    if (maxBytes !== undefined) {
+      if (source.kind !== 'bucket') usage('--max-bytes is for a bucket (bucket:<name>)');
+      if (!/^[0-9]{1,15}$/.test(maxBytes) || Number(maxBytes) < 1) usage(`--max-bytes expects a number of bytes (at least 1), got '${maxBytes}'`);
+      source = { ...source, maxBytes: Number(maxBytes) };
+    }
     const watchRecord = watchDetached ? await detachedWatchOf(v, source) : {};
     if (isWildcard(bind.host)) process.stderr.write(`warning: binding ${bind.host}: the site will be reachable from other machines\n`);
 
     const keepOsMetadata = !!v['keep-os-metadata'];
     const warn = (m: string): void => void process.stderr.write(`warning: ${m}\n`);
     if (!v.detach) {
-      const { tree, content, close } = await loadServedSite(store, source, { keepOsMetadata, warn });
+      const bucketCache: BucketReadCache = new Map(); // a bucket server's files read so far (reloads read only what changed)
+      const { tree, content, close } = await loadServedSite(store, source, { keepOsMetadata, warn, bucketCache });
       if (profile?.siteFiles !== false) checkSiteFiles(tree, strictSiteFiles, warn, content);
       warnSpaFallback(tree, spa.spaFallback, warn);
       let modified = await servedLastModified(store, source);
@@ -388,7 +399,7 @@ const run: Command = {
         source.kind === 'bucket'
           ? followBucket(store, source, {
               reload: async () => {
-                const next = await loadServedSite(store, source, { keepOsMetadata, warn });
+                const next = await loadServedSite(store, source, { keepOsMetadata, warn, bucketCache });
                 if (next.tree.digest() === current.digest()) return;
                 if (profile?.siteFiles !== false) checkSiteFiles(next.tree, strictSiteFiles, warn, next.content);
                 const event = live ? (reloadEventFor(current, next.tree, true, false) ?? OK_EVENT) : undefined;

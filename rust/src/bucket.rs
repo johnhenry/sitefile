@@ -4,7 +4,8 @@
 //! $SITEFILE_HOME/buckets/<name>/            the files, plain (what `serve bucket:<name>` serves)
 //! $SITEFILE_HOME/buckets/.meta/<name>.json  {"created": "<iso>"}, beside the tree and never in it
 //! $SITEFILE_HOME/buckets/.tmp/              files being written (renamed into place when whole)
-//! $SITEFILE_HOME/buckets/.staging/          a `--batch` tree being built, swapped in with one rename
+//! $SITEFILE_HOME/buckets/.staging/          a `--batch` tree being built, swapped in with two renames
+//! $SITEFILE_HOME/buckets/.swap/             the journal and the displaced tree of a swap in progress (never swept)
 //! ```
 //!
 //! Every change holds the store lock. A file is written to `.tmp` and renamed into place, so a reader sees
@@ -21,12 +22,13 @@ use crate::portable::windows_problem;
 use crate::store::Store;
 use crate::tree::{make_file, normalize_mode, ConflictPolicy, Node, Tree};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub const BUCKET_NAME_MAX: usize = 63;
 /// What `bucket put` accepts from stdin or a file unless `--max-bytes` says otherwise.
@@ -225,8 +227,72 @@ fn special_error(what: &str) -> SitefileError {
     )
 }
 
-/// The bytes and mode of a regular file with one link; the path must still be the file `st` described.
-fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
+/// The sentence for a link planted in a bucket (`ls`, `serve`, `snapshot`, `put`, `restore` say the same).
+fn link_sentence(name: &str, rel: &str) -> String {
+    format!(
+        "bucket '{name}' has a link at {rel}: remove it with \"sitefile bucket rm {name}{rel}\""
+    )
+}
+
+const VANISHED: &str = "vanished while it was being read";
+const CHANGED: &str = "changed while it was being read";
+
+/// A file that vanished or changed between being listed and being read: the whole read is tried again.
+fn is_race(e: &SitefileError) -> bool {
+    e.detail.ends_with(VANISHED) || e.detail.ends_with(CHANGED)
+}
+
+/// How many files have been read (a test spy, as `bucketStats.fileReads` in TypeScript).
+pub static FILE_READS: AtomicU64 = AtomicU64::new(0);
+
+/// Test hook: called with the path of every file about to be read (`bucketHooks.beforeRead`).
+pub static BEFORE_READ: Mutex<Option<fn(&Path)>> = Mutex::new(None);
+
+/// The flags that keep an open from following a link (`O_NOFOLLOW`) and from blocking on a FIFO swapped in
+/// after the listing (`O_NONBLOCK`). The file read is then checked to be a regular file with one link, which a
+/// non-blocking descriptor does not change, so the flag is never cleared. Other targets get none.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+))]
+const OPEN_FLAGS: i32 = 0o400000 | 0o4000;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const OPEN_FLAGS: i32 = 0o100000 | 0o4000;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+const OPEN_FLAGS: i32 = 0x100 | 0x4;
+#[cfg(not(any(
+    all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "aarch64",
+            target_arch = "arm"
+        )
+    ),
+    target_os = "macos",
+    target_os = "freebsd"
+)))]
+const OPEN_FLAGS: i32 = 0;
+
+#[cfg(unix)]
+fn open_for_read(file: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(file)
+}
+/// Windows has no `O_NOFOLLOW`, and no FIFO can be a name in a directory; a reparse point swapped in is caught by the
+/// file-type, link-count and file-identity checks that follow.
+#[cfg(not(unix))]
+fn open_for_read(file: &Path) -> io::Result<fs::File> {
+    fs::File::open(file)
+}
+
+/// The bytes and mode of a regular file with one link. It is opened without following a symbolic link and without
+/// blocking, and the open file must still be the one `st` described.
+pub fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
     if is_link(st) {
         return Err(symlink_error(what));
     }
@@ -236,15 +302,22 @@ fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
     if st.nlink() > 1 {
         return Err(hardlink_error(what, st.nlink()));
     }
-    let mut f = fs::File::open(file).map_err(|e| io_err(&format!("cannot read {what}"), e))?;
+    let mut f = match open_for_read(file) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(plain(E_NOT_FOUND, format!("{what} {VANISHED}")))
+        }
+        // ELOOP: the name became a symbolic link after it was listed.
+        Err(e) if matches!(e.raw_os_error(), Some(40) | Some(62)) => {
+            return Err(symlink_error(what))
+        }
+        Err(e) => return Err(io_err(&format!("cannot read {what}"), e)),
+    };
     let now = crate::platform::fstat(&f).map_err(|e| io_err(&format!("cannot read {what}"), e))?;
-    let same = !cfg!(unix) || (now.ino() == st.ino() && now.dev() == st.dev());
-    if !now.is_file() || now.nlink() > 1 || !same {
-        return Err(plain(
-            E_PATH_ESCAPE,
-            format!("{what} changed while it was being read"),
-        ));
+    if !now.is_file() || now.nlink() > 1 || now.ino() != st.ino() || now.dev() != st.dev() {
+        return Err(plain(E_PATH_ESCAPE, format!("{what} {CHANGED}")));
     }
+    FILE_READS.fetch_add(1, Ordering::SeqCst);
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)
         .map_err(|e| io_err(&format!("cannot read {what}"), e))?;
@@ -268,93 +341,116 @@ pub struct BucketEntry {
     pub path: String,
     pub size: u64,
     pub mode: u32,
-    pub bytes: Option<Vec<u8>>,
+    /// The file on disk and what was seen of it (a read checks it is still that file).
+    pub file: PathBuf,
+    pub st: Meta,
+    /// Size, mtime, ctime and inode: what says a file is the one read before.
+    pub stamp: String,
 }
 
-/// Every file under `dir` (a real directory), as bucket-relative paths. Symbolic links, hard-linked files and
-/// special files are errors, two names that differ only in Unicode normalization are `E_PATH_COLLISION`.
-/// `bytes` also reads the files.
+fn stamp_of(m: &Meta) -> String {
+    format!(
+        "{}:{}.{}:{}.{}:{}",
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.ino()
+    )
+}
+
+/// Files already read, by path (the stamp they were read with and the node): a reload reads only the files whose
+/// stamp changed and shares the others.
+pub type BucketReadCache = HashMap<String, (String, Node)>;
+
+/// Every file under `dir` (a real directory) with `lstat` only, as bucket-relative paths: nothing is read, so the
+/// cost is proportional to the number of entries. A file or directory that vanishes during the walk is skipped.
+/// Symbolic links and hard-linked files are errors that say which link to remove, special files are
+/// `E_UNSUPPORTED_FILE`, and two names that differ only in Unicode normalization are `E_PATH_COLLISION`.
+/// `dirs` receives every directory, empty ones too.
 pub fn scan_directory(
     dir: &Path,
-    label: &str,
+    name: &str,
     rel_base: &[String],
-    bytes: bool,
+    mut dirs: Option<&mut Vec<String>>,
 ) -> Result<Vec<BucketEntry>> {
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         real: &Path,
         rel: &[String],
-        label: &str,
+        name: &str,
         rel_base: &[String],
-        bytes: bool,
+        dirs: &mut Option<&mut Vec<String>>,
         out: &mut Vec<BucketEntry>,
     ) -> Result<()> {
-        let mut names = names_of(real)?;
+        let mut names = match names_of(real) {
+            Ok(n) => n,
+            Err(_) if !rel.is_empty() && !real.exists() => return Ok(()), // removed while we walked
+            Err(e) => return Err(e),
+        };
         names.sort();
         let mut seen = BTreeSet::new();
         for raw in names {
-            let name = nfc(&raw).into_owned();
+            let n = nfc(&raw).into_owned();
             let mut child_rel = rel.to_vec();
-            child_rel.push(name.clone());
+            child_rel.push(n.clone());
             let mut full = rel_base.to_vec();
             full.extend(child_rel.iter().cloned());
-            let shown = format!("{label}{}", shown_path(&full));
-            if !seen.insert(name) {
+            let full = shown_path(&full);
+            if !seen.insert(n) {
                 return Err(plain(
                     E_PATH_COLLISION,
-                    format!("'{shown}' names more than one file in the bucket: their names differ only in Unicode normalization (NFC/NFD); rename one"),
+                    format!("'bucket:{name}{full}' names more than one file in the bucket: their names differ only in Unicode normalization (NFC/NFD); rename one"),
                 ));
             }
             let child = real.join(&raw);
-            let st = crate::platform::lstat(&child)
-                .map_err(|e| io_err(&format!("cannot read '{shown}'"), e))?;
+            let Some(st) = lstat_opt(&child)? else {
+                continue;
+            };
             if is_link(&st) {
-                return Err(symlink_error(&format!("'{shown}'")));
+                return Err(plain(E_PATH_ESCAPE, link_sentence(name, &full)));
             }
             if st.is_dir() {
-                walk(&child, &child_rel, label, rel_base, bytes, out)?;
+                if let Some(d) = dirs.as_mut() {
+                    d.push(shown_path(&child_rel));
+                }
+                walk(&child, &child_rel, name, rel_base, dirs, out)?;
             } else if st.is_file() {
                 if st.nlink() > 1 {
-                    return Err(hardlink_error(&format!("'{shown}'"), st.nlink()));
+                    return Err(plain(E_HARDLINK, link_sentence(name, &full)));
                 }
-                if bytes {
-                    let (b, mode) = read_regular(&child, &st, &format!("'{shown}'"))?;
-                    out.push(BucketEntry {
-                        path: shown_path(&child_rel),
-                        size: b.len() as u64,
-                        mode,
-                        bytes: Some(b),
-                    });
-                } else {
-                    out.push(BucketEntry {
-                        path: shown_path(&child_rel),
-                        size: st.len(),
-                        mode: mode_of(&st),
-                        bytes: None,
-                    });
-                }
+                out.push(BucketEntry {
+                    path: shown_path(&child_rel),
+                    size: st.len(),
+                    mode: mode_of(&st),
+                    file: child,
+                    stamp: stamp_of(&st),
+                    st,
+                });
             } else {
-                return Err(special_error(&format!("'{shown}'")));
+                return Err(special_error(&format!("'bucket:{name}{full}'")));
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(dir, &[], label, rel_base, bytes, &mut out)?;
-    Ok(out)
+    let root = crate::platform::lstat(dir)
+        .map_err(|e| io_err(&format!("cannot read '{}'", dir.display()), e))?;
+    walk(dir, &[], name, rel_base, &mut dirs, &mut out)?;
+    // Entries that vanished are skipped, but not because the whole directory moved away (a `--batch` swap): the walk is
+    // only good if the directory is still the one it started in.
+    match lstat_opt(dir)? {
+        Some(after) if after.ino() == root.ino() && after.dev() == root.dev() => Ok(out),
+        _ => Err(plain(E_NOT_FOUND, format!("bucket '{name}' {VANISHED}"))),
+    }
 }
 
-fn tree_of(name: &str, entries: Vec<BucketEntry>) -> Result<Tree> {
-    let origin = format!("bucket:{name}");
-    Tree::empty().with_files(
-        entries.into_iter().map(|e| {
-            (
-                e.path,
-                make_file(e.bytes.unwrap_or_default(), origin.clone(), e.mode),
-            )
-        }),
-        ConflictPolicy::Error,
-        None,
-    )
+fn fold_path(p: &str) -> String {
+    p.split('/')
+        .map(|s| fold_case(&nfc(s)))
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 // ------------------------------------------------------------ buckets
@@ -365,6 +461,8 @@ pub struct BucketSummary {
     pub created: String,
     pub files: usize,
     pub size: u64,
+    /// Set when the bucket cannot be read (a link planted in it): the sentence that says what to do.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +484,16 @@ pub struct BucketChangeResult {
     pub written: usize,
     pub unchanged: usize,
     pub removed: usize,
+}
+
+/// The most bytes `serve`, `snapshot` and `restore` hold in memory for a bucket unless `--max-bytes` says otherwise.
+pub const DEFAULT_LOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Test-only (`SITEFILE_TEST_CRASH`): end the process at this point of a swap, as a crash would, with nothing cleaned up.
+fn crash_point(point: &str) {
+    if std::env::var("SITEFILE_TEST_CRASH").as_deref() == Ok(point) {
+        std::process::exit(86);
+    }
 }
 
 pub struct Buckets {
@@ -420,9 +528,81 @@ impl Buckets {
     fn staging_dir(&self) -> PathBuf {
         self.root.join(".staging")
     }
+    /// `.swap/<name>.json` is the journal of a `--batch` swap, `.swap/<name>.old` the displaced tree: the sweep never touches either.
+    fn swap_dir(&self) -> PathBuf {
+        self.root.join(".swap")
+    }
+    fn journal_of(&self, name: &str) -> PathBuf {
+        self.swap_dir().join(format!("{name}.json"))
+    }
+    fn old_of(&self, name: &str) -> PathBuf {
+        self.swap_dir().join(format!("{name}.old"))
+    }
     fn scratch(&self, dir: &Path) -> Result<PathBuf> {
         mkdir_all(dir, 0o700).map_err(|e| io_err("cannot create a scratch directory", e))?;
         Ok(dir.join(random_hex(8)))
+    }
+
+    // -------------------------------------------------------- an interrupted swap
+
+    /// A `--batch` swap moves the bucket to `.swap/<name>.old` and the staged tree into place, with a journal written
+    /// before the first rename and removed after the second, so a crash at any point loses nothing. Recovery is
+    /// deterministic: if the bucket directory is there, the swap either never started or finished, and what is left
+    /// over (the displaced tree, the staging directory, the journal) is removed; if it is not, the new tree was never
+    /// placed and the displaced one is put back. It runs, under the lock, before anything else touches the bucket.
+    pub fn recover(&self, name: &str) -> Result<()> {
+        if lstat_opt(&self.journal_of(name))?.is_none() {
+            return Ok(());
+        }
+        self.store.with_lock(|| self.recover_locked(name))
+    }
+
+    /// [`Buckets::recover`] for a caller that holds the lock.
+    pub fn recover_locked(&self, name: &str) -> Result<()> {
+        let journal = self.journal_of(name);
+        let Ok(text) = fs::read_to_string(&journal) else {
+            return Ok(());
+        };
+        let stage = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("stage").and_then(|s| s.as_str()).map(PathBuf::from));
+        let dir = self.dir_of(name)?;
+        let old = self.old_of(name);
+        if lstat_opt(&dir)?.is_none() && lstat_opt(&old)?.is_some() {
+            rename_retry(&old, &dir).map_err(|e| io_err("cannot restore the bucket", e))?;
+        }
+        let _ = fs::remove_dir_all(&old);
+        if let Some(stage) = stage {
+            if stage.parent() == Some(self.staging_dir().as_path()) {
+                let _ = fs::remove_dir_all(&stage);
+            }
+        }
+        let _ = fs::remove_file(&journal);
+        Ok(())
+    }
+
+    fn swap_pending(&self, name: &str) -> bool {
+        lstat_opt(&self.journal_of(name)).ok().flatten().is_some()
+    }
+
+    /// Run a read of the bucket. A `--batch` swap in progress (or interrupted) is waited for or recovered first, and a
+    /// read that finds the bucket gone in the middle of one is repeated: a reader sees the old tree or the new one.
+    fn reading<T>(&self, name: &str, f: impl Fn() -> Result<T>) -> Result<T> {
+        let mut i = 0;
+        loop {
+            self.recover(name)?;
+            match f() {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let missing = e.code == E_NOT_FOUND || is_race(&e);
+                    if i < 8 && missing && self.swap_pending(name) {
+                        i += 1;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
     }
 
     /// The bucket's directory when it exists as a real directory (never a symbolic link), else `E_NOT_FOUND`.
@@ -446,6 +626,10 @@ impl Buckets {
     /// The directory at `segs` below the bucket, each component checked with `lstat`: a symbolic link
     /// anywhere on the way is refused. A component is found by its NFC spelling, as the readers do.
     pub fn resolve_directory(&self, name: &str, segs: &[String]) -> Result<PathBuf> {
+        self.reading(name, || self.resolve_dir(name, segs))
+    }
+
+    fn resolve_dir(&self, name: &str, segs: &[String]) -> Result<PathBuf> {
         let mut cur = self.real_dir(name)?;
         for (i, seg) in segs.iter().enumerate() {
             let hit = names_of(&cur)?.into_iter().find(|e| nfc(e) == seg.as_str());
@@ -485,6 +669,7 @@ impl Buckets {
         mkdir_all(&self.root, 0o700)
             .map_err(|e| io_err("cannot create the buckets directory", e))?;
         self.store.with_lock(|| {
+            self.recover_locked(name)?;
             self.sweep_scratch();
             if lstat_opt(&self.dir_of(name)?)?.is_some() {
                 return Err(plain(E_CONFLICT, format!("bucket '{name}' already exists")));
@@ -509,7 +694,9 @@ impl Buckets {
         })
     }
 
-    /// Delete the scratch files an interrupted write left (older than an hour). The caller holds the lock.
+    /// Delete the scratch files an interrupted write left (older than an hour). The caller holds the lock, and has
+    /// recovered the bucket it works on: only `.tmp` and `.staging` are swept, never `.swap`, where a swap in progress
+    /// keeps the tree it displaced.
     fn sweep_scratch(&self) {
         for d in [self.tmp_dir(), self.staging_dir()] {
             let Ok(rd) = fs::read_dir(&d) else { continue };
@@ -545,11 +732,21 @@ impl Buckets {
     }
 
     pub fn stats(&self, name: &str) -> Result<(usize, u64)> {
-        let entries = scan_directory(&self.real_dir(name)?, &format!("bucket:{name}"), &[], false)?;
-        Ok((entries.len(), entries.iter().map(|e| e.size).sum()))
+        self.reading(name, || {
+            let entries = scan_directory(&self.real_dir(name)?, name, &[], None)?;
+            Ok((entries.len(), entries.iter().map(|e| e.size).sum()))
+        })
     }
 
+    /// Every bucket; one that cannot be read (a link planted in it) carries a `problem` and the others are listed all the same.
     pub fn list(&self) -> Result<Vec<BucketSummary>> {
+        for j in names_of(&self.swap_dir()).unwrap_or_default() {
+            if let Some(n) = j.strip_suffix(".json") {
+                if name_ok(n) {
+                    self.recover(n)?;
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut names = names_of(&self.root).unwrap_or_default();
         names.sort();
@@ -563,13 +760,26 @@ impl Buckets {
             if !st.is_dir() || is_link(&st) {
                 continue;
             }
-            let (files, size) = self.stats(&n)?;
-            out.push(BucketSummary {
-                created: self.created_of(&n),
-                name: n,
-                files,
-                size,
-            });
+            let created = self.created_of(&n);
+            match self.stats(&n) {
+                Ok((files, size)) => out.push(BucketSummary {
+                    created,
+                    name: n,
+                    files,
+                    size,
+                    problem: None,
+                }),
+                Err(e) if e.code == E_PATH_ESCAPE || e.code == E_HARDLINK => {
+                    out.push(BucketSummary {
+                        created,
+                        name: n,
+                        files: 0,
+                        size: 0,
+                        problem: Some(e.message()),
+                    })
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(out)
     }
@@ -577,6 +787,7 @@ impl Buckets {
     /// Remove a bucket. The caller has already refused what should be refused (files, running servers).
     pub fn remove(&self, name: &str) -> Result<()> {
         self.store.with_lock(|| {
+            self.recover_locked(name)?;
             let dir = self.real_dir(name)?;
             let gone = self.scratch(&self.tmp_dir())?;
             fs::rename(&dir, &gone)
@@ -591,87 +802,177 @@ impl Buckets {
 
     /// The files under `prefix` (a directory, or a single file), without their contents.
     pub fn list_files(&self, name: &str, prefix: &[String]) -> Result<Vec<BucketEntry>> {
-        let dir = self.real_dir(name)?;
-        let label = format!("bucket:{name}");
-        if prefix.is_empty() {
-            return scan_directory(&dir, &label, &[], false);
-        }
-        let parent = self.resolve_directory(name, &prefix[..prefix.len() - 1])?;
-        let last = &prefix[prefix.len() - 1];
-        let shown = format!("'{}'", bucket_path_of(name, prefix));
-        let Some(hit) = names_of(&parent)?
-            .into_iter()
-            .find(|e| nfc(e) == last.as_str())
-        else {
-            return Err(plain(
-                E_NOT_FOUND,
-                format!("no such path in bucket '{name}': {}", shown_path(prefix)),
-            ));
-        };
-        let child = parent.join(&hit);
-        let st = crate::platform::lstat(&child)
-            .map_err(|e| io_err(&format!("cannot read {shown}"), e))?;
-        if is_link(&st) {
-            return Err(symlink_error(&shown));
-        }
-        if st.is_file() {
-            if st.nlink() > 1 {
-                return Err(hardlink_error(&shown, st.nlink()));
+        self.reading(name, || {
+            let dir = self.real_dir(name)?;
+            if prefix.is_empty() {
+                return scan_directory(&dir, name, &[], None);
             }
-            return Ok(vec![BucketEntry {
-                path: shown_path(prefix),
-                size: st.len(),
-                mode: mode_of(&st),
-                bytes: None,
-            }]);
-        }
-        if !st.is_dir() {
-            return Err(special_error(&shown));
-        }
-        let head = shown_path(prefix);
-        Ok(scan_directory(&child, &label, prefix, false)?
-            .into_iter()
-            .map(|e| BucketEntry {
-                path: format!("{head}{}", e.path),
-                ..e
-            })
-            .collect())
+            let parent = self.resolve_dir(name, &prefix[..prefix.len() - 1])?;
+            let last = &prefix[prefix.len() - 1];
+            let shown = format!("'{}'", bucket_path_of(name, prefix));
+            let Some(hit) = names_of(&parent)?
+                .into_iter()
+                .find(|e| nfc(e) == last.as_str())
+            else {
+                return Err(plain(
+                    E_NOT_FOUND,
+                    format!("no such path in bucket '{name}': {}", shown_path(prefix)),
+                ));
+            };
+            let child = parent.join(&hit);
+            let st = crate::platform::lstat(&child)
+                .map_err(|e| io_err(&format!("cannot read {shown}"), e))?;
+            if is_link(&st) {
+                return Err(plain(
+                    E_PATH_ESCAPE,
+                    link_sentence(name, &shown_path(prefix)),
+                ));
+            }
+            if st.is_file() {
+                if st.nlink() > 1 {
+                    return Err(plain(E_HARDLINK, link_sentence(name, &shown_path(prefix))));
+                }
+                return Ok(vec![BucketEntry {
+                    path: shown_path(prefix),
+                    size: st.len(),
+                    mode: mode_of(&st),
+                    file: child,
+                    stamp: stamp_of(&st),
+                    st,
+                }]);
+            }
+            if !st.is_dir() {
+                return Err(special_error(&shown));
+            }
+            let head = shown_path(prefix);
+            Ok(scan_directory(&child, name, prefix, None)?
+                .into_iter()
+                .map(|e| BucketEntry {
+                    path: format!("{head}{}", e.path),
+                    ..e
+                })
+                .collect())
+        })
     }
 
     /// One file's bytes, with the sandbox rules of every read.
     pub fn get(&self, name: &str, segs: &[String]) -> Result<(Vec<u8>, u32)> {
-        let shown = format!("'{}'", bucket_path_of(name, segs));
-        let parent = self.resolve_directory(name, &segs[..segs.len() - 1])?;
-        let last = &segs[segs.len() - 1];
-        let Some(hit) = names_of(&parent)?
-            .into_iter()
-            .find(|e| nfc(e) == last.as_str())
-        else {
-            return Err(plain(
-                E_NOT_FOUND,
-                format!("no such file in bucket '{name}': {}", shown_path(segs)),
-            ));
-        };
-        let file = parent.join(&hit);
-        let st = crate::platform::lstat(&file)
-            .map_err(|e| io_err(&format!("cannot read {shown}"), e))?;
-        if st.is_dir() && !is_link(&st) {
-            return Err(plain(
-                E_UNSUPPORTED_FILE,
-                format!("{shown} is a directory, not a file"),
-            ));
-        }
-        read_regular(&file, &st, &shown)
+        self.reading(name, || {
+            let shown = format!("'{}'", bucket_path_of(name, segs));
+            let parent = self.resolve_dir(name, &segs[..segs.len() - 1])?;
+            let last = &segs[segs.len() - 1];
+            let Some(hit) = names_of(&parent)?
+                .into_iter()
+                .find(|e| nfc(e) == last.as_str())
+            else {
+                return Err(plain(
+                    E_NOT_FOUND,
+                    format!("no such file in bucket '{name}': {}", shown_path(segs)),
+                ));
+            };
+            let file = parent.join(&hit);
+            let st = crate::platform::lstat(&file)
+                .map_err(|e| io_err(&format!("cannot read {shown}"), e))?;
+            if st.is_dir() && !is_link(&st) {
+                return Err(plain(
+                    E_UNSUPPORTED_FILE,
+                    format!("{shown} is a directory, not a file"),
+                ));
+            }
+            read_regular(&file, &st, &shown)
+        })
     }
 
     /// The tree of a bucket (or of a directory `prefix` of it, re-rooted): every file, hidden ones too, read
     /// through the sandbox. The origin of its files is `bucket:<name>`.
-    pub fn load_tree(&self, name: &str, prefix: &[String]) -> Result<Tree> {
-        let dir = self.resolve_directory(name, prefix)?;
-        tree_of(
-            name,
-            scan_directory(&dir, &format!("bucket:{name}"), prefix, true)?,
-        )
+    ///
+    /// Listing is by `lstat`; only files whose stamp (size, mtime, ctime, inode) differs from `cache` are read, and
+    /// the others are the very nodes of the last load, so a reload holds the changed files once, not the bucket
+    /// twice. The cache is replaced by the files of this load. More than `max_bytes` (default
+    /// [`DEFAULT_LOAD_MAX_BYTES`]) is `E_TOO_LARGE` before any byte is read. `locked`: the caller holds the store
+    /// lock (no recovery is attempted).
+    pub fn load_tree(
+        &self,
+        name: &str,
+        prefix: &[String],
+        mut cache: Option<&mut BucketReadCache>,
+        max_bytes: Option<u64>,
+        locked: bool,
+    ) -> Result<Tree> {
+        let mut once = || -> Result<Tree> {
+            let mut attempt = 0;
+            loop {
+                match self.load_once(name, prefix, cache.as_deref_mut(), max_bytes) {
+                    Err(e) if is_race(&e) && attempt < 5 => attempt += 1, // a file changed under us: look again
+                    r => return r,
+                }
+            }
+        };
+        if locked {
+            return once();
+        }
+        // `reading` takes a Fn; the retry state lives in `once`, so run it through a RefCell.
+        let cell = std::cell::RefCell::new(once);
+        self.reading(name, || (cell.borrow_mut())())
+    }
+
+    fn load_once(
+        &self,
+        name: &str,
+        prefix: &[String],
+        cache: Option<&mut BucketReadCache>,
+        max_bytes: Option<u64>,
+    ) -> Result<Tree> {
+        let dir = self.resolve_dir(name, prefix)?;
+        let entries = scan_directory(&dir, name, prefix, None)?;
+        let limit = max_bytes.unwrap_or(DEFAULT_LOAD_MAX_BYTES);
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        if total > limit {
+            let shown = if prefix.is_empty() {
+                format!("bucket:{name}")
+            } else {
+                format!("bucket:{name}/{}", prefix.join("/"))
+            };
+            return Err(plain(
+                E_TOO_LARGE,
+                format!("{shown} holds {total} bytes, more than the limit of {limit} (--max-bytes raises it)"),
+            ));
+        }
+        let origin = format!("bucket:{name}");
+        let mut next: BucketReadCache = HashMap::new();
+        for e in &entries {
+            if let Some((stamp, node)) = cache.as_deref().and_then(|c| c.get(&e.path)) {
+                if *stamp == e.stamp {
+                    next.insert(e.path.clone(), (stamp.clone(), node.clone()));
+                    continue;
+                }
+            }
+            if let Ok(g) = BEFORE_READ.lock() {
+                if let Some(h) = *g {
+                    h(&e.file);
+                }
+            }
+            let mut shown_segs = prefix.to_vec();
+            shown_segs.extend(e.path[1..].split('/').map(str::to_string));
+            let (bytes, mode) = read_regular(
+                &e.file,
+                &e.st,
+                &format!("'{origin}{}'", shown_path(&shown_segs)),
+            )?;
+            next.insert(
+                e.path.clone(),
+                (e.stamp.clone(), make_file(bytes, origin.clone(), mode)),
+            );
+        }
+        let tree = Tree::empty().with_files(
+            next.iter().map(|(p, (_, n))| (p.clone(), n.clone())),
+            ConflictPolicy::Error,
+            None,
+        )?;
+        if let Some(c) = cache {
+            *c = next;
+        }
+        Ok(tree)
     }
 
     // -------------------------------------------------------- writing
@@ -687,6 +988,7 @@ impl Buckets {
         max_bytes: u64,
     ) -> Result<(PutResult, u64)> {
         self.dir_of(name)?;
+        self.recover(name)?;
         self.real_dir(name)?;
         mkdir_all(&self.root, 0o700)
             .map_err(|e| io_err("cannot create the buckets directory", e))?;
@@ -731,9 +1033,10 @@ impl Buckets {
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
             );
-            let result = self
-                .store
-                .with_lock(|| self.place(name, segs, &tmp, &digest, size, mode))?;
+            let result = self.store.with_lock(|| {
+                self.recover_locked(name)?;
+                self.place(name, segs, &tmp, &digest, size, mode)
+            })?;
             Ok((result, size))
         })();
         let _ = fs::remove_file(&tmp);
@@ -837,9 +1140,12 @@ impl Buckets {
     }
 
     /// Apply a bulk change. By default each file is written atomically on its own; with `batch` the whole
-    /// resulting tree is built beside the bucket and swapped in with one rename, so a reader sees all of the
-    /// change or none of it (for the instant between the two renames the directory does not exist). Nothing is
-    /// written when `overwrite` is false and a file would change.
+    /// resulting tree is built beside the bucket and swapped in (see [`Buckets::recover`]), so a reader sees all of
+    /// the change or none of it. **Nothing is written** when a conflict is found, and every conflict is found first:
+    /// a file that would replace different content without `overwrite`, a file where a directory is (an empty one
+    /// too), a name that differs only in case from a file or an empty directory, a file where a directory has to be.
+    /// Existing files are listed by `lstat` and read only when a write names the same path, so the bucket is not
+    /// held in memory.
     pub fn apply(
         &self,
         name: &str,
@@ -848,33 +1154,70 @@ impl Buckets {
         batch: bool,
     ) -> Result<BucketChangeResult> {
         self.store.with_lock(|| {
+            self.recover_locked(name)?;
             self.sweep_scratch();
             let dir = self.real_dir(name)?;
-            let current = tree_of(name, scan_directory(&dir, &format!("bucket:{name}"), &[], true)?)?;
+            let mut dirs: Vec<String> = Vec::new();
+            let entries = scan_directory(&dir, name, &[], Some(&mut dirs))?;
+            let existing: HashMap<&str, &BucketEntry> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
             let mut changing: Vec<(String, Node)> = Vec::new();
             let mut unchanged = 0;
             for (p, node) in &change.writes {
-                match current.get(p) {
-                    Some(have) if have.digest == node.digest && have.mode == node.mode => unchanged += 1,
-                    Some(_) if !overwrite => {
-                        return Err(plain(
-                            E_CONFLICT,
-                            format!("'{p}' in bucket '{name}' already holds different content; use --overwrite to replace it"),
-                        ))
-                    }
-                    _ => changing.push((p.clone(), node.clone())),
+                let Some(have) = existing.get(p.as_str()) else {
+                    changing.push((p.clone(), node.clone()));
+                    continue;
+                };
+                let same = have.size == node.bytes.len() as u64
+                    && have.mode == node.mode
+                    && sha256(&read_regular(&have.file, &have.st, &format!("'bucket:{name}{p}'"))?.0) == node.digest;
+                if same {
+                    unchanged += 1;
+                } else if !overwrite {
+                    return Err(plain(
+                        E_CONFLICT,
+                        format!("'{p}' in bucket '{name}' already holds different content; use --overwrite to replace it"),
+                    ));
+                } else {
+                    changing.push((p.clone(), node.clone()));
                 }
             }
-            // Path conflicts (a file where a directory is, names that differ only in case) fail before anything is written.
-            let next = current.with_files(changing.clone(), ConflictPolicy::Overwrite, None)?;
+            // Directories count too: an empty one is no file, but a file cannot take its place, nor differ from it only in case.
+            let dir_at: BTreeSet<&str> = dirs.iter().map(String::as_str).collect();
+            let dir_fold: HashMap<String, &str> = dirs.iter().map(|d| (fold_path(d), d.as_str())).collect();
+            for (p, _) in &changing {
+                if dir_at.contains(p.as_str()) {
+                    return Err(plain(E_CONFLICT, format!("cannot write '{p}': it is a directory")));
+                }
+                let segs: Vec<&str> = p[1..].split('/').collect();
+                for i in 0..segs.len() {
+                    let q = format!("/{}", segs[..=i].join("/"));
+                    if let Some(other) = dir_fold.get(&fold_path(&q)) {
+                        if *other != q {
+                            return Err(plain(
+                                E_PATH_COLLISION,
+                                format!("'{q}' differs only in case from '{other}'; case-insensitive file systems cannot hold both"),
+                            ));
+                        }
+                    }
+                }
+            }
+            // Path conflicts among files (a file where a directory is, names that differ only in case) too.
+            let origin = format!("bucket:{name}");
+            Tree::empty()
+                .with_files(
+                    entries.iter().map(|e| (e.path.clone(), make_file(Vec::new(), origin.clone(), e.mode))),
+                    ConflictPolicy::Error,
+                    None,
+                )?
+                .with_files(changing.clone(), ConflictPolicy::Overwrite, None)?;
             let kept: BTreeSet<&String> = change.writes.iter().map(|(p, _)| p).collect();
             let removes: Vec<String> = if change.delete_others {
-                current.entries().map(|(p, _)| p.clone()).filter(|p| !kept.contains(p)).collect()
+                entries.iter().map(|e| e.path.clone()).filter(|p| !kept.contains(p)).collect()
             } else {
                 Vec::new()
             };
             if batch {
-                self.swap_in(&dir, &next, &removes)?;
+                self.swap_in(name, &dir, &entries, &changing, &removes)?;
             } else {
                 for (p, node) in &changing {
                     let segs = check_bucket_path(&p[1..])?;
@@ -900,38 +1243,74 @@ impl Buckets {
         })
     }
 
-    /// Build `next` (minus `removes`) in `.staging` and swap it for the bucket directory. The caller holds the lock.
-    fn swap_in(&self, dir: &Path, next: &Tree, removes: &[String]) -> Result<()> {
+    /// Build the new tree in `.staging` (unchanged files are copied from the bucket, changed ones written) and swap
+    /// it for the bucket directory: journal, displace, place, unjournal. The caller holds the lock. Empty
+    /// directories are not carried over (a tree has none).
+    fn swap_in(
+        &self,
+        name: &str,
+        dir: &Path,
+        entries: &[BucketEntry],
+        changing: &[(String, Node)],
+        removes: &[String],
+    ) -> Result<()> {
         let stage = self.scratch(&self.staging_dir())?;
         mkdir(&stage, 0o755).map_err(|e| io_err("cannot create the staging directory", e))?;
         let r = (|| -> Result<()> {
             let dropped: BTreeSet<&String> = removes.iter().collect();
-            for (p, node) in next.entries() {
-                if dropped.contains(p) {
+            let replaced: BTreeSet<&String> = changing.iter().map(|(p, _)| p).collect();
+            let at = |p: &str| p[1..].split('/').fold(stage.clone(), |a, s| a.join(s));
+            for e in entries {
+                if dropped.contains(&e.path) || replaced.contains(&e.path) {
                     continue;
                 }
-                let file = p[1..].split('/').fold(stage.clone(), |a, s| a.join(s));
-                if let Some(parent) = file.parent() {
+                let to = at(&e.path);
+                if let Some(parent) = to.parent() {
                     mkdir_all(parent, 0o755).map_err(|e| io_err("cannot stage the tree", e))?;
                 }
-                let mut f = fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(node.mode)
-                    .open(&file)
-                    .map_err(|e| io_err("cannot stage the tree", e))?;
-                f.write_all(&node.bytes)
-                    .map_err(|e| io_err("cannot stage the tree", e))?;
-                drop(f);
-                crate::platform::set_mode(&file, node.mode)
+                fs::copy(&e.file, &to).map_err(|er| io_err("cannot stage the tree", er))?;
+                crate::platform::set_mode(&to, e.mode)
+                    .map_err(|er| io_err("cannot stage the tree", er))?;
+            }
+            for (p, node) in changing {
+                let to = at(p);
+                if let Some(parent) = to.parent() {
+                    mkdir_all(parent, 0o755).map_err(|e| io_err("cannot stage the tree", e))?;
+                }
+                fs::write(&to, &node.bytes[..]).map_err(|e| io_err("cannot stage the tree", e))?;
+                crate::platform::set_mode(&to, node.mode)
                     .map_err(|e| io_err("cannot stage the tree", e))?;
             }
-            let old = self.scratch(&self.tmp_dir())?;
-            rename_retry(dir, &old).map_err(|e| io_err("cannot swap the tree in", e))?;
-            if let Err(e) = rename_retry(&stage, dir) {
-                let _ = fs::rename(&old, dir); // put the old tree back
+            let old = self.old_of(name);
+            let journal = self.journal_of(name);
+            mkdir_all(&self.swap_dir(), 0o700)
+                .map_err(|e| io_err("cannot create the swap directory", e))?;
+            let _ = fs::remove_dir_all(&old);
+            let jt = self.scratch(&self.tmp_dir())?;
+            fs::write(
+                &jt,
+                format!(
+                    "{{\"stage\":{}}}\n",
+                    serde_json::Value::String(stage.display().to_string())
+                ),
+            )
+            .map_err(|e| io_err("cannot write the swap journal", e))?;
+            fs::rename(&jt, &journal).map_err(|e| io_err("cannot write the swap journal", e))?;
+            crash_point("swap-journal");
+            if let Err(e) = rename_retry(dir, &old) {
+                let _ = fs::remove_file(&journal);
                 return Err(io_err("cannot swap the tree in", e));
             }
+            crash_point("swap-displaced");
+            if let Err(e) = rename_retry(&stage, dir) {
+                let back = rename_retry(&old, dir); // put the old tree back (the journal stays until it is)
+                if back.is_ok() {
+                    let _ = fs::remove_file(&journal);
+                }
+                return Err(io_err("cannot swap the tree in", e));
+            }
+            crash_point("swap-placed");
+            let _ = fs::remove_file(&journal);
             let _ = fs::remove_dir_all(&old);
             Ok(())
         })();
@@ -941,8 +1320,10 @@ impl Buckets {
 
     /// Remove a file, or (with `recursive`) a directory and everything in it; empty parents go too.
     pub fn remove_path(&self, name: &str, segs: &[String], recursive: bool) -> Result<()> {
-        self.store
-            .with_lock(|| self.remove_locked(name, segs, recursive))
+        self.store.with_lock(|| {
+            self.recover_locked(name)?;
+            self.remove_locked(name, segs, recursive)
+        })
     }
 
     fn remove_locked(&self, name: &str, segs: &[String], recursive: bool) -> Result<()> {
@@ -1023,16 +1404,17 @@ fn match_entry(entries: &[String], seg: &str, segs: &[String], i: usize) -> Resu
     Ok(None)
 }
 
-/// Rename, retrying briefly where Windows refuses while a reader has a file open.
+/// Rename, retrying briefly where Windows refuses while a reader has a file open (the same on every rename of a
+/// swap, rollback included; `EPERM`, `EBUSY` and `EACCES` of Node are `PermissionDenied` and a sharing violation here).
 fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
     let mut i = 0;
     loop {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
             Err(e) => {
-                let retry =
-                    cfg!(windows) && matches!(e.kind(), io::ErrorKind::PermissionDenied) && i < 20;
-                if !retry {
+                let busy = matches!(e.kind(), io::ErrorKind::PermissionDenied)
+                    || matches!(e.raw_os_error(), Some(16) | Some(32));
+                if !(cfg!(windows) && busy && i < 20) {
                     return Err(e);
                 }
                 i += 1;
@@ -1045,31 +1427,40 @@ fn rename_retry(from: &Path, to: &Path) -> io::Result<()> {
 
 // ------------------------------------------------------------ following
 
-/// Keep a server on `bucket:<name>[/prefix]` current. Every [`BUCKET_POLL_MS`] the bucket directory is
-/// compared with what was last read (size, mtime, ctime and inode of every entry; links are never
-/// followed); on a change `reload` runs, so a request made after a put sees the new files within that
-/// interval. A reload that fails (a symbolic link planted in the bucket, the bucket removed) is reported
-/// once through `on_error` and the last good copy stays; the next change retries. Runs until `stop` is
-/// set. The first look reloads too: the server read the bucket before this stamp was taken, and a change
-/// in between must not be missed (`reload` keeps the tree it has when nothing differs). Port of
+/// Keep a server on `bucket:<name>[/prefix]` current. Every `poll` the bucket directory is compared with what was
+/// last read (size, mtime, ctime and inode of every entry; links are not followed): the poll only `lstat`s, so its
+/// cost is proportional to the number of entries, never to their size. On a change `reload` runs (it reads only the
+/// files whose stamp changed, see [`BucketReadCache`]), so a request made after a put sees the new files within that
+/// interval. A reload that fails (a symbolic link planted in the bucket, the bucket removed, a file gone mid-read) is
+/// reported once through `on_error` and the last good copy stays; it is tried again on the next change and after
+/// `retry`. Runs until `stop` is set. The first look reloads too: the server read the bucket before this stamp was
+/// taken, and a change in between must not be missed (`reload` keeps the tree it has when nothing differs). Port of
 /// `followBucket` in src/bucket-follow.ts.
 pub fn follow_bucket(
     store: &Store,
     name: &str,
     stop: &AtomicBool,
+    poll: Duration,
+    retry: Duration,
     reload: &mut dyn FnMut() -> Result<()>,
     on_error: &mut dyn FnMut(&SitefileError),
 ) {
     let dir = Buckets::open(store).root.join(name);
     let mut last: Option<String> = None;
     let mut last_error = String::new();
+    let mut failed_at: Option<Instant> = None;
     while !stop.load(Ordering::SeqCst) {
-        let now = stamp_of(&dir);
-        if last.as_ref() != Some(&now) {
+        let now = stamp_of_dir(&dir);
+        let again = failed_at.is_some_and(|t| t.elapsed() >= retry);
+        if last.as_ref() != Some(&now) || again {
             last = Some(now);
             match reload() {
-                Ok(()) => last_error.clear(),
+                Ok(()) => {
+                    last_error.clear();
+                    failed_at = None;
+                }
                 Err(e) => {
+                    failed_at = Some(Instant::now());
                     let text = format!("error[{}]: {}", e.code, e.message());
                     if text != last_error {
                         on_error(&e);
@@ -1078,29 +1469,25 @@ pub fn follow_bucket(
                 }
             }
         }
-        let mut waited = 0;
-        while waited < BUCKET_POLL_MS && !stop.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(25));
-            waited += 25;
+        let mut waited = Duration::ZERO;
+        while waited < poll && !stop.load(Ordering::SeqCst) {
+            let step = Duration::from_millis(10).min(poll);
+            std::thread::sleep(step);
+            waited += step;
         }
     }
 }
 
 /// What a poll compares: the path, type, size, mtime, ctime and inode of every entry (links are not
 /// followed), and the directory itself; nothing is left out, `.git` included.
-fn stamp_of(dir: &Path) -> String {
+fn stamp_of_dir(dir: &Path) -> String {
     fn one(p: &Path, out: &mut String) -> Option<bool> {
         let m = crate::platform::lstat(p).ok()?;
         out.push_str(&format!(
-            "{}\0{}:{}:{}.{}:{}.{}:{}\n",
+            "{}\0{}:{}\n",
             p.display(),
             m.mode() & 0o170000,
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-            m.ino()
+            stamp_of(&m)
         ));
         Some(m.is_dir() && !m.file_type().is_symlink())
     }

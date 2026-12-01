@@ -90,6 +90,14 @@
     ],
     [
       "bucket",
+      "snapshot",
+      "site",
+      "-t",
+      "eq:all",
+      "--include-hidden"
+    ],
+    [
+      "bucket",
       "create",
       "copy"
     ],
@@ -169,7 +177,7 @@
   "expect": [
     [
       13,
-      "c26a8e509438\n"
+      "c34f8994d613\n"
     ]
   ]
 }

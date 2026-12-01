@@ -2,7 +2,7 @@ import { createReadStream, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { sourceDateEpoch } from '../archive-writers.js';
-import { BUCKET_NAME_MAX, Buckets, checkBucketName, checkBucketPath, DEFAULT_PUT_MAX_BYTES, splitBucketRef } from '../bucket.js';
+import { BUCKET_NAME_MAX, Buckets, checkBucketName, checkBucketPath, DEFAULT_LOAD_MAX_BYTES, DEFAULT_PUT_MAX_BYTES, splitBucketRef } from '../bucket.js';
 import { SitefileError } from '../errors.js';
 import { exportFile } from '../exporter.js';
 import { parseLabels } from '../oci.js';
@@ -10,7 +10,7 @@ import { parseLocalRef } from '../ref.js';
 import { LocalContext } from '../resources/local.js';
 import { isRunning, ServerRegistry } from '../servers.js';
 import { shortId, Store } from '../store.js';
-import { type FileNode } from '../tree.js';
+import { Tree, type FileNode } from '../tree.js';
 import { validateImageTags } from './build-image.js';
 import { humanSize, relativeTime, requireArgs, str, strs, table, usage, type Command } from './common.js';
 
@@ -28,6 +28,17 @@ function maxBytesOf(v: Record<string, unknown>): number {
   if (!/^[0-9]{1,15}$/.test(raw) || Number(raw) < 1) usage(`--max-bytes expects a number of bytes (at least 1), got '${raw}'`);
   return Number(raw);
 }
+
+/** `--max-bytes` for a bucket read into memory (`snapshot`, `restore`): a whole number of bytes, at least 1. */
+function loadLimitOf(v: Record<string, unknown>): number {
+  const raw = str(v['max-bytes'] as string | undefined);
+  if (raw === undefined) return DEFAULT_LOAD_MAX_BYTES;
+  if (!/^[0-9]{1,15}$/.test(raw) || Number(raw) < 1) usage(`--max-bytes expects a number of bytes (at least 1), got '${raw}'`);
+  return Number(raw);
+}
+
+/** A path with a hidden segment: a name starting with a dot, but `.well-known` (what `serve` hides from a folder or a bucket). */
+const isHiddenPath = (p: string): boolean => p.split('/').some((s) => s.startsWith('.') && s !== '.well-known' && s !== '');
 
 const create: Command = {
   name: 'bucket create',
@@ -61,7 +72,9 @@ const ls: Command = {
       const list = await buckets.list();
       if (v.json) process.stdout.write(JSON.stringify(list, null, 2) + '\n');
       else if (v.quiet) for (const b of list) process.stdout.write(`${b.name}\n`);
-      else process.stdout.write(table([['NAME', 'FILES', 'SIZE', 'CREATED'], ...list.map((b) => [b.name, String(b.files), humanSize(b.size), relativeTime(b.created)])]));
+      else process.stdout.write(table([['NAME', 'FILES', 'SIZE', 'CREATED'], ...list.map((b) => [b.name, b.problem === undefined ? String(b.files) : '-', b.problem === undefined ? humanSize(b.size) : '-', relativeTime(b.created)])]));
+      // A bucket that cannot be read says why and what to do; the others are listed all the same.
+      if (!v.json) for (const b of list) if (b.problem !== undefined) process.stderr.write(`warning: ${b.problem}\n`);
       return 0;
     }
     const { name, segs } = splitBucketRef(pos[0] as string);
@@ -146,6 +159,7 @@ const put: Command = {
         const full = '/' + checkBucketPath([...segs, ...p.slice(1).split('/')].join('/')).join('/');
         writes.push([full, node]);
       }
+      await buckets.recover(name);
       await buckets.realDir(name);
       const r = await buckets.apply(name, { writes, deleteOthers: false }, { overwrite: !!v.overwrite, batch: !!v.batch });
       process.stdout.write(`Put ${r.written} file${r.written === 1 ? '' : 's'} into ${ref.replace(/\/+$/, '')} (${r.unchanged} unchanged)\n`);
@@ -195,11 +209,11 @@ const get: Command = {
 const snapshot: Command = {
   name: 'bucket snapshot',
   summary: 'write an image from a bucket\'s current files',
-  usage: 'bucket snapshot <name> -t <name[:tag]>... [--label key=value] [--oci-root path] [--platform os/arch]',
+  usage: 'bucket snapshot <name> -t <name[:tag]>... [--include-hidden] [--max-bytes n] [--label key=value] [--oci-root path] [--platform os/arch]',
   description:
-    'Store an image of the files the bucket holds now and tag it: the same image `build -t` makes from a Sitefile that\ncopies those files (same files, same root, platform and labels, so the same image ID). This is how a version of a\nbucket is made; the bucket itself keeps no history. Hidden files are included (an image serves them; a bucket does\nnot), with a warning.',
-  flags: ['-t, --tag <name[:tag]>   tag the image (repeatable; at least one)', '--label <key=value>      add an OCI image config label (repeatable)', '--oci-root <path>        directory inside the image layer (default /srv/www)', '--platform <os/arch>     image platform (default linux/amd64)'],
-  options: { tag: { type: 'string', short: 't', multiple: true }, label: { type: 'string', multiple: true }, 'oci-root': { type: 'string' }, platform: { type: 'string' } },
+    'Store an image of the files the bucket holds now and tag it: the same image `build -t` makes from a Sitefile that\ncopies those files (same files, same root, platform and labels, so the same image ID). This is how a version of a\nbucket is made; the bucket itself keeps no history. Hidden files (a name starting with a dot, but .well-known) are\nleft out, and the command says how many: an image serves every file it holds and a bucket does not serve those, so a\n.env or .git put in a bucket by mistake does not become public. --include-hidden puts them in, with a warning.',
+  flags: ['-t, --tag <name[:tag]>   tag the image (repeatable; at least one)', '--include-hidden          also put hidden files in the image (default: left out)', '--max-bytes <n>          most bytes the bucket may hold (default 2147483648)', '--label <key=value>      add an OCI image config label (repeatable)', '--oci-root <path>        directory inside the image layer (default /srv/www)', '--platform <os/arch>     image platform (default linux/amd64)'],
+  options: { tag: { type: 'string', short: 't', multiple: true }, label: { type: 'string', multiple: true }, 'oci-root': { type: 'string' }, platform: { type: 'string' }, 'include-hidden': { type: 'boolean' }, 'max-bytes': { type: 'string' } },
   async run(v, pos) {
     requireArgs(pos, 1, 1, 'a bucket name');
     const name = checkBucketName(pos[0] as string);
@@ -208,11 +222,17 @@ const snapshot: Command = {
     validateImageTags(tags);
     const labels = parseLabels(strs(v.label));
     const { store, buckets } = await open();
-    const tree = await store.withLock(() => buckets.loadTree(name)); // one consistent view: writers hold the lock
-    const hidden = tree.entries().map(([p]) => p).filter((p) => p.split('/').some((s) => s.startsWith('.') && s !== '.well-known' && s !== ''));
-    if (hidden.length > 0) {
-      const shown = hidden.slice(0, 3).join(', ') + (hidden.length > 3 ? `, … (${hidden.length} in all)` : '');
-      process.stderr.write(`warning: the snapshot holds ${hidden.length === 1 ? 'a hidden file' : 'hidden files'} (${shown}); a bucket does not serve hidden files, but an image does\n`);
+    const maxBytes = loadLimitOf(v);
+    await buckets.recover(name);
+    let tree = await store.withLock(() => buckets.loadTree(name, [], { maxBytes, locked: true })); // one consistent view: writers hold the lock
+    const hidden = tree.entries().map(([p]) => p).filter(isHiddenPath);
+    const list = (): string => hidden.slice(0, 3).join(', ') + (hidden.length > 3 ? `, … (${hidden.length} in all)` : '');
+    if (hidden.length > 0 && v['include-hidden']) {
+      process.stderr.write(`warning: the snapshot holds ${hidden.length === 1 ? 'a hidden file' : 'hidden files'} (${list()}); a bucket does not serve hidden files, but an image does\n`);
+    } else if (hidden.length > 0) {
+      process.stderr.write(`warning: left out ${hidden.length} hidden ${hidden.length === 1 ? 'file' : 'files'} (${list()}); --include-hidden puts ${hidden.length === 1 ? 'it' : 'them'} in the image, which serves every file it holds\n`);
+      const drop = new Set(hidden);
+      tree = Tree.fromFiles(tree.entries().filter(([p]) => !drop.has(p)));
     }
     const { id } = await store.addImage(tree, {
       root: str(v['oci-root']),
@@ -232,19 +252,23 @@ const snapshot: Command = {
 const restore: Command = {
   name: 'bucket restore',
   summary: 'write an image\'s files into a bucket',
-  usage: 'bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch]',
+  usage: 'bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch] [--max-bytes n]',
   description:
     'Write the files of an image of the store into the bucket (created when it does not exist). A file that would\nreplace different content stops the restore before anything is written, unless --overwrite. With --delete the files\nthe image does not have are removed too, so the bucket then holds exactly the image. With --batch the change is\nbuilt beside the bucket and swapped in with one rename, so a reader sees all of it or none.',
-  flags: ['--overwrite   replace files that hold different content', '--delete      remove files the image does not have', '--batch       make the change visible all at once'],
-  options: { overwrite: { type: 'boolean' }, delete: { type: 'boolean' }, batch: { type: 'boolean' } },
+  flags: ['--overwrite   replace files that hold different content', '--delete      remove files the image does not have', '--batch       make the change visible all at once', '--max-bytes <n>   most bytes the image may hold (default 2147483648)'],
+  options: { overwrite: { type: 'boolean' }, delete: { type: 'boolean' }, batch: { type: 'boolean' }, 'max-bytes': { type: 'string' } },
   async run(v, pos) {
     requireArgs(pos, 2, 2, 'an image reference and a bucket name');
     const name = checkBucketName(pos[1] as string);
     const { store, buckets } = await open();
     const id = await store.resolve(pos[0] as string);
     const tree = await store.loadTree(id);
+    const limit = loadLimitOf(v);
+    const total = tree.entries().reduce((n, [, f]) => n + f.bytes.byteLength, 0);
+    if (total > limit) throw new SitefileError('E_TOO_LARGE', `the image holds ${total} bytes, more than the limit of ${limit} (--max-bytes raises it)`);
     const writes: Array<readonly [string, FileNode]> = [];
     for (const [p, node] of tree.entries()) writes.push(['/' + checkBucketPath(p.slice(1)).join('/'), node]);
+    await buckets.recover(name);
     try {
       await buckets.realDir(name);
     } catch (e) {

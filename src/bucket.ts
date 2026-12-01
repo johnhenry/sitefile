@@ -14,7 +14,8 @@ import { makeFile, Tree, type FileNode } from './tree.js';
  *   $SITEFILE_HOME/buckets/<name>/          the files, plain (what `serve bucket:<name>` serves)
  *   $SITEFILE_HOME/buckets/.meta/<name>.json  {"created": "<iso>"}, beside the tree and never in it
  *   $SITEFILE_HOME/buckets/.tmp/            files being written (renamed into place when whole)
- *   $SITEFILE_HOME/buckets/.staging/        a `--batch` tree being built, swapped in with one rename
+ *   $SITEFILE_HOME/buckets/.staging/        a `--batch` tree being built, swapped in with two renames
+ *   $SITEFILE_HOME/buckets/.swap/           the journal and the displaced tree of a swap in progress (never swept)
  *
  * Every change holds the store lock. A file is written to `.tmp` and renamed into place, so a reader sees
  * the old file or the new one, never half of it. Nothing here follows a symbolic link, and a file with
@@ -92,9 +93,17 @@ export const bucketLabel = (name: string, prefix?: string): string => `bucket:${
 const shownPath = (segs: readonly string[]): string => `/${segs.join('/')}`;
 const bucketPathOf = (name: string, segs: readonly string[]): string => `bucket:${name}${shownPath(segs)}`;
 
+
 // ------------------------------------------------------------ the file system
 
 const modeOf = (st: Stats): number => (st.mode & 0o111 ? 0o755 : 0o644);
+
+/** What the tests may hook and count (never set in production). */
+export const bucketHooks: { beforeRead?: (file: string) => void | Promise<void> } = {};
+export const bucketStats = { fileReads: 0 };
+
+/** The most bytes `serve`, `snapshot` and `restore` hold in memory for a bucket unless `--max-bytes` says otherwise. */
+export const DEFAULT_LOAD_MAX_BYTES = 2 * 1024 * 1024 * 1024;
 
 async function lstatOrUndefined(p: string): Promise<Stats | undefined> {
   try {
@@ -105,6 +114,11 @@ async function lstatOrUndefined(p: string): Promise<Stats | undefined> {
   }
 }
 
+/** A file that vanished or changed between being listed and being read: the whole read is tried again. */
+export class BucketRace extends SitefileError {}
+
+/** The sentence for a link planted in a bucket (`ls`, `serve`, `snapshot`, `put`, `restore` say the same). */
+const linkSentence = (name: string, rel: string): string => `bucket '${name}' has a link at ${rel}: remove it with "sitefile bucket rm ${name}${rel}"`;
 const symlinkError = (what: string): SitefileError =>
   new SitefileError('E_PATH_ESCAPE', `${what} is a symbolic link; a bucket never follows symbolic links`);
 const hardlinkError = (what: string, n: number): SitefileError =>
@@ -112,24 +126,31 @@ const hardlinkError = (what: string, n: number): SitefileError =>
 const specialError = (what: string): SitefileError =>
   new SitefileError('E_UNSUPPORTED_FILE', `${what} is not a regular file or directory (sockets, fifos and devices are not supported)`);
 
-/** The bytes and mode of a regular file with one link, opened without following a symbolic link. */
-async function readRegular(file: string, st: Stats, what: string): Promise<{ bytes: Uint8Array; mode: number }> {
+/**
+ * The bytes and mode of a regular file with one link. It is opened without following a symbolic link and without
+ * blocking (a FIFO swapped in after `st` was taken must not hang the command, which may hold the store lock), and
+ * the open file must still be the one `st` described. On Windows there is no `O_NOFOLLOW`, no FIFO in a directory
+ * and no stable inode here: a reparse point swapped in is caught by the file-type and link-count checks only.
+ */
+export async function readRegular(file: string, st: Stats, what: string): Promise<{ bytes: Uint8Array; mode: number }> {
   if (st.isSymbolicLink()) throw symlinkError(what);
   if (!st.isFile()) throw specialError(what);
   if (st.nlink > 1) throw hardlinkError(what, st.nlink);
   let fh;
   try {
-    fh = await fs.open(file, C.O_RDONLY | (C.O_NOFOLLOW ?? 0));
+    fh = await fs.open(file, C.O_RDONLY | (C.O_NOFOLLOW ?? 0) | (C.O_NONBLOCK ?? 0));
   } catch (e) {
     if (code(e) === 'ELOOP') throw symlinkError(what);
+    if (code(e) === 'ENOENT') throw new BucketRace('E_NOT_FOUND', `${what} vanished while it was being read`);
     throw e;
   }
   try {
     const now = await fh.stat();
     // The path must still be the file we looked at (a swap between the check and the open is refused).
     if (!now.isFile() || now.nlink > 1 || (process.platform !== 'win32' && (now.ino !== st.ino || now.dev !== st.dev))) {
-      throw new SitefileError('E_PATH_ESCAPE', `${what} changed while it was being read`);
+      throw new BucketRace('E_PATH_ESCAPE', `${what} changed while it was being read`);
     }
+    bucketStats.fileReads++;
     return { bytes: new Uint8Array(await fh.readFile()), mode: modeOf(now) };
   } finally {
     await fh.close();
@@ -142,41 +163,64 @@ export interface BucketEntry {
   readonly path: string; // '/a/b.txt'
   readonly size: number;
   readonly mode: number;
-  readonly bytes?: Uint8Array;
+  /** The file on disk and what was seen of it (a read checks it is still that file). */
+  readonly file: string;
+  readonly st: Stats;
+  /** Size, mtime, ctime and inode: what says a file is the one read before. */
+  readonly stamp: string;
 }
 
+const stampOf = (st: Stats): string => `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+
+/** Files already read, by path: a reload reads only the files whose stamp changed and shares the others. */
+export type BucketReadCache = Map<string, { stamp: string; node: FileNode }>;
+
 /**
- * Every file under `dir` (a real directory), as bucket-relative paths. Symbolic links, hard-linked files and
- * special files are errors, two names that differ only in Unicode normalization are `E_PATH_COLLISION`.
- * `bytes` also reads the files.
+ * Every file under `dir` (a real directory) with `lstat` only, as bucket-relative paths: nothing is read, so the cost is
+ * proportional to the number of entries. A file or directory that vanishes during the walk is skipped. Symbolic links
+ * and hard-linked files are errors that say which link to remove, special files are `E_UNSUPPORTED_FILE`, and two names
+ * that differ only in Unicode normalization are `E_PATH_COLLISION`. `o.dirs` receives every directory, empty ones too.
  */
-export async function scanDirectory(dir: string, label: string, relBase: readonly string[], bytes: boolean): Promise<BucketEntry[]> {
+export async function scanDirectory(dir: string, name: string, relBase: readonly string[], o: { dirs?: string[] } = {}): Promise<BucketEntry[]> {
   const out: BucketEntry[] = [];
+  const root = await fs.lstat(dir);
   const walk = async (real: string, rel: string[]): Promise<void> => {
-    const names = (await fs.readdir(real)).sort(byName);
+    let names: string[];
+    try {
+      names = (await fs.readdir(real)).sort(byName);
+    } catch (e) {
+      if (code(e) === 'ENOENT' && rel.length > 0) return; // removed while we walked
+      throw e;
+    }
     const seen = new Set<string>();
     for (const raw of names) {
-      const name = nfc(raw);
-      const childRel = [...rel, name];
-      const shown = `${label}${shownPath([...relBase, ...childRel])}`;
-      if (seen.has(name)) throw new SitefileError('E_PATH_COLLISION', `'${shown}' names more than one file in the bucket: their names differ only in Unicode normalization (NFC/NFD); rename one`);
-      seen.add(name);
+      const n = nfc(raw);
+      const childRel = [...rel, n];
+      const full = shownPath([...relBase, ...childRel]);
+      if (seen.has(n)) throw new SitefileError('E_PATH_COLLISION', `'bucket:${name}${full}' names more than one file in the bucket: their names differ only in Unicode normalization (NFC/NFD); rename one`);
+      seen.add(n);
       const child = path.join(real, raw);
-      const st = await fs.lstat(child);
-      if (st.isSymbolicLink()) throw symlinkError(`'${shown}'`);
-      if (st.isDirectory()) await walk(child, childRel);
-      else if (st.isFile()) {
-        if (st.nlink > 1) throw hardlinkError(`'${shown}'`, st.nlink);
-        if (bytes) {
-          const f = await readRegular(child, st, `'${shown}'`);
-          out.push({ path: shownPath(childRel), size: f.bytes.byteLength, mode: f.mode, bytes: f.bytes });
-        } else out.push({ path: shownPath(childRel), size: st.size, mode: modeOf(st) });
-      } else throw specialError(`'${shown}'`);
+      const st = await lstatOrUndefined(child);
+      if (st === undefined) continue;
+      if (st.isSymbolicLink()) throw new SitefileError('E_PATH_ESCAPE', linkSentence(name, full));
+      if (st.isDirectory()) {
+        o.dirs?.push(shownPath(childRel));
+        await walk(child, childRel);
+      } else if (st.isFile()) {
+        if (st.nlink > 1) throw new SitefileError('E_HARDLINK', linkSentence(name, full));
+        out.push({ path: shownPath(childRel), size: st.size, mode: modeOf(st), file: child, st, stamp: stampOf(st) });
+      } else throw specialError(`'bucket:${name}${full}'`);
     }
   };
   await walk(dir, []);
+  // Entries that vanished are skipped, but not because the whole directory moved away (a `--batch` swap): the walk is
+  // only good if the directory is still the one it started in.
+  const after = await lstatOrUndefined(dir);
+  if (after === undefined || after.ino !== root.ino || after.dev !== root.dev) throw new BucketRace('E_NOT_FOUND', `bucket '${name}' vanished while it was being read`);
   return out;
 }
+
+const foldPath = (p: string): string => p.split('/').map((s) => foldCase(nfc(s))).join('/');
 
 // ------------------------------------------------------------ buckets
 
@@ -185,6 +229,8 @@ export interface BucketSummary {
   readonly created: string;
   readonly files: number;
   readonly size: number;
+  /** Set when the bucket cannot be read (a link planted in it): the sentence that says what to do. */
+  readonly problem?: string;
 }
 
 export type PutResult = 'created' | 'replaced' | 'unchanged';
@@ -201,6 +247,13 @@ export interface BucketChangeResult {
   readonly unchanged: number;
   readonly removed: number;
 }
+
+/** Test-only (`SITEFILE_TEST_CRASH`): end the process at this point of a swap, as a crash would, with nothing cleaned up. */
+function crashPoint(point: string): void {
+  if (process.env.SITEFILE_TEST_CRASH === point) process.exit(86);
+}
+
+const EMPTY = new Uint8Array(0);
 
 export class Buckets {
   readonly root: string;
@@ -224,9 +277,72 @@ export class Buckets {
   private get stagingDir(): string {
     return path.join(this.root, '.staging');
   }
+  /** `.swap/<name>.json` is the journal of a `--batch` swap, `.swap/<name>.old` the displaced tree: the sweep never touches either. */
+  private get swapDir(): string {
+    return path.join(this.root, '.swap');
+  }
+  private journalOf(name: string): string {
+    return path.join(this.swapDir, `${name}.json`);
+  }
+  private oldOf(name: string): string {
+    return path.join(this.swapDir, `${name}.old`);
+  }
   private async scratch(dir: string): Promise<string> {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
     return path.join(dir, randomBytes(8).toString('hex'));
+  }
+
+  // -------------------------------------------------------- an interrupted swap
+
+  /**
+   * A `--batch` swap moves the bucket to `.swap/<name>.old` and the staged tree into place, with a journal written
+   * before the first rename and removed after the second, so a crash at any point loses nothing. Recovery is
+   * deterministic: if the bucket directory is there, the swap either never started or finished, and what is left over
+   * (the displaced tree, the staging directory, the journal) is removed; if it is not, the new tree was never placed
+   * and the displaced one is put back. It runs, under the lock, before anything else touches the bucket.
+   */
+  async recover(name: string): Promise<void> {
+    if ((await lstatOrUndefined(this.journalOf(name))) === undefined) return;
+    await this.store.withLock(() => this.recoverLocked(name));
+  }
+
+  /** {@link recover} for a caller that holds the lock. */
+  async recoverLocked(name: string): Promise<void> {
+    const journal = this.journalOf(name);
+    let stage: string | undefined;
+    try {
+      stage = (JSON.parse(await fs.readFile(journal, 'utf8')) as { stage?: string }).stage;
+    } catch (e) {
+      if (code(e) === 'ENOENT') return;
+    }
+    const dir = this.dirOf(name);
+    const old = this.oldOf(name);
+    if ((await lstatOrUndefined(dir)) === undefined && (await lstatOrUndefined(old)) !== undefined) await renameRetry(old, dir);
+    await fs.rm(old, { recursive: true, force: true });
+    if (stage !== undefined && path.dirname(stage) === this.stagingDir) await fs.rm(stage, { recursive: true, force: true });
+    await fs.rm(journal, { force: true });
+  }
+
+  /** A swap of this bucket has begun and not ended (a reader that finds the bucket missing waits for it). */
+  private async swapPending(name: string): Promise<boolean> {
+    return (await lstatOrUndefined(this.journalOf(name))) !== undefined;
+  }
+
+  /**
+   * Run a read of the bucket. A `--batch` swap in progress (or interrupted) is waited for or recovered first, and a
+   * read that finds the bucket gone in the middle of one is repeated: a reader sees the old tree or the new one.
+   */
+  private async reading<T>(name: string, fn: () => Promise<T>): Promise<T> {
+    for (let i = 0; ; i++) {
+      await this.recover(name);
+      try {
+        return await fn();
+      } catch (e) {
+        const missing = (e instanceof SitefileError && e.code === 'E_NOT_FOUND') || e instanceof BucketRace || code(e) === 'ENOENT' || code(e) === 'ENOTDIR';
+        if (i < 8 && missing && (await this.swapPending(name))) continue;
+        throw e;
+      }
+    }
   }
 
   /** The bucket's directory when it exists as a real directory (never a symbolic link), else `E_NOT_FOUND`. */
@@ -243,7 +359,11 @@ export class Buckets {
    * The directory at `segs` below the bucket, each component checked with `lstat`: a symbolic link anywhere on
    * the way is refused. A component is found by its NFC spelling, as the readers do.
    */
-  async resolveDirectory(name: string, segs: readonly string[]): Promise<string> {
+  resolveDirectory(name: string, segs: readonly string[]): Promise<string> {
+    return this.reading(name, () => this.resolveDir(name, segs));
+  }
+
+  private async resolveDir(name: string, segs: readonly string[]): Promise<string> {
     let cur = await this.realDir(name);
     for (let i = 0; i < segs.length; i++) {
       const seg = segs[i] as string;
@@ -264,6 +384,7 @@ export class Buckets {
     this.dirOf(name);
     await fs.mkdir(this.root, { recursive: true, mode: 0o700 });
     await this.store.withLock(async () => {
+      await this.recoverLocked(name);
       await this.sweepScratch();
       if ((await lstatOrUndefined(this.dirOf(name))) !== undefined) throw new SitefileError('E_CONFLICT', `bucket '${name}' already exists`);
       await fs.mkdir(path.join(this.root, '.meta'), { recursive: true, mode: 0o700 });
@@ -274,7 +395,11 @@ export class Buckets {
     });
   }
 
-  /** Delete the scratch files an interrupted write left (older than an hour). The caller holds the lock. */
+  /**
+   * Delete the scratch files an interrupted write left (older than an hour). The caller holds the lock, and has
+   * recovered the bucket it works on: only `.tmp` and `.staging` are swept, never `.swap`, where a swap in progress
+   * keeps the tree it displaced.
+   */
   private async sweepScratch(): Promise<void> {
     for (const d of [this.tmpDir, this.stagingDir]) {
       for (const n of await fs.readdir(d).catch(() => [] as string[])) {
@@ -295,18 +420,30 @@ export class Buckets {
   }
 
   async stats(name: string): Promise<{ files: number; size: number }> {
-    const entries = await scanDirectory(await this.realDir(name), `bucket:${name}`, [], false);
-    return { files: entries.length, size: entries.reduce((n, e) => n + e.size, 0) };
+    return this.reading(name, async () => {
+      const entries = await scanDirectory(await this.realDir(name), name, []);
+      return { files: entries.length, size: entries.reduce((n, e) => n + e.size, 0) };
+    });
   }
 
+  /** Every bucket; one that cannot be read (a link planted in it) carries a `problem` and the others are listed all the same. */
   async list(): Promise<BucketSummary[]> {
+    for (const j of await fs.readdir(this.swapDir).catch(() => [] as string[])) {
+      if (j.endsWith('.json') && NAME_RE.test(j.slice(0, -5))) await this.recover(j.slice(0, -5));
+    }
     const out: BucketSummary[] = [];
     for (const n of (await fs.readdir(this.root).catch(() => [] as string[])).sort(byName)) {
       if (n.startsWith('.') || !NAME_RE.test(n) || n.length > BUCKET_NAME_MAX) continue;
       const st = await lstatOrUndefined(path.join(this.root, n));
       if (!st?.isDirectory()) continue;
-      const { files, size } = await this.stats(n);
-      out.push({ name: n, created: await this.createdOf(n), files, size });
+      const created = await this.createdOf(n);
+      try {
+        const { files, size } = await this.stats(n);
+        out.push({ name: n, created, files, size });
+      } catch (e) {
+        if (!(e instanceof SitefileError) || (e.code !== 'E_PATH_ESCAPE' && e.code !== 'E_HARDLINK')) throw e;
+        out.push({ name: n, created, files: 0, size: 0, problem: e.message });
+      }
     }
     return out;
   }
@@ -314,6 +451,7 @@ export class Buckets {
   /** Remove a bucket. The caller has already refused what should be refused (files, running servers). */
   async remove(name: string): Promise<void> {
     await this.store.withLock(async () => {
+      await this.recoverLocked(name);
       const dir = await this.realDir(name);
       const gone = await this.scratch(this.tmpDir);
       await fs.rename(dir, gone); // out of sight at once, then deleted
@@ -325,45 +463,89 @@ export class Buckets {
   // -------------------------------------------------------- reading
 
   /** The files under `prefix` (a directory, or a single file), without their contents. */
-  async listFiles(name: string, prefix: readonly string[]): Promise<BucketEntry[]> {
-    const dir = await this.realDir(name);
-    if (prefix.length === 0) return scanDirectory(dir, `bucket:${name}`, [], false);
-    const parent = await this.resolveDirectory(name, prefix.slice(0, -1));
-    const last = prefix[prefix.length - 1] as string;
-    const hit = (await fs.readdir(parent)).find((e) => nfc(e) === last);
-    const shown = `'${bucketPathOf(name, prefix)}'`;
-    if (hit === undefined) throw new SitefileError('E_NOT_FOUND', `no such path in bucket '${name}': ${shownPath(prefix)}`);
-    const st = await fs.lstat(path.join(parent, hit));
-    if (st.isSymbolicLink()) throw symlinkError(shown);
-    if (st.isFile()) {
-      if (st.nlink > 1) throw hardlinkError(shown, st.nlink);
-      return [{ path: shownPath(prefix), size: st.size, mode: modeOf(st) }];
-    }
-    if (!st.isDirectory()) throw specialError(shown);
-    return (await scanDirectory(path.join(parent, hit), `bucket:${name}`, prefix, false)).map((e) => ({ ...e, path: shownPath(prefix) + e.path }));
+  listFiles(name: string, prefix: readonly string[]): Promise<BucketEntry[]> {
+    return this.reading(name, async () => {
+      const dir = await this.realDir(name);
+      if (prefix.length === 0) return scanDirectory(dir, name, []);
+      const parent = await this.resolveDir(name, prefix.slice(0, -1));
+      const last = prefix[prefix.length - 1] as string;
+      const hit = (await fs.readdir(parent)).find((e) => nfc(e) === last);
+      const shown = `'${bucketPathOf(name, prefix)}'`;
+      if (hit === undefined) throw new SitefileError('E_NOT_FOUND', `no such path in bucket '${name}': ${shownPath(prefix)}`);
+      const file = path.join(parent, hit);
+      const st = await fs.lstat(file);
+      if (st.isSymbolicLink()) throw new SitefileError('E_PATH_ESCAPE', linkSentence(name, shownPath(prefix)));
+      if (st.isFile()) {
+        if (st.nlink > 1) throw new SitefileError('E_HARDLINK', linkSentence(name, shownPath(prefix)));
+        return [{ path: shownPath(prefix), size: st.size, mode: modeOf(st), file, st, stamp: stampOf(st) }];
+      }
+      if (!st.isDirectory()) throw specialError(shown);
+      return (await scanDirectory(file, name, prefix)).map((e) => ({ ...e, path: shownPath(prefix) + e.path }));
+    });
   }
 
   /** One file's bytes, with the sandbox rules of every read. */
-  async get(name: string, segs: readonly string[]): Promise<{ bytes: Uint8Array; mode: number }> {
-    const shown = `'${bucketPathOf(name, segs)}'`;
-    const parent = await this.resolveDirectory(name, segs.slice(0, -1));
-    const last = segs[segs.length - 1] as string;
-    const hit = (await fs.readdir(parent)).find((e) => nfc(e) === last);
-    if (hit === undefined) throw new SitefileError('E_NOT_FOUND', `no such file in bucket '${name}': ${shownPath(segs)}`);
-    const file = path.join(parent, hit);
-    const st = await fs.lstat(file);
-    if (st.isDirectory()) throw new SitefileError('E_UNSUPPORTED_FILE', `${shown} is a directory, not a file`);
-    return readRegular(file, st, shown);
+  get(name: string, segs: readonly string[]): Promise<{ bytes: Uint8Array; mode: number }> {
+    return this.reading(name, async () => {
+      const shown = `'${bucketPathOf(name, segs)}'`;
+      const parent = await this.resolveDir(name, segs.slice(0, -1));
+      const last = segs[segs.length - 1] as string;
+      const hit = (await fs.readdir(parent)).find((e) => nfc(e) === last);
+      if (hit === undefined) throw new SitefileError('E_NOT_FOUND', `no such file in bucket '${name}': ${shownPath(segs)}`);
+      const file = path.join(parent, hit);
+      const st = await fs.lstat(file);
+      if (st.isDirectory()) throw new SitefileError('E_UNSUPPORTED_FILE', `${shown} is a directory, not a file`);
+      return readRegular(file, st, shown);
+    });
   }
 
   /**
    * The tree of a bucket (or of a directory `prefix` of it, re-rooted): every file, hidden ones too, read through
    * the sandbox. The origin of its files is `bucket:<name>`.
+   *
+   * Listing is by `lstat`; only files whose stamp (size, mtime, ctime, inode) differs from `o.cache` are read, and the
+   * others are the very nodes of the last load, so a reload holds the changed files once, not the bucket twice. The
+   * cache is replaced by the files of this load. More than `o.maxBytes` (default {@link DEFAULT_LOAD_MAX_BYTES}) is
+   * `E_TOO_LARGE` before any byte is read. `o.locked`: the caller holds the store lock (no recovery is attempted).
    */
-  async loadTree(name: string, prefix: readonly string[] = []): Promise<Tree> {
-    const dir = await this.resolveDirectory(name, prefix);
-    const entries = await scanDirectory(dir, `bucket:${name}`, prefix, true);
-    return Tree.empty.withFiles(entries.map((e) => [e.path, makeFile(e.bytes as Uint8Array, `bucket:${name}`, e.mode)] as const), 'error');
+  async loadTree(name: string, prefix: readonly string[] = [], o: { cache?: BucketReadCache; maxBytes?: number; locked?: boolean } = {}): Promise<Tree> {
+    const once = async (): Promise<Tree> => {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.loadOnce(name, prefix, o);
+        } catch (e) {
+          if (e instanceof BucketRace && attempt < 5) continue; // a file changed under us: look again
+          throw e;
+        }
+      }
+    };
+    return o.locked ? once() : this.reading(name, once);
+  }
+
+  private async loadOnce(name: string, prefix: readonly string[], o: { cache?: BucketReadCache; maxBytes?: number }): Promise<Tree> {
+    const dir = await this.resolveDir(name, prefix);
+    const entries = await scanDirectory(dir, name, prefix);
+    const limit = o.maxBytes ?? DEFAULT_LOAD_MAX_BYTES;
+    const total = entries.reduce((n, e) => n + e.size, 0);
+    if (total > limit) throw new SitefileError('E_TOO_LARGE', `bucket:${name}${prefix.length > 0 ? `/${prefix.join('/')}` : ''} holds ${total} bytes, more than the limit of ${limit} (--max-bytes raises it)`);
+    const origin = `bucket:${name}`;
+    const next: BucketReadCache = new Map();
+    for (const e of entries) {
+      const cached = o.cache?.get(e.path);
+      if (cached !== undefined && cached.stamp === e.stamp) {
+        next.set(e.path, cached);
+        continue;
+      }
+      await bucketHooks.beforeRead?.(e.file);
+      const f = await readRegular(e.file, e.st, `'${origin}${shownPath([...prefix, ...e.path.slice(1).split('/')])}'`);
+      next.set(e.path, { stamp: e.stamp, node: makeFile(f.bytes, origin, f.mode) });
+    }
+    const tree = Tree.empty.withFiles([...next].map(([p, v]) => [p, v.node] as const), 'error');
+    if (o.cache) {
+      o.cache.clear();
+      for (const [p, v] of next) o.cache.set(p, v);
+    }
+    return tree;
   }
 
   // -------------------------------------------------------- writing
@@ -374,6 +556,7 @@ export class Buckets {
    */
   async putFile(name: string, segs: readonly string[], source: AsyncIterable<Uint8Array>, mode: number, maxBytes: number): Promise<{ result: PutResult; size: number }> {
     this.dirOf(name);
+    await this.recover(name);
     await this.realDir(name);
     await fs.mkdir(this.root, { recursive: true, mode: 0o700 });
     const tmp = await this.scratch(this.tmpDir);
@@ -390,7 +573,10 @@ export class Buckets {
       await fh.close();
       await fs.chmod(tmp, mode & 0o111 ? 0o755 : 0o644);
       const digest = `sha256:${hash.digest('hex')}`;
-      const result = await this.store.withLock(() => this.place(name, segs, tmp, digest, size, mode & 0o111 ? 0o755 : 0o644));
+      const result = await this.store.withLock(async () => {
+        await this.recoverLocked(name);
+        return this.place(name, segs, tmp, digest, size, mode & 0o111 ? 0o755 : 0o644);
+      });
       return { result, size };
     } catch (e) {
       await fh.close().catch(() => undefined);
@@ -462,32 +648,49 @@ export class Buckets {
 
   /**
    * Apply a bulk change. By default each file is written atomically on its own; with `batch` the whole
-   * resulting tree is built beside the bucket and swapped in with one rename, so a reader sees all of the
-   * change or none of it (for the instant between the two renames the directory does not exist). Nothing is
-   * written when `overwrite` is false and a file would change.
+   * resulting tree is built beside the bucket and swapped in (see {@link recover}), so a reader sees all of the
+   * change or none of it. **Nothing is written** when a conflict is found, and every conflict is found first: a file
+   * that would replace different content without `overwrite`, a file where a directory is (an empty one too), a name
+   * that differs only in case from a file or an empty directory, a file where a directory has to be. Existing files
+   * are listed by `lstat` and read only when a write names the same path, so the bucket is not held in memory.
    */
   async apply(name: string, change: BucketChange, o: { overwrite: boolean; batch: boolean }): Promise<BucketChangeResult> {
     return this.store.withLock(async () => {
+      await this.recoverLocked(name);
       await this.sweepScratch();
       const dir = await this.realDir(name);
-      const current = Tree.empty.withFiles(
-        (await scanDirectory(dir, `bucket:${name}`, [], true)).map((e) => [e.path, makeFile(e.bytes as Uint8Array, `bucket:${name}`, e.mode)] as const),
-        'error',
-      );
+      const dirs: string[] = [];
+      const entries = await scanDirectory(dir, name, [], { dirs });
+      const existing = new Map(entries.map((e) => [e.path, e]));
       const changing: Array<readonly [string, FileNode]> = [];
       let unchanged = 0;
       for (const [p, node] of change.writes) {
-        const have = current.get(p);
-        if (have !== undefined && have.digest === node.digest && have.mode === node.mode) unchanged++;
-        else if (have !== undefined && !o.overwrite) {
-          throw new SitefileError('E_CONFLICT', `'${p}' in bucket '${name}' already holds different content; use --overwrite to replace it`);
-        } else changing.push([p, node]);
+        const have = existing.get(p);
+        if (have === undefined) changing.push([p, node]);
+        else {
+          const same = have.size === node.bytes.byteLength && have.mode === node.mode && sha256((await readRegular(have.file, have.st, `'bucket:${name}${p}'`)).bytes) === node.digest;
+          if (same) unchanged++;
+          else if (!o.overwrite) throw new SitefileError('E_CONFLICT', `'${p}' in bucket '${name}' already holds different content; use --overwrite to replace it`);
+          else changing.push([p, node]);
+        }
       }
-      // Path conflicts (a file where a directory is, names that differ only in case) fail before anything is written.
-      const next = current.withFiles(changing, 'overwrite');
+      // Directories count too: an empty one is no file, but a file cannot take its place, nor differ from it only in case.
+      const dirAt = new Set(dirs);
+      const dirFold = new Map(dirs.map((d) => [foldPath(d), d]));
+      for (const [p] of changing) {
+        if (dirAt.has(p)) throw new SitefileError('E_CONFLICT', `cannot write '${p}': it is a directory`);
+        const segs = p.slice(1).split('/');
+        for (let i = 0; i < segs.length; i++) {
+          const q = `/${segs.slice(0, i + 1).join('/')}`;
+          const other = dirFold.get(foldPath(q));
+          if (other !== undefined && other !== q) throw new SitefileError('E_PATH_COLLISION', `'${q}' differs only in case from '${other}'; case-insensitive file systems cannot hold both`);
+        }
+      }
+      // Path conflicts among files (a file where a directory is, names that differ only in case) too.
+      Tree.empty.withFiles(entries.map((e) => [e.path, makeFile(EMPTY, `bucket:${name}`, e.mode)] as const), 'error').withFiles(changing, 'overwrite');
       const kept = new Set(change.writes.map(([p]) => p));
-      const removes = change.deleteOthers ? current.entries().map(([p]) => p).filter((p) => !kept.has(p)) : [];
-      if (o.batch) await this.swapIn(name, dir, next, removes);
+      const removes = change.deleteOthers ? entries.map((e) => e.path).filter((p) => !kept.has(p)) : [];
+      if (o.batch) await this.swapIn(name, dir, entries, changing, removes);
       else {
         for (const [p, node] of changing) {
           const segs = checkBucketPath(p.slice(1));
@@ -506,27 +709,53 @@ export class Buckets {
     });
   }
 
-  /** Build `next` (minus `removes`) in `.staging` and swap it for the bucket directory. The caller holds the lock. */
-  private async swapIn(name: string, dir: string, next: Tree, removes: readonly string[]): Promise<void> {
+  /**
+   * Build the new tree in `.staging` (unchanged files are copied from the bucket, changed ones written) and swap it
+   * for the bucket directory: journal, displace, place, unjournal. The caller holds the lock. Empty directories are
+   * not carried over (a tree has none).
+   */
+  private async swapIn(name: string, dir: string, entries: readonly BucketEntry[], changing: ReadonlyArray<readonly [string, FileNode]>, removes: readonly string[]): Promise<void> {
     const stage = await this.scratch(this.stagingDir);
     await fs.mkdir(stage, { mode: 0o755 });
     try {
       const drop = new Set(removes);
-      for (const [p, node] of next.entries()) {
-        if (drop.has(p)) continue;
-        const file = path.join(stage, ...p.slice(1).split('/'));
-        await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o755 });
-        await fs.writeFile(file, node.bytes, { mode: node.mode });
-        await fs.chmod(file, node.mode);
+      const replaced = new Set(changing.map(([p]) => p));
+      const at = (p: string): string => path.join(stage, ...p.slice(1).split('/'));
+      for (const e of entries) {
+        if (drop.has(e.path) || replaced.has(e.path)) continue;
+        await fs.mkdir(path.dirname(at(e.path)), { recursive: true, mode: 0o755 });
+        await fs.copyFile(e.file, at(e.path), C.COPYFILE_EXCL);
+        await fs.chmod(at(e.path), e.mode);
       }
-      const old = await this.scratch(this.tmpDir);
-      await renameRetry(dir, old);
+      for (const [p, node] of changing) {
+        await fs.mkdir(path.dirname(at(p)), { recursive: true, mode: 0o755 });
+        await fs.writeFile(at(p), node.bytes, { mode: node.mode });
+        await fs.chmod(at(p), node.mode);
+      }
+      const old = this.oldOf(name);
+      const journal = this.journalOf(name);
+      await fs.mkdir(this.swapDir, { recursive: true, mode: 0o700 });
+      await fs.rm(old, { recursive: true, force: true });
+      const jt = await this.scratch(this.tmpDir);
+      await fs.writeFile(jt, JSON.stringify({ stage }) + '\n', { mode: 0o600 });
+      await fs.rename(jt, journal);
+      crashPoint('swap-journal');
+      try {
+        await renameRetry(dir, old);
+      } catch (e) {
+        await fs.rm(journal, { force: true });
+        throw e;
+      }
+      crashPoint('swap-displaced');
       try {
         await renameRetry(stage, dir);
       } catch (e) {
-        await fs.rename(old, dir); // put the old tree back
+        await renameRetry(old, dir); // put the old tree back (the journal stays until it is)
+        await fs.rm(journal, { force: true });
         throw e;
       }
+      crashPoint('swap-placed');
+      await fs.rm(journal, { force: true });
       await fs.rm(old, { recursive: true, force: true });
     } finally {
       await fs.rm(stage, { recursive: true, force: true });
@@ -535,7 +764,10 @@ export class Buckets {
 
   /** Remove a file, or (with `recursive`) a directory and everything in it; empty parents go too. */
   async removePath(name: string, segs: readonly string[], recursive: boolean): Promise<void> {
-    await this.store.withLock(() => this.removeLocked(name, segs, recursive));
+    await this.store.withLock(async () => {
+      await this.recoverLocked(name);
+      await this.removeLocked(name, segs, recursive);
+    });
   }
 
   private async removeLocked(name: string, segs: readonly string[], recursive: boolean): Promise<void> {
@@ -558,13 +790,13 @@ export class Buckets {
   }
 }
 
-/** Rename, retrying briefly where Windows refuses while a reader has a file open. */
+/** Rename, retrying briefly where Windows refuses while a reader has a file open (the same on every rename of a swap, rollback included). */
 async function renameRetry(from: string, to: string): Promise<void> {
   for (let i = 0; ; i++) {
     try {
       return await fs.rename(from, to);
     } catch (e) {
-      if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(code(e) ?? '')) throw e;
+      if (i >= 20 || process.platform !== 'win32' || !['EPERM', 'EBUSY', 'EACCES'].includes(code(e) ?? '')) throw e;
       await new Promise((r) => setTimeout(r, 25 + Math.random() * 25));
     }
   }

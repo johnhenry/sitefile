@@ -1278,9 +1278,9 @@ sitefile bucket put [--max-bytes n] <name>/<path> [<file|->]          # a file, 
 sitefile bucket put [--overwrite] [--batch] <name>[/prefix] <dir>     # every file of a directory
 sitefile bucket get <name>/<path> [-o <file>] [--force]
 sitefile bucket rm [-f] [-r] <name>[/path]
-sitefile bucket snapshot <name> -t <name[:tag]>... [--label key=value] [--oci-root path] [--platform os/arch]
-sitefile bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch]
-sitefile serve bucket:<name>[/prefix]            # also in a servers file: source: bucket:docs
+sitefile bucket snapshot <name> -t <name[:tag]>... [--include-hidden] [--max-bytes n] [--label key=value] [--oci-root path] [--platform os/arch]
+sitefile bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch] [--max-bytes n]
+sitefile serve [--max-bytes n] bucket:<name>[/prefix]   # also in a servers file: source: bucket:docs
 ```
 
 ```sh
@@ -1295,7 +1295,8 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
 - **Layout.** The files are plain files under `$SITEFILE_HOME/buckets/<name>/`, so a file manager can open them. The
   bucket's metadata (when it was created) is **beside** the tree, in `buckets/.meta/<name>.json`, never inside what is
   served. `buckets/.tmp/` holds files being written and `buckets/.staging/` a `--batch` tree being built (leftovers
-  older than an hour are removed by the next `create` or bulk change). Nothing under `buckets/` is evicted by the
+  older than an hour are removed by the next `create` or bulk change), and `buckets/.swap/` the journal and the displaced
+  tree of a `--batch` swap in progress (never swept: see `--batch`). Nothing under `buckets/` is evicted by the
   [cache size limit](#cache-size-limit); `cache du` lists it as `buckets` (never evictable).
 - **Names.** Lowercase letters, digits, `.`, `_` and `-` between them, at most 63 characters, and not a name Windows
   reserves (`con`, `nul`, `com1` ...). The grammar is lowercase on purpose: no two names differ only in case, and a name is
@@ -1315,11 +1316,18 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   *different* content stops everything before anything is written unless `--overwrite`, and the limit applies to the
   directory as a whole.
 - **`--batch`** (a directory `put`, `restore`): by default each file is written atomically on its own, so a visitor can see
-  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/` and swapped in with one
-  rename, so a reader sees all of the change or none of it. It rewrites every file of the bucket and, for the instant
-  between the two renames, the directory does not exist: `bucket get` made in that instant says `no such bucket`, and a
-  server (which follows it, below) keeps its last copy. Windows may refuse the rename while a file is open, so it is retried
-  for a moment.
+  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/` (unchanged files are
+  copied, changed ones written; empty directories are not carried over) and swapped in, so a reader sees all of the
+  change or none of it. The swap is journaled so that **no crash point loses the old tree**: `buckets/.swap/<name>.json`
+  is written first, then the bucket directory is renamed to `buckets/.swap/<name>.old`, then the staged tree is renamed
+  into place, then the journal and the old tree are removed. Between the two renames the directory does not exist, so a
+  reader that finds the bucket missing while a journal exists waits for the swap (the store lock) and looks again: it sees
+  the old tree or the new one, never neither. **Recovery** runs, under the lock, before anything else touches that bucket
+  (every command, `serve`'s reloads included): if the bucket directory exists, the swap never began or finished, and the
+  leftovers are removed; if it does not, the new tree was never placed, and the displaced one is **put back** (the swap is
+  rolled back, not finished). The scratch sweep only removes `.tmp` and `.staging` leftovers older than an hour, never
+  `.swap`. Windows may refuse a rename while a file is open, so every rename of the swap, the rollback included, is
+  retried for a moment.
 - **`get`** writes the file to stdout, or to `-o <file>` (`--force` replaces an existing one).
 - **`ls`** with no argument lists the buckets (`NAME FILES SIZE CREATED`); with `<name>[/prefix]` it lists the files
   (`MODE SIZE PATH`, paths relative to the bucket), `--json` for `[{path, mode, size}]`.
@@ -1333,11 +1341,17 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   `build -t` makes from a Sitefile that copies the same files, with the same root (`/srv/www`, or `--oci-root`), platform
   and labels: the same image ID, in both implementations (conformance case `ok-bucket`, `examples/buckets/`). The image
   title label is the bucket's name; nothing else of the bucket (its path, its metadata, a timestamp) reaches the image, its
-  config or the store. **Hidden files are included** (an image serves them, a bucket does not) and the command warns when
-  there are any. The bucket keeps no history: a snapshot is how a version is made.
+  config or the store. **Hidden files are left out** (a path with a segment starting with a dot, but `.well-known`: what
+  `serve` hides from a bucket or a folder), and the command says how many and which. An image serves every file it holds,
+  so a `.env` or `.git/` put into a bucket by mistake would become public in a snapshot. `--include-hidden` puts them in,
+  with a warning naming them. The equivalent recipe is `COPY --exclude=.* --exclude=!.well-known ./files/ /` (with
+  `--include-hidden`, `COPY ./files/ /`, which skips only `.git`, as every `COPY` does); `ok-bucket` and the tests build
+  both and require the same ID. The bucket keeps no history: a snapshot is how a version is made.
 - **`restore`** writes the files of an image into a bucket (created, with a `Created bucket` line, when it does not
   exist). Every conflict is checked first: a file that would replace different content is `E_CONFLICT` unless
-  `--overwrite`, and a file where a directory is (or the reverse) always is; nothing is written when one is found.
+  `--overwrite`, and a file where a directory is (or the reverse) always is. **Every conflict is found before the first
+  write**, directories included: a file where an empty directory is, or a name that differs only in case from one, is
+  refused with the bucket left byte for byte as it was (the same for `put <dir>`).
   `--delete` also removes the files the image does not have, so the bucket then holds exactly the image.
 - **Following changes.** `serve bucket:<name>[/prefix]` serves the bucket's current files wherever an image, folder or
   archive is accepted: `serve`, `serve -d`, and a servers file (`source: bucket:docs`; `up` is idempotent as for any
@@ -1350,11 +1364,25 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   reload only with `--reload [full|morph]`; `--watch` on a bucket means the same (the other watch flags, `--poll` among
   them, are a usage error: a bucket is already followed). The server record keeps `{"kind": "bucket", "name": ..., "prefix": ...}`
   (a name, never a path), `Last-Modified` is the newest served file's mtime, and the `r` key says there is nothing to re-read.
+- **Large buckets.** A served or snapshotted bucket is held in memory, as a folder is: peak memory is the files plus the
+  files that changed during a reload, never two copies of the bucket. The listing is by `lstat` (cost proportional to the
+  number of entries, not their size), and a reload reads only the files whose size, mtime, ctime or inode changed and
+  shares the bytes of the others with the tree being served; the 250 ms poll only `lstat`s too. `put <dir>` and `restore`
+  list the bucket by `lstat` and read a file only when a write names its path, and `--batch` copies unchanged files from
+  disk. Files are not read on demand while serving (a whole bucket larger than memory cannot be served yet): more than
+  `--max-bytes` (default 2147483648; `serve`, `bucket snapshot`, `bucket restore`) is `E_TOO_LARGE` before any file is
+  read.
 - **Links.** A bucket never follows a symbolic link and never reads a file with more than one hard link, whoever planted
   it in the directory: `get`, `ls`, `serve`, `snapshot` and the checks of `put`/`restore` stop with `E_PATH_ESCAPE`
-  (`... is a symbolic link; a bucket never follows symbolic links`) or `E_HARDLINK`. Every directory on the way to a
+  (`... is a symbolic link; a bucket never follows symbolic links`) or `E_HARDLINK`, with the sentence `bucket 'x' has a link at /planted: remove it with "sitefile bucket rm x/planted"` when
+  the link was found by listing the bucket. `bucket ls` shows such a bucket with `-` for its files and size and the same
+  sentence as a warning (`problem` in `--json`) and lists the others; `rm` of the link, or any `put` of a file, still
+  works, so no bucket is locked out. Every directory on the way to a
   file is checked with `lstat` and a file is opened and checked again (the same file, one link), so a link swapped in
-  between is refused too. `put` and `restore` write through nothing: a link in the way is refused, and a hard-linked
+  between is refused too. The open uses `O_NOFOLLOW` and `O_NONBLOCK` (Unix), so a FIFO swapped in after the check cannot
+  hang a command that holds the store lock: it is refused as not a regular file (`O_NONBLOCK` is not cleared: only a
+  regular file is ever read, and it does not matter to one). Windows has neither flag and no FIFO in a directory; there a
+  reparse point swapped in is caught by the file-type, link-count and (in Rust) file-identity checks after the open. `put` and `restore` write through nothing: a link in the way is refused, and a hard-linked
   file is replaced by a rename, which changes the directory entry and not the file it was linked to. `rm` removes a link
   itself, never its target. As for the exporter, the checks are path-based (no `openat`): a process that can write to
   the store can race a check and the call after it (docs/ARCHITECTURE.md, "Residual risks").
@@ -1371,7 +1399,9 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
 | `put` of one file over a different one | Replaces it, and says so | Naming the exact path is the explicit intent of `put`; requiring a flag on every update would make a mutable store unusable. Bulk writes (a directory, `restore`) need `--overwrite`, as the playbook requires. |
 | `rm` of a bucket that holds files or is served | Refused without `-f`; with `-f` a running server keeps its last copy | Removal is permanent, and silently pulling files from under a server would be a surprise; the warning and the failing restart say what happened. |
 | `restore` into a bucket that does not exist | Creates it, and says so | Restoring is the natural way to start a bucket from an image; the line makes a typo visible. |
-| Hidden files in a snapshot | Included, with a warning | A snapshot that dropped files would not be a commit of the bucket; the warning names the difference with `serve`. |
+| Hidden files in a snapshot | **Left out**, with a warning saying how many; `--include-hidden` opts in (and warns, naming them) | An image serves every file it holds, a bucket does not serve dotfiles: a `.env` or `.git/` put into a bucket by mistake must not become public by snapshotting. It matches `COPY --exclude=.* --exclude=!.well-known`. |
+| Replacing a bucket tree atomically | Journaled two-rename swap with deterministic recovery (roll back unless the new tree was placed) | No crash point may lose the old tree; readers wait for a swap instead of seeing no bucket. |
+| Big buckets | Memory-resident like a folder, reloads read only changed files, `--max-bytes` cap (2 GiB) | Honest limits over a streaming rewrite of the handler; the cap is an error, not an out-of-memory crash. |
 | Names | Lowercase only, no reserved device names, one path segment | No two names differ in case on any file system; a name can never escape `buckets/`. |
 | `bucket:` as a source | Always a bucket | An image named `bucket` (`bucket:1`) can still be served by its ID. |
 

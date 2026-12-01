@@ -6,7 +6,7 @@ use super::common::{
 };
 use crate::bucket::{
     check_bucket_name, check_bucket_path, split_bucket_ref, BucketChange, Buckets, PutResult,
-    DEFAULT_PUT_MAX_BYTES,
+    DEFAULT_LOAD_MAX_BYTES, DEFAULT_PUT_MAX_BYTES,
 };
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::export::archive_writers::source_date_epoch;
@@ -54,6 +54,29 @@ fn max_bytes_of(v: &Parsed) -> Result<u64> {
     Ok(raw.parse().unwrap_or(0))
 }
 
+/// `--max-bytes` for a bucket read into memory (`snapshot`, `restore`): a whole number of bytes, at least 1.
+fn load_limit_of(v: &Parsed) -> Result<u64> {
+    let Some(raw) = v.str("max-bytes") else {
+        return Ok(DEFAULT_LOAD_MAX_BYTES);
+    };
+    if raw.is_empty()
+        || raw.len() > 15
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || raw.parse::<u64>().unwrap_or(0) < 1
+    {
+        return usage(format!(
+            "--max-bytes expects a number of bytes (at least 1), got '{raw}'"
+        ));
+    }
+    Ok(raw.parse().unwrap_or(0))
+}
+
+/// A path with a hidden segment: a name starting with a dot, but `.well-known` (what `serve` hides from a folder or a bucket).
+fn is_hidden_path(p: &str) -> bool {
+    p.split('/')
+        .any(|s| s.starts_with('.') && s != ".well-known" && !s.is_empty())
+}
+
 pub const CREATE: Command = Command {
     name: "bucket create",
     summary: "create an empty bucket",
@@ -92,7 +115,10 @@ fn run_ls(v: &Parsed) -> Result<i32> {
         if v.flag("json") {
             let arr: Vec<serde_json::Value> = list
                 .iter()
-                .map(|b| json!({ "name": b.name, "created": b.created, "files": b.files, "size": b.size }))
+                .map(|b| match &b.problem {
+                    Some(p) => json!({ "name": b.name, "created": b.created, "files": b.files, "size": b.size, "problem": p }),
+                    None => json!({ "name": b.name, "created": b.created, "files": b.files, "size": b.size }),
+                })
                 .collect();
             out(&(pretty_json(&serde_json::Value::Array(arr)) + "\n"));
         } else if v.flag("quiet") {
@@ -108,14 +134,21 @@ fn run_ls(v: &Parsed) -> Result<i32> {
                 "CREATED".into(),
             ]];
             for b in &list {
+                let ok = b.problem.is_none();
                 rows.push(vec![
                     b.name.clone(),
-                    b.files.to_string(),
-                    human_size(b.size),
+                    if ok { b.files.to_string() } else { "-".into() },
+                    if ok { human_size(b.size) } else { "-".into() },
                     relative_time(&b.created, now),
                 ]);
             }
             out(&table(&rows));
+            // A bucket that cannot be read says why and what to do; the others are listed all the same.
+            for b in &list {
+                if let Some(p) = &b.problem {
+                    err(&format!("warning: {p}\n"));
+                }
+            }
         }
         return Ok(0);
     }
@@ -279,6 +312,7 @@ fn run_put(v: &Parsed) -> Result<i32> {
             let full = format!("/{}", check_bucket_path(&parts.join("/"))?.join("/"));
             writes.push((full, node.clone()));
         }
+        buckets.recover(&name)?;
         buckets.real_dir(&name)?;
         let r = buckets.apply(
             &name,
@@ -395,13 +429,15 @@ const SNAPSHOT_OPTS: &[OptSpec] = &[
     strings("label"),
     string("oci-root"),
     string("platform"),
+    flag("include-hidden"),
+    string("max-bytes"),
 ];
 pub const SNAPSHOT: Command = Command {
     name: "bucket snapshot",
     summary: "write an image from a bucket's current files",
-    usage: "bucket snapshot <name> -t <name[:tag]>... [--label key=value] [--oci-root path] [--platform os/arch]",
-    description: "Store an image of the files the bucket holds now and tag it: the same image `build -t` makes from a Sitefile that\ncopies those files (same files, same root, platform and labels, so the same image ID). This is how a version of a\nbucket is made; the bucket itself keeps no history. Hidden files are included (an image serves them; a bucket does\nnot), with a warning.",
-    flags: &["-t, --tag <name[:tag]>   tag the image (repeatable; at least one)", "--label <key=value>      add an OCI image config label (repeatable)", "--oci-root <path>        directory inside the image layer (default /srv/www)", "--platform <os/arch>     image platform (default linux/amd64)"],
+    usage: "bucket snapshot <name> -t <name[:tag]>... [--include-hidden] [--max-bytes n] [--label key=value] [--oci-root path] [--platform os/arch]",
+    description: "Store an image of the files the bucket holds now and tag it: the same image `build -t` makes from a Sitefile that\ncopies those files (same files, same root, platform and labels, so the same image ID). This is how a version of a\nbucket is made; the bucket itself keeps no history. Hidden files (a name starting with a dot, but .well-known) are\nleft out, and the command says how many: an image serves every file it holds and a bucket does not serve those, so a\n.env or .git put in a bucket by mistake does not become public. --include-hidden puts them in, with a warning.",
+    flags: &["-t, --tag <name[:tag]>   tag the image (repeatable; at least one)", "--include-hidden          also put hidden files in the image (default: left out)", "--max-bytes <n>          most bytes the bucket may hold (default 2147483648)", "--label <key=value>      add an OCI image config label (repeatable)", "--oci-root <path>        directory inside the image layer (default /srv/www)", "--platform <os/arch>     image platform (default linux/amd64)"],
     options: SNAPSHOT_OPTS,
     run: run_snapshot,
 };
@@ -416,29 +452,46 @@ fn run_snapshot(v: &Parsed) -> Result<i32> {
     crate::executor::validate_image_tags(&tags)?;
     let labels = parse_labels(&v.strs("label"))?;
     let (store, buckets) = open()?;
-    let tree = store.with_lock(|| buckets.load_tree(&name, &[]))?; // one consistent view: writers hold the lock
-    let hidden: Vec<&String> = tree
+    let max_bytes = load_limit_of(v)?;
+    buckets.recover(&name)?;
+    // One consistent view: writers hold the lock.
+    let mut tree =
+        store.with_lock(|| buckets.load_tree(&name, &[], None, Some(max_bytes), true))?;
+    let hidden: Vec<String> = tree
         .entries()
-        .map(|(p, _)| p)
-        .filter(|p| {
-            p.split('/')
-                .any(|s| s.starts_with('.') && s != ".well-known" && !s.is_empty())
-        })
+        .map(|(p, _)| p.clone())
+        .filter(|p| is_hidden_path(p))
         .collect();
     if !hidden.is_empty() {
         let mut shown = hidden
             .iter()
             .take(3)
-            .map(|s| s.as_str())
+            .cloned()
             .collect::<Vec<_>>()
             .join(", ");
         if hidden.len() > 3 {
             shown.push_str(&format!(", … ({} in all)", hidden.len()));
         }
-        err(&format!(
-            "warning: the snapshot holds {} ({shown}); a bucket does not serve hidden files, but an image does\n",
-            if hidden.len() == 1 { "a hidden file" } else { "hidden files" }
-        ));
+        let one = hidden.len() == 1;
+        if v.flag("include-hidden") {
+            err(&format!(
+                "warning: the snapshot holds {} ({shown}); a bucket does not serve hidden files, but an image does\n",
+                if one { "a hidden file" } else { "hidden files" }
+            ));
+        } else {
+            err(&format!(
+                "warning: left out {} hidden {} ({shown}); --include-hidden puts {} in the image, which serves every file it holds\n",
+                hidden.len(),
+                if one { "file" } else { "files" },
+                if one { "it" } else { "them" }
+            ));
+            let drop: std::collections::BTreeSet<&String> = hidden.iter().collect();
+            tree = crate::tree::Tree::from_files(
+                tree.entries()
+                    .filter(|(p, _)| !drop.contains(p))
+                    .map(|(p, n)| (p.clone(), n.clone())),
+            )?;
+        }
     }
     let added = store.add_image(
         &tree,
@@ -463,13 +516,18 @@ fn run_snapshot(v: &Parsed) -> Result<i32> {
     Ok(0)
 }
 
-const RESTORE_OPTS: &[OptSpec] = &[flag("overwrite"), flag("delete"), flag("batch")];
+const RESTORE_OPTS: &[OptSpec] = &[
+    flag("overwrite"),
+    flag("delete"),
+    flag("batch"),
+    string("max-bytes"),
+];
 pub const RESTORE: Command = Command {
     name: "bucket restore",
     summary: "write an image's files into a bucket",
-    usage: "bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch]",
+    usage: "bucket restore <ref|id> <name> [--overwrite] [--delete] [--batch] [--max-bytes n]",
     description: "Write the files of an image of the store into the bucket (created when it does not exist). A file that would\nreplace different content stops the restore before anything is written, unless --overwrite. With --delete the files\nthe image does not have are removed too, so the bucket then holds exactly the image. With --batch the change is\nbuilt beside the bucket and swapped in with one rename, so a reader sees all of it or none.",
-    flags: &["--overwrite   replace files that hold different content", "--delete      remove files the image does not have", "--batch       make the change visible all at once"],
+    flags: &["--overwrite   replace files that hold different content", "--delete      remove files the image does not have", "--batch       make the change visible all at once", "--max-bytes <n>   most bytes the image may hold (default 2147483648)"],
     options: RESTORE_OPTS,
     run: run_restore,
 };
@@ -480,6 +538,14 @@ fn run_restore(v: &Parsed) -> Result<i32> {
     let (store, buckets) = open()?;
     let id = store.resolve(&v.positionals[0])?;
     let tree = store.load_tree(&id)?;
+    let limit = load_limit_of(v)?;
+    let total: u64 = tree.entries().map(|(_, n)| n.bytes.len() as u64).sum();
+    if total > limit {
+        return Err(SitefileError::plain(
+            E_TOO_LARGE,
+            format!("the image holds {total} bytes, more than the limit of {limit} (--max-bytes raises it)"),
+        ));
+    }
     let mut writes: Vec<(String, Node)> = Vec::new();
     for (p, node) in tree.entries() {
         writes.push((
@@ -487,6 +553,7 @@ fn run_restore(v: &Parsed) -> Result<i32> {
             node.clone(),
         ));
     }
+    buckets.recover(&name)?;
     match buckets.real_dir(&name) {
         Ok(_) => {}
         Err(e) if e.code == E_NOT_FOUND => {
