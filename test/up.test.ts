@@ -180,7 +180,7 @@ test('up refuses a name it did not start, and starts nothing when an entry is ba
   const empty = await tmpDir('sitefile-up-');
   r = await runCli(h, ['ps'], empty);
   assert.equal(r.code, 1);
-  assert.equal(r.stderr, 'error[E_NOT_FOUND]: no servers file: sitefile.servers.yaml, sitefile.servers.yml, sitefile.servers.json not found in the current directory (or pass -f)\n');
+  assert.equal(r.stderr, 'error[E_NOT_FOUND]: no servers file: sitefile.servers.yaml, sitefile.servers.yml, sitefile.servers.json (or compose.yaml, compose.yml, docker-compose.yaml, docker-compose.yml) not found in the current directory (or pass -f)\n');
   r = await runCli(h, ['up', '-f', path.join(empty, 'x.toml')]);
   assert.equal(r.code, 2);
 });
