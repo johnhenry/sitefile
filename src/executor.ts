@@ -589,7 +589,6 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
   // BASE: the image to build on. Resolved after the files so a failing build never pulls anything; its
   // lockfile entry is saved together with the imports'.
   const baseSpan = baseRef ? begin(prof, `BASE ${baseRef}`, 'import') : undefined;
-  const basePlatforms = parsePlatforms(options.platform);
   const resolveFor = async (platform: string | undefined): Promise<BaseImage> =>
     resolveBase(baseRef!, {
       store: options.store ?? (await Store.open()),
@@ -609,6 +608,8 @@ async function buildWith(options: BuildOptions, tempDirs: string[]): Promise<Bui
   let base: BaseImage | undefined;
   let bases: Map<string, BaseImage> | undefined;
   if (baseRef) {
+    // The flag is checked only here, where a BASE needs it (a directory export with no BASE ignores it, as it always did).
+    const basePlatforms = parsePlatforms(options.platform);
     if (basePlatforms.length > 1) {
       bases = new Map();
       for (const platform of basePlatforms) bases.set(platform, await resolveFor(platform));

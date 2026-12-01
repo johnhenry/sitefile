@@ -139,6 +139,27 @@ fn store_error(msg: impl Into<String>) -> SitefileError {
     SitefileError::plain(E_STORE, msg)
 }
 
+/// An older sitefile does not know image indexes: its `tag`, `rmi` and `build -t` rewrite every entry of
+/// `index.json` as a plain manifest, so a multi-platform image they touched is listed as a single image whose
+/// blob is an index. Said plainly, with the way out, instead of as a generic corruption.
+fn refuse_index_as_image(id: &str, bytes: &[u8]) -> Result<()> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return Ok(());
+    };
+    let is_index = v.get("manifests").is_some_and(|m| m.is_array())
+        && v.get("mediaType")
+            .map_or(true, |m| m.as_str() == Some(media::INDEX));
+    if !is_index {
+        return Ok(());
+    }
+    Err(store_error(format!(
+        "image {} is a multi-platform image (an image index) but index.json lists it as a single-platform image: \
+         an older sitefile that ran tag, rmi or build -t on this store rewrote the entry. Rebuild it (sitefile build -t <name> --platform ...) or pull it again; \
+         'sitefile rmi' and 'image prune' remove the entry and its blobs",
+        short_id(id)
+    )))
+}
+
 pub fn short_id(id: &str) -> String {
     id.strip_prefix("sha256:")
         .unwrap_or(id)
@@ -672,7 +693,11 @@ impl Store {
         let children = self.index_children(first)?;
         let manifest_bytes = match children.as_ref().map(|c| &c.manifests[0]) {
             Some(c) => self.read_blob(&c.digest, Some(c.size))?,
-            None => self.read_blob(id, Some(first.size))?,
+            None => {
+                let bytes = self.read_blob(id, Some(first.size))?;
+                refuse_index_as_image(id, &bytes)?;
+                bytes
+            }
         };
         let corrupt = |e: String| store_error(format!("image {} is corrupt: {e}", short_id(id)));
         let manifest = parse_manifest(&manifest_bytes).map_err(corrupt)?;
@@ -1127,7 +1152,11 @@ impl Store {
     /// every platform's. An unreadable manifest is an error, so nothing is evicted on a guess.
     fn image_blob_hexes(&self, id: &str, entries: &[IndexEntry]) -> Result<Vec<String>> {
         let manifests_of = |digest: &str, size: Option<u64>| -> Result<Vec<String>> {
-            let m = parse_manifest(&self.read_blob(digest, size)?)
+            let bytes = self.read_blob(digest, size)?;
+            if digest == id {
+                refuse_index_as_image(id, &bytes)?;
+            }
+            let m = parse_manifest(&bytes)
                 .map_err(|e| store_error(format!("image {} is corrupt: {e}", short_id(id))))?;
             Ok(std::iter::once(digest)
                 .chain(std::iter::once(m.config.digest.as_str()))
@@ -1434,6 +1463,70 @@ mod tests {
         assert_eq!(one.id, idx.images[0].1.manifest_digest);
         assert_eq!(blob_count(home), 1 + 2 + 2 + 1);
         assert_eq!(store.details(&one.id).unwrap().platforms, ["linux/amd64"]);
+    }
+
+    #[test]
+    fn an_index_entry_an_older_sitefile_rewrote_as_a_plain_image_says_what_happened() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let a = store.add_image(&t, &both()).unwrap();
+        store.tag(&a.id, &lr("blog:1")).unwrap();
+        // what an older sitefile writes back after tag, rmi or build -t: every entry a plain manifest
+        let file = home.join("index.json");
+        let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        for m in j["manifests"].as_array_mut().unwrap() {
+            m["mediaType"] = media::MANIFEST.into();
+        }
+        fs::write(&file, serde_json::to_vec(&j).unwrap()).unwrap();
+        for e in [
+            store.details(&a.id).map(|_| ()).unwrap_err(),
+            store.prune().map(|_| ()).unwrap_err(),
+        ] {
+            let m = e.to_string();
+            assert!(
+                m.contains("multi-platform image")
+                    && m.contains("older sitefile")
+                    && m.contains("Rebuild it")
+                    && m.contains("pull it again"),
+                "{m}"
+            );
+        }
+        assert!(
+            store.gc_view().is_err(),
+            "nothing may be evicted on a guess"
+        );
+    }
+
+    #[test]
+    fn removing_a_single_platform_image_that_shares_the_site_layer_leaves_the_index_serving() {
+        let d = TmpDir::new("store");
+        let home = d.path();
+        let store = Store::open(home).unwrap();
+        let t = mk(&[("/index.html", "hi")]);
+        let multi = store.add_image(&t, &both()).unwrap().id;
+        store.tag(&multi, &lr("blog:multi")).unwrap();
+        // the same files with another label: another manifest and config, the same site layer
+        let solo_options = OciOptions {
+            labels: [("v".to_string(), "1".to_string())].into_iter().collect(),
+            ..Default::default()
+        };
+        let solo = store.add_image(&t, &solo_options).unwrap().id;
+        store.tag(&solo, &lr("blog:solo")).unwrap();
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1 + 2);
+        store.remove_image("blog:solo", false).unwrap();
+        store.prune().unwrap();
+        assert_eq!(blob_count(home), 1 + 2 + 2 + 1, "the shared layer stayed");
+        assert_eq!(store.load_tree(&multi).unwrap().digest(), t.digest());
+        assert_eq!(store.details(&multi).unwrap().platforms.len(), 2);
+        // and the other way round: removing the index leaves the single-platform image whole
+        let solo = store.add_image(&t, &solo_options).unwrap().id;
+        store.tag(&solo, &lr("blog:solo")).unwrap();
+        store.remove_image("blog:multi", false).unwrap();
+        store.prune().unwrap();
+        assert_eq!(blob_count(home), 3, "manifest, config and the site layer");
+        assert_eq!(store.load_tree(&solo).unwrap().digest(), t.digest());
     }
 
     #[test]

@@ -1,0 +1,12 @@
+{
+  "network": true,
+  "steps": [
+    ["build", "${CTX}", "-o", "${OUT}/two.oci.tar", "--platform", "linux/amd64,linux/arm64", "--provenance", "--sbom", "--allow-private-network"],
+    ["build", "${CTX}", "-o", "${OUT}/one.oci.tar", "--platform", "linux/arm64", "--provenance", "--sbom", "--frozen-lockfile", "--allow-private-network"]
+  ],
+  "outputs": [
+    ["two.oci.tar", "bytes"],
+    ["one.oci.tar", "bytes"]
+  ],
+  "lock": true
+}

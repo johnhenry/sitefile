@@ -1,0 +1,7 @@
+# A directory export has no image, no BASE and no build facts to attest: --platform is not checked, so
+# `--platform bogus` builds the directory as it did before the flag took a list.
+FROM scratch
+COPY <<HTML /index.html
+<h1>hello</h1>
+HTML
+EXPORT /

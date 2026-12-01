@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sha256 } from '../src/digest.js';
 import { isSitefileError } from '../src/errors.js';
 import { ANN, buildOciImage, buildOciIndex, layoutTreeIndex, MEDIA, parseConfig, parseIndex, parseManifest, parsePlatforms } from '../src/oci.js';
@@ -483,4 +484,169 @@ test('save --format oci round-trips the attestations of an index image', async (
   assert.equal(top.manifests.length, 2);
   assert.equal(top.manifests[0]!.mediaType, MEDIA.index);
   assert.equal(top.manifests[1]!.artifactType, 'application/vnd.in-toto+json');
+});
+
+type Statement = { predicateType: string; predicate: { buildDefinition?: { resolvedDependencies: Array<{ name: string; uri: string; digest: { sha256: string } }> }; components?: Array<{ 'bom-ref': string; name: string; version: string }> } };
+
+async function statementsOf(store: Store, id: string): Promise<Statement[]> {
+  return (await store.referrers(id)).map((r) => JSON.parse(dec.decode(r.blobs[2]![1])) as Statement);
+}
+
+test('the provenance and SBOM record the BASE of every platform, and a single platform keeps its one `base`', async () => {
+  await withRegistry(async (reg) => {
+    const base = seedMultiBase(reg);
+    const ref = `${reg.host}/lib/base:1`;
+    const ctx = await makeSite({}, `FROM scratch\nCOPY ./public/ /\nEXPORT / AS oci BASE "${ref}" AT /srv/www\n`);
+    const home = await tmpDir();
+    assert.equal((await runCli(home, ['build', ctx, '-t', 'web:1', '--platform', BOTH, '--provenance', '--sbom'])).code, 0);
+    const store = await Store.open(home);
+    const stmts = await statementsOf(store, await store.resolve('web:1'));
+    const prov = stmts.find((s) => s.predicateType.includes('slsa'))!.predicate.buildDefinition!.resolvedDependencies.filter((d) => d.name.startsWith('base'));
+    assert.deepEqual(prov.map((d) => [d.name, d.uri, `sha256:${d.digest.sha256}`]), [
+      ['base:linux/amd64', ref, base.amd.manifestDigest],
+      ['base:linux/arm64', ref, base.arm.manifestDigest],
+    ]);
+    const sbom = stmts.find((s) => s.predicateType.includes('cyclonedx'))!.predicate.components!.filter((c) => c['bom-ref'].startsWith('base'));
+    assert.deepEqual(sbom.map((c) => [c['bom-ref'], c.name, c.version]), [
+      ['base:linux/amd64', ref, base.amd.manifestDigest],
+      ['base:linux/arm64', ref, base.arm.manifestDigest],
+    ]);
+
+    // one platform (or the same one twice): the provenance is what it has always been, one `base`
+    const home1 = await tmpDir();
+    assert.equal((await runCli(home1, ['build', ctx, '-t', 'web:1', '--platform', 'linux/arm64', '--provenance', '--sbom'])).code, 0);
+    const store1 = await Store.open(home1);
+    const one = await statementsOf(store1, await store1.resolve('web:1'));
+    const deps = one.find((s) => s.predicateType.includes('slsa'))!.predicate.buildDefinition!.resolvedDependencies.filter((d) => d.name.startsWith('base'));
+    assert.deepEqual(deps.map((d) => [d.name, `sha256:${d.digest.sha256}`]), [['base', base.arm.manifestDigest]]);
+    assert.deepEqual(one.find((s) => s.predicateType.includes('cyclonedx'))!.predicate.components!.filter((c) => c['bom-ref'].startsWith('base')).map((c) => c['bom-ref']), ['base']);
+  });
+});
+
+test('--platform is checked only where an image, a base or build facts need it', async () => {
+  const ctx = await makeSite();
+  const home = await tmpDir();
+  // a directory export has no image: the flag is ignored, as it always was
+  const out = path.join(await tmpDir(), 'dist');
+  const ok = await runCli(home, ['build', ctx, '-o', out, '--platform', 'bogus']);
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.ok((await fs.readFile(path.join(out, 'index.html'), 'utf8')).includes('Home'));
+  // wherever an image is made it is still a usage error
+  for (const args of [['-t', 'x:1'], ['-o', path.join(await tmpDir(), 'x.oci.tar')]]) {
+    const bad = await runCli(home, ['build', ctx, ...args, '--platform', 'bogus']);
+    assert.equal(bad.code, 2, `${args.join(' ')}: ${bad.stderr}`);
+    assert.match(bad.stderr, /platform must be os\/arch/);
+  }
+});
+
+// ---------------------------------------------------------------- what the docs claim
+
+test('removing a single-platform image that shares the site layer leaves the stored index serving, after prune too', async () => {
+  const home = await tmpDir();
+  const store = await Store.open(home);
+  const multi = await store.addImage(site(), { platform: BOTH });
+  await store.tag(multi.id, { name: 'blog', tag: 'multi', registry: undefined, digest: undefined });
+  // another image of the same files (other label, so other manifest and config) shares the site layer
+  const solo = await store.addImage(site(), { labels: { v: '1' } });
+  await store.tag(solo.id, { name: 'blog', tag: 'solo', registry: undefined, digest: undefined });
+  const blobs = async (): Promise<string[]> => (await fs.readdir(path.join(home, 'blobs', 'sha256'))).sort();
+  assert.equal((await blobs()).length, 1 + 2 + 2 + 1 + 2, 'index, 2 manifests, 2 configs, one site layer, and the solo manifest and config');
+  assert.equal((await runCli(home, ['rmi', 'blog:solo'])).code, 0);
+  const p = await runCli(home, ['image', 'prune']);
+  assert.equal(p.code, 0, p.stderr);
+  assert.equal((await blobs()).length, 1 + 2 + 2 + 1, 'the solo image went; the shared layer stayed');
+  assert.equal((await store.loadTree(multi.id)).digest(), site().digest(), 'the index still serves');
+  assert.equal((await store.details(multi.id)).platforms.length, 2);
+  const served = await runCli(home, ['image', 'inspect', 'blog:multi', '--json']);
+  assert.equal(served.code, 0, served.stderr);
+  // and the other way round: removing the index leaves the single-platform image whole
+  const solo2 = await store.addImage(site(), { labels: { v: '1' } });
+  assert.equal(solo2.created, true);
+  await store.tag(solo2.id, { name: 'blog', tag: 'solo', registry: undefined, digest: undefined });
+  assert.equal((await runCli(home, ['rmi', 'blog:multi'])).code, 0);
+  assert.equal((await runCli(home, ['image', 'prune'])).code, 0);
+  assert.equal((await blobs()).length, 3, 'the solo image: manifest, config and the site layer');
+  assert.equal((await store.loadTree(solo2.id)).digest(), site().digest());
+});
+
+test('image diff works on an index image (its first platform) and against a single-platform image', async () => {
+  const home = await tmpDir();
+  const store = await Store.open(home);
+  const changed = Tree.fromFiles([
+    ['/index.html', makeFile(enc.encode('<h1>hello</h1>'), 't')],
+    ['/style.css', makeFile(enc.encode('body{margin:1px}'), 't')],
+    ['/new.txt', makeFile(enc.encode('new'), 't')],
+  ]);
+  const a = await store.addImage(site(), { platform: BOTH });
+  const b = await store.addImage(changed, { platform: BOTH });
+  const d = await runCli(home, ['image', 'diff', a.id, b.id]);
+  assert.equal(d.code, 0, d.stderr);
+  assert.deepEqual(d.stdout.trim().split('\n'), ['D /about/index.html', 'A /new.txt', 'C /style.css']);
+  const same = await runCli(home, ['image', 'diff', a.id, (await store.addImage(site(), {})).id]);
+  assert.equal(same.code, 0, same.stderr);
+  assert.equal(same.stdout.trim(), '', 'an index image and a single-platform image of the same files do not differ');
+});
+
+// Digests written by the code BEFORE multi-platform images: `sitefile build examples/hello -t g:1 [--platform ...]`
+// on main at 9241a041090ca2d4d33a63303b40104a988b1fb0 (a build of that commit, before this feature),
+// read from the store (index.json entry, its manifest's config). The same literals are pinned in rust/tests/oci_platforms_golden.rs.
+// Unlike the test above they do not compare the new code with itself: a change to a single-platform image fails here.
+const GOLDEN = {
+  amd64: {
+    id: 'sha256:a1adeab471530af48aa80ce6db9fee39f8444df05aa6f94cdca331ad6b702bfc',
+    manifest: 'sha256:a1adeab471530af48aa80ce6db9fee39f8444df05aa6f94cdca331ad6b702bfc',
+    config: 'sha256:cd62faae48a577663cfbf66084d764f675146d126c0b8b9e2a81308889011d8f',
+    layer: 'sha256:6eb7b522923cd11c5db5423a963d02a9550f561863ba31df5c5e027fd5658148',
+  },
+  arm64: {
+    id: 'sha256:192c2bbfdc944c9c3c5e29354c492624b8c286f352eadda5b1872889ffea863e',
+    manifest: 'sha256:192c2bbfdc944c9c3c5e29354c492624b8c286f352eadda5b1872889ffea863e',
+    config: 'sha256:07cbc5e24ad5fb37f86ab61601a02ff8c0f9174661319e0b1d87d0509f5ba69e',
+    layer: 'sha256:6eb7b522923cd11c5db5423a963d02a9550f561863ba31df5c5e027fd5658148',
+  },
+};
+
+test('golden: examples/hello keeps the image ID, manifest, config and layer digests it had before multi-platform images', async () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+  const ctx = path.join(root, 'examples', 'hello');
+  const cases: Array<[string[], keyof typeof GOLDEN]> = [
+    [[], 'amd64'],
+    [['--platform', 'linux/amd64'], 'amd64'],
+    [['--platform', 'linux/arm64'], 'arm64'],
+  ];
+  for (const [args, want] of cases) {
+    const home = await tmpDir();
+    const b = await runCli(home, ['build', ctx, '-t', 'g:1', ...args]);
+    assert.equal(b.code, 0, b.stderr);
+    const store = await Store.open(home);
+    const id = await store.resolve('g:1');
+    const manifest = parseManifest(await store.readBlob(id));
+    const got = { id, manifest: id, config: manifest.config.digest, layer: manifest.layers[0]!.digest };
+    assert.deepEqual(got, GOLDEN[want], `build ${args.join(' ')}`);
+  }
+});
+
+test('an index image whose entry an older sitefile rewrote as a plain image is refused with what happened and how to recover', async () => {
+  const home = await tmpDir();
+  const store = await Store.open(home);
+  const { id } = await store.addImage(site(), { platform: BOTH });
+  await store.tag(id, { name: 'blog', tag: '1', registry: undefined, digest: undefined });
+  // what an older sitefile writes back after tag, rmi or build -t: the same entries, every one a plain manifest
+  const file = path.join(home, 'index.json');
+  const j = JSON.parse(await fs.readFile(file, 'utf8')) as { manifests: Array<{ mediaType: string }> };
+  for (const m of j.manifests) m.mediaType = MEDIA.manifest;
+  await fs.writeFile(file, JSON.stringify(j));
+  await assert.rejects(store.details(id), (e) => isSitefileError(e) && e.code === 'E_STORE' && /multi-platform image/.test(e.message) && /older sitefile/.test(e.message) && /Rebuild it/.test(e.message) && /pull it again/.test(e.message));
+  const r = await runCli(home, ['image', 'inspect', 'blog:1']);
+  assert.notEqual(r.code, 0);
+  assert.match(r.stderr, /E_STORE/);
+  assert.match(r.stderr, /older sitefile.*Rebuild it.*pull it again/);
+  const p = await runCli(home, ['image', 'prune']);
+  assert.match(p.stderr, /older sitefile/, 'prune stops before it deletes anything');
+  // the way out: remove the tag, then build again
+  assert.equal((await runCli(home, ['rmi', 'blog:1'])).code, 0);
+  assert.equal((await runCli(home, ['image', 'prune'])).code, 0);
+  assert.equal((await runCli(home, ['build', await makeSite(), '-t', 'blog:1', '--platform', BOTH])).code, 0);
+  const again = await Store.open(home);
+  assert.equal((await again.details(await again.resolve('blog:1'))).platforms.length, 2);
 });

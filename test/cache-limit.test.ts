@@ -188,3 +188,24 @@ test('CLI: SITEFILE_CACHE_MAX evicts after a build, cache du reports, bad values
   assert.equal(pr.code, 0, pr.stderr);
   assert.equal(pr.stdout, 'Evicted 0 items\nTotal reclaimed space: 0B\n');
 });
+
+test('image store: no blob a live index image needs is evicted; an untagged index image is, down to its own blobs', async () => {
+  const home = await tmpDir();
+  const store = await Store.open(home);
+  const both = 'linux/amd64,linux/arm64';
+  const site = mk({ '/index.html': 'shared layer' });
+  const live = await store.addImage(site, { platform: both });
+  await store.tag(live.id, parseLocalRef('site:1'));
+  const liveBlobs = (await fs.readdir(path.join(home, 'blobs', 'sha256'))).sort();
+  assert.equal(liveBlobs.length, 1 + 2 + 2 + 1, 'the index, 2 manifests, 2 configs, the site layer');
+  // an untagged single-platform image sharing the layer, and an untagged index image of other files
+  const solo = await store.addImage(site, { labels: { v: '1' } });
+  const other = await store.addImage(mk({ '/index.html': 'other' }), { platform: both });
+  assert.ok(solo.created && other.created);
+  const r = await enforceCacheLimit(home, 1, later());
+  assert.ok(r.items >= 2, 'both untagged images are evicted');
+  assert.deepEqual((await store.list()).map((i) => i.id), [live.id], 'only the tagged index image is left');
+  assert.deepEqual((await fs.readdir(path.join(home, 'blobs', 'sha256'))).sort(), liveBlobs, 'exactly the live index image blobs remain, none missing');
+  assert.equal((await store.loadTree(live.id)).size, 1, 'the index image is intact');
+  assert.deepEqual((await store.details(live.id)).platforms, ['linux/amd64', 'linux/arm64']);
+});

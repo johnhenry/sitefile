@@ -1316,11 +1316,12 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
     };
     // Several platforms (`--platform a,b`): the BASE is resolved for each, one after the other (the tag is
     // resolved and recorded once), and each platform's manifest builds on its own.
-    let base_platforms = parse_platforms(options.platform.as_deref())?;
     let mut bases: BTreeMap<String, BaseImage> = BTreeMap::new();
     let base = match base_ref {
         Some(r) => {
             options.check_cancelled()?;
+            // The flag is checked only here, where a BASE needs it (a directory export with no BASE ignores it).
+            let base_platforms = parse_platforms(options.platform.as_deref())?;
             let store = options.open_store()?;
             let w = warn.clone();
             let warn_fn = move |m: &str| w(m);

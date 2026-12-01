@@ -86,6 +86,27 @@ function storeError(msg: string, cause?: unknown): SitefileError {
   return new SitefileError('E_STORE', msg, undefined, cause === undefined ? undefined : { cause });
 }
 
+/**
+ * An older sitefile does not know image indexes: its `tag`, `rmi` and `build -t` rewrite every entry of
+ * `index.json` as a plain manifest, so a multi-platform image they touched is listed as a single image whose
+ * blob is an index. Said plainly, with the way out, instead of as a generic corruption.
+ */
+function refuseIndexAsImage(id: string, bytes: Uint8Array): void {
+  let j: unknown;
+  try {
+    j = JSON.parse(Buffer.from(bytes).toString('utf8'));
+  } catch {
+    return;
+  }
+  const o = j as { manifests?: unknown; mediaType?: unknown } | null;
+  if (o === null || typeof o !== 'object' || !Array.isArray(o.manifests) || (o.mediaType !== undefined && o.mediaType !== MEDIA.index)) return;
+  throw storeError(
+    `image ${shortId(id)} is a multi-platform image (an image index) but index.json lists it as a single-platform image: ` +
+      `an older sitefile that ran tag, rmi or build -t on this store rewrote the entry. Rebuild it (sitefile build -t <name> --platform ...) or pull it again; ` +
+      `'sitefile rmi' and 'image prune' remove the entry and its blobs`,
+  );
+}
+
 function errCode(e: unknown): string | undefined {
   return (e as NodeJS.ErrnoException | null)?.code;
 }
@@ -394,6 +415,7 @@ export class Store {
     const children = await this.indexChildren(first);
     const child = children?.manifests[0];
     const manifestBytes = child ? await this.readBlob(child.digest, child.size) : await this.readBlob(id, first.size);
+    if (!child) refuseIndexAsImage(id, manifestBytes);
     let manifest: ParsedManifest;
     let config: ParsedConfig;
     try {
@@ -646,7 +668,9 @@ export class Store {
     const manifestsOf = async (digest: string, size?: number): Promise<string[]> => {
       let m: ParsedManifest;
       try {
-        m = parseManifest(await this.readBlob(digest, size));
+        const bytes = await this.readBlob(digest, size);
+        if (digest === id) refuseIndexAsImage(id, bytes);
+        m = parseManifest(bytes);
       } catch (e) {
         if (e instanceof SitefileError) throw e;
         throw storeError(`image ${shortId(id)} is corrupt: ${(e as Error).message}`, e);

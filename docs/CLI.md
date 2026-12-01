@@ -1232,7 +1232,19 @@ With two or more platforms the build writes **one OCI image index** (`applicatio
   (`--platform`, default `linux/amd64`) and stores that platform's manifest, as it does for any index; so a pull of a
   multi-platform tag gives a single-platform image whose ID is that platform's manifest digest, not the index digest.
 - `--provenance` / `--sbom` attest the **index** (the referrer's `subject` is the index, the provenance records the
-  platform list); they are pushed with it.
+  platform list); they are pushed with it. With a `BASE`, each platform's base is recorded: a `base:<os>/<arch>`
+  dependency in the provenance (the base's name and that platform's manifest digest) and a `base:<os>/<arch>`
+  component in the SBOM, for every platform of the list. A single-platform build keeps its one `base` entry.
+- `--platform` is checked only where an image, a `BASE` or an attestation needs it: a directory export (or any export
+  that is not an image) with no `BASE` ignores the flag, as it always did, so `build -o dist/ --platform bogus` builds.
+
+**Downgrade hazard.** The store has no format version that an older sitefile checks (`oci-layout` is written once and
+never read), so nothing stops an older sitefile from opening a store that holds a multi-platform image. An older
+`tag`, `rmi` or `build -t` rewrites `index.json` and lists the index image as a plain image; a newer sitefile then
+refuses it with `E_STORE` (`image <id> is a multi-platform image (an image index) but index.json lists it as a
+single-platform image: ...`) instead of serving it. The blobs are intact: rebuild it (`build -t <name> --platform ...`)
+or pull it again, after `rmi` and `image prune` have removed the entry. Do not point two versions at one
+`SITEFILE_HOME` once a multi-platform image is stored.
 
 What a build with no `--platform`, one platform, or a list that names one platform produces is unchanged: same bytes,
 same image ID. The default is still `linux/amd64`. (Writing no platform claim at all for a files-only image, or an index
