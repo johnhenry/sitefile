@@ -109,6 +109,10 @@ test('validate --target reports the target; unknown targets are usage errors nam
   assert.equal(json.export, '/');
   assert.equal(json.stages.length, 1);
   assert.equal(JSON.parse((await sitefile(['validate', ctx, '--json'], home)).stdout).target, undefined);
+  // How the EXPORT is written (#343): the format, and BASE and AT only when the recipe gives them.
+  assert.deepEqual(json.exportAs, { format: 'directory' });
+  const oci = JSON.parse((await sitefile(['validate', path.join(root, 'conformance', 'cases', 'validate-export-as'), '--json'], home)).stdout);
+  assert.deepEqual(oci.exportAs, { format: 'oci', base: `docker.io/library/nginx:alpine@sha256:${'0'.repeat(64)}`, root: '/usr/share/nginx/html' });
 
   for (const cmd of ['build', 'validate', 'inspect']) {
     const bad = await sitefile([cmd, ctx, '--target', 'nope', '--no-lockfile'], home);

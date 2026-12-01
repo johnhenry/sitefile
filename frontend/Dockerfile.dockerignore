@@ -1,0 +1,8 @@
+# Only what the image is built from.
+*
+!frontend/go.mod
+!frontend/go.sum
+!frontend/main.go
+!src/reload-client.ts
+!rust/
+rust/target/

@@ -2324,7 +2324,7 @@ impl Plan {
             .filter_map(|n| self.vars.get(n).map(|v| (n.as_str(), v)))
     }
 
-    /// The object `sitefile validate --json` prints: `{file, vars, imports, stages, export}` (and `target` with `--target`).
+    /// The object `sitefile validate --json` prints: `{file, vars, imports, stages, export, exportAs}` (and `target` with `--target`).
     pub fn validate_json(&self) -> Value {
         let mut vars = Map::new();
         for (k, v) in self.ordered_vars() {
@@ -2337,6 +2337,18 @@ impl Plan {
             "stages": self.stages.iter().map(Stage::to_json).collect::<Vec<_>>(),
             "export": self.export_path,
         });
+        // How the EXPORT is written: its format, and for oci the BASE image and AT root when given.
+        let mut export_as = Map::new();
+        export_as.insert("format".into(), json!(self.export_format.as_str()));
+        if let Some(b) = &self.export_base {
+            export_as.insert("base".into(), json!(b));
+        }
+        if let Some(r) = &self.export_root {
+            export_as.insert("root".into(), json!(r));
+        }
+        if let Value::Object(m) = &mut v {
+            m.insert("exportAs".into(), Value::Object(export_as));
+        }
         if let (Some(t), Value::Object(m)) = (&self.target, &mut v) {
             m.insert("target".into(), json!(t));
         }
