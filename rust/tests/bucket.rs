@@ -1638,6 +1638,7 @@ fn recovery_takes_no_path_from_the_journal() {
 
 #[test]
 fn every_state_of_a_swap_on_disk_is_recovered_as_the_table_says() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
     let token = "0123456789abcdef";
     // (label, journal, bucket dir, old, staged) -> what is left: dir content, old, journal, staged.
     let table: Vec<(
@@ -1780,6 +1781,7 @@ fn every_state_of_a_swap_on_disk_is_recovered_as_the_table_says() {
 
 #[test]
 fn a_journal_that_is_empty_garbage_or_not_utf8_still_recovers_from_the_directory_state() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
     let junk: Vec<Vec<u8>> = vec![
         vec![],
         b"not json".to_vec(),
