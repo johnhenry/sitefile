@@ -2,6 +2,25 @@
 
 ## 0.0.9 (2026-12-01)
 
+- **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #PRNUM): the
+  subset of Compose that means something for a site. `services.<name>.image` is the image to serve, `build` a
+  context with a recipe (the server `serve -d --watch` starts: built in memory, rebuilt on change), `ports` the
+  server's port (one entry; `127.0.0.1` unless a host is written), `volumes` a folder as the source (one bind
+  mount), `labels` the serve options (`dev.sitefile.serve.spa`, `dev.sitefile.serve.isolate`,
+  `dev.sitefile.serve.reload`), `profiles` select (`--profile`, `COMPOSE_PROFILES`) and `depends_on` orders the
+  start. A service that is not a site is skipped, not an error: `up` prints one line,
+  `Left for a container engine: db (image postgres:16)`, `ps` lists it with that status, and `up --strict` makes it
+  `E_DATA`. A service is a site when its `dev.sitefile.site` label says so; without the label, when its image is a
+  site image of the local store (nothing is pulled to find out), its build context holds a recipe, or it has
+  neither and lists a folder. Keys that are not read are reported once, by name, in one `warning:` line.
+  `sitefile up --export compose` prints a servers file as a Compose file, which `up` reads back as the same
+  servers. Without `-f`, `compose.yaml`, `compose.yml`, `docker-compose.yaml` and `docker-compose.yml` are tried
+  after the servers file names (the "no servers file" message names them too). Not read: YAML anchors and merge
+  keys, `${VAR}` interpolation, `include`, `extends`; a bucket as a volume source is left for a follow-up. Both
+  implementations (`src/compose-file.ts`, `rust/src/compose_file.rs`, `up` in each), with a differential fixture
+  of 126 inputs (`rust/tests/fixtures/compose`) that both test suites check and conformance cases `compose-up`,
+  `compose-ps` and eleven `err-compose-*`; docs/CLI.md, "A Compose file".
+
 - **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #351, commit 6a6102a0):
   `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
   `bucket snapshot <name> -t <tag>` (an image of the bucket's current files: the image `build -t` makes from a recipe

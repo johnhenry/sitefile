@@ -1,0 +1,9 @@
+{
+  "steps": [
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml"
+    ]
+  ]
+}

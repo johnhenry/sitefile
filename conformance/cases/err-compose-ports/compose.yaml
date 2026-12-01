@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site"]
+    ports:
+      - "8000-8010:80"

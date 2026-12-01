@@ -224,12 +224,12 @@ test('a Compose file: which services are sites, labels, ports, ignored keys once
   const dir = await project(
     [
       'name: demo',
-      'x-common: &c',
+      'x-common:',
       '  restart: always',
       'include: [other.yaml]',
       'services:',
       '  docs:',
-      '    <<: *c',
+      '    restart: always',
       '    image: site:1',
       '    container_name: docs',
       '    ports: ["127.0.0.1:0:80"]',

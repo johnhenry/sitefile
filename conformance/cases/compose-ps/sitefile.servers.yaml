@@ -1,0 +1,13 @@
+servers:
+  docs:
+    source: ./docs
+    publish: 127.0.0.1:8081
+  app:
+    source: app/
+    spa: true
+  theme:
+    source: theme:1
+    publish: "[::1]:0"
+  "on":
+    source: /srv/a:b
+    publish: 0.0.0.0:80

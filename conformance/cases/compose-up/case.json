@@ -1,0 +1,54 @@
+{
+  "steps": [
+    [
+      "build",
+      "${CTX}/theme",
+      "-t",
+      "theme:1",
+      "--no-lockfile"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--profile",
+      "extra"
+    ],
+    {
+      "args": [
+        "up",
+        "-f",
+        "${CTX}/compose.yaml"
+      ],
+      "env": {
+        "COMPOSE_PROFILES": "other,extra"
+      }
+    },
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--strict"
+    ]
+  ]
+}

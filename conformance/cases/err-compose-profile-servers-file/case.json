@@ -1,0 +1,11 @@
+{
+  "steps": [
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--profile",
+      "x"
+    ]
+  ]
+}

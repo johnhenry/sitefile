@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site"]
+    ports:
+      - "nowhere:99999:80"

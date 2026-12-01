@@ -1,0 +1,56 @@
+{
+  "steps": [
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "build",
+      "${CTX}/theme",
+      "-t",
+      "theme:1",
+      "--no-lockfile"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--json"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/containers.yaml"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/containers.yaml"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--export",
+      "compose"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/containers.yaml",
+      "--strict"
+    ]
+  ],
+  "stdout": true
+}

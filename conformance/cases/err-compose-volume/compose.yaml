@@ -1,0 +1,8 @@
+services:
+  docs:
+    volumes:
+      - data:/site
+    labels:
+      dev.sitefile.site: "true"
+volumes:
+  data: {}
