@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import http from 'node:http';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -1027,6 +1027,60 @@ test('serve -d --watch <context>: builds in the detached worker, keeps the build
     again.close();
   } finally {
     await runCli(home, ['server', 'rm', '-f', 'bw']);
+  }
+});
+
+test('serve -d --watch <context>: nothing is answered, and serve -d does not return, until the first build has finished (#354)', { skip: process.platform === 'win32' }, async () => {
+  const home = await tmpDir('sitefile-home-');
+  const site = await makeSite({}, 'COPY ./public/ /\nEXPORT /\n');
+  const gateDir = await tmpDir('sitefile-gate-');
+  // The first build reads this build-arg file; it is a named pipe, so the build is held until the test writes to it.
+  const fifo = path.join(gateDir, 'gate.env');
+  await new Promise<void>((resolve, reject) => execFile('mkfifo', [fifo], (e) => (e ? reject(e) : resolve())));
+  const port = await freePort();
+  let reads = 0;
+  let feeding = true;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let held!: () => void;
+  const holding = new Promise<void>((r) => (held = r));
+  // Read 1 is the CLI checking the flag, read 2 the worker's first build (held), later reads (rebuilds) are served at once.
+  const feeder = (async () => {
+    while (feeding) {
+      const fh = await fs.open(fifo, 'w');
+      reads++;
+      if (reads === 2) {
+        held();
+        await gate;
+      }
+      await fh.writeFile('GATE=1\n').catch(() => undefined);
+      await fh.close().catch(() => undefined);
+    }
+  })();
+  const started = runCli(home, ['serve', '-d', '--watch', '--name', 'gate', '-p', `127.0.0.1:${port}`, '--poll-interval', '50', '--no-lockfile', '--build-arg-file', fifo, site]);
+  try {
+    await holding; // the worker is inside its first build
+    let returned = false;
+    void started.then(() => (returned = true));
+    for (let i = 0; i < 12; i++) {
+      await assert.rejects(get(port, '/', NAV), /ECONNREFUSED/, 'no request is answered while the first build runs');
+      await sleep(50);
+    }
+    assert.equal(returned, false, 'serve -d is still waiting for the server to be ready');
+    const ps = JSON.parse((await runCli(home, ['servers', '--json'])).stdout) as { name: string; status: string }[];
+    assert.deepEqual(ps.filter((x) => x.name === 'gate' && x.status === 'running'), [], 'not reported as running yet');
+    release();
+    const r = await started;
+    assert.equal(r.code, 0, r.stderr);
+    const page = await get(port, '/', NAV);
+    assert.equal(page.status, 200, 'the first answer is the built page');
+    assert.match(page.body, /<title>Home<\/title>/);
+  } finally {
+    feeding = false;
+    release();
+    await runCli(home, ['server', 'rm', '-f', 'gate']);
+    await fs.open(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK).then((f) => f.close(), () => undefined);
+    await Promise.race([feeder, sleep(2000)]);
   }
 });
 

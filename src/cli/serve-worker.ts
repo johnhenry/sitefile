@@ -48,15 +48,19 @@ async function main(): Promise<void> {
     const live = watching || state.reload !== undefined ? new LiveReload(liveOptionsOf(state)) : undefined;
     const authEntries = [...(state.auth ?? []), ...(state.authFile !== undefined ? parseHtpasswd(await readFile(state.authFile, 'utf8'), state.authFile) : [])];
     const server = createSiteServer(() => current, { ...(live ? { liveReload: live, warn: (m: string) => stamp(`warning: ${m}`) } : {}), spa: state.spa, allowedHosts: state.allowedHosts ?? [], cors: !!state.cors, ...(state.isolate ? { isolate: state.isolate } : {}), ...(state.cache ? { cache: state.cache } : {}), ...(json ? { logFormat: 'json' as const } : {}), logIp: !!state.logIp, quiet: !!state.quiet, ...(authEntries.length > 0 || state.authFile !== undefined ? { auth: new BasicAuth(authEntries) } : {}), ...(state.maxConnectionsPerIp ? { maxConnectionsPerIp: state.maxConnectionsPerIp } : {}), ...(state.hideBase ? { hideBase: true } : {}), ...(ipRules ? { ipRules } : {}), ...(loopback ? {} : { noindex: true }), clientInfo: true, compress: !!state.compress, ...(state.mime ? { mime: new Map(Object.entries(state.mime)) } : {}), ...(state.throttle !== undefined && parseThrottle(state.throttle) ? { throttle: parseThrottle(state.throttle)! } : {}), ...(state.tlsCert !== undefined && state.tlsKey !== undefined ? { tls: { cert: await readFile(state.tlsCert), key: await readFile(state.tlsKey) } } : {}), serverId: id, lastModified: () => modified, log: stamp, ...(content ? { content } : {}), ...(state.country !== undefined ? { country: state.country } : {}), ...(state.spaExclude ? { spaExclude: state.spaExclude } : {}), ...(state.spaFallback !== undefined ? { spaFallback: state.spaFallback } : {}), ...(building ? { base: () => base, rewriteBase: () => rewriteBase } : { ...(state.base !== undefined ? { base: state.base } : {}), ...(state.rewriteBase !== undefined ? { rewriteBase: state.rewriteBase } : {}) }), ...(routingFor(state) ? { profile: routingFor(state)! } : {}) });
-    const addr = await listen(server, state.bind.host, state.bind.port);
-    await reg.update(id, { pid: process.pid, host: addr.host, port: addr.port, ready: true, error: undefined });
-    const root = formatUrl(addr.host, addr.port, state.tlsCert !== undefined ? 'https' : 'http');
-    const served = (): void => {
+    /**
+     * Bind, record the address and report ready. A build context (#354) does this only after its first build
+     * has finished, so no request is answered from the empty tree and `serve -d` returns when the site is there.
+     */
+    const up = async (): Promise<void> => {
+      const addr = await listen(server, state.bind.host, state.bind.port);
+      await reg.update(id, { pid: process.pid, host: addr.host, port: addr.port, ready: true, error: undefined });
+      const root = formatUrl(addr.host, addr.port, state.tlsCert !== undefined ? 'https' : 'http');
       const url = `${root}${(base ?? '/').slice(1)}`;
       if (json) stamp(startedLogLine(new Date().toISOString(), state.image, current.size, url));
       else stamp(`serving ${state.image} (${current.size} files) at ${url}`);
     };
-    if (!building) served();
+    if (!building) await up();
     const unwatch =
       live && building
         ? watchBuild(state, live, stamp, {
@@ -69,7 +73,10 @@ async function main(): Promise<void> {
               if (state.base === undefined) base = b;
               if (state.rewriteBase === undefined && !state.build?.noRewriteBase) rewriteBase = rb;
             },
-            started: served,
+            started: up,
+            failed: (message) => {
+              void reg.update(id, { pid: 0, ready: false, error: message }).catch(() => undefined).then(() => process.exit(1));
+            },
           })
         : live && watching
           ? await watchDirectory(reg, state, live, stamp, (next, lastModified) => {
@@ -133,7 +140,7 @@ function watchBuild(
   state: ServerState,
   live: LiveReload,
   stamp: (m: string) => void,
-  site: { current: () => Tree; swap: (next: Tree) => void; bases: (base: string | undefined, rewriteBase: string | undefined) => void; started: () => void },
+  site: { current: () => Tree; swap: (next: Tree) => void; bases: (base: string | undefined, rewriteBase: string | undefined) => void; started: () => Promise<void>; failed: (message: string) => void },
 ): () => void {
   const b = state.build ?? {};
   const context = state.source.kind === 'dir' ? state.source.path : '.';
@@ -182,18 +189,33 @@ function watchBuild(
       return { code: 1 };
     }
   };
+  let listening = false;
   void watchLoop({
     context,
     ...(b.sitefile !== undefined ? { sitefile: b.sitefile } : {}),
     argFiles: b.buildArgFiles ?? [],
     ...(state.pollMs !== undefined ? { pollMs: state.pollMs } : {}),
     build: run,
-    onStarted: async () => site.started(),
+    onStarted: async () => {
+      try {
+        await site.started();
+      } catch (e) {
+        site.failed(e instanceof SitefileError ? `error[${e.code}]: ${e.message}` : `error: ${(e as Error).message}`);
+        throw e;
+      }
+      listening = true;
+    },
     stop: stopped,
     say: (line) => stamp(line.replace(/\n$/, '')),
-  }).catch((e: unknown) => {
-    stamp(e instanceof SitefileError ? `error[${e.code}]: ${e.message}` : `error: ${(e as Error).message}`);
-  });
+  })
+    .then(() => {
+      if (!listening) site.failed('the first build did not finish');
+    })
+    .catch((e: unknown) => {
+      const message = e instanceof SitefileError ? `error[${e.code}]: ${e.message}` : `error: ${(e as Error).message}`;
+      stamp(message);
+      if (!listening) site.failed(message);
+    });
   return stop;
 }
 
