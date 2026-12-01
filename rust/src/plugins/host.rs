@@ -137,6 +137,7 @@ pub fn check_node(
     let mut child = Command::new(&real)
         .arg("--version")
         .env_clear()
+        .envs(super::env::startup_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -575,6 +576,7 @@ impl PluginProcess {
             ])
             .current_dir(&dir)
             .env_clear()
+            .envs(super::env::startup_env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1401,9 +1403,21 @@ mod tests {
         let (mut h, _) = host_with(&file, PluginPolicy::default());
         let got: Value =
             serde_json::from_str(&text(&h.call("p", &req("/r.json"), None).unwrap())).unwrap();
+        // No variable of the build's reaches the plugin; on Windows Node needs SystemRoot to start (#350).
+        let env: Vec<String> = if cfg!(windows) {
+            let names = got["env"].as_array().unwrap();
+            assert_eq!(names.len(), 1);
+            assert!(names[0]
+                .as_str()
+                .unwrap()
+                .eq_ignore_ascii_case("SystemRoot"));
+            vec![names[0].as_str().unwrap().to_string()]
+        } else {
+            vec![]
+        };
         assert_eq!(
             got,
-            json!({ "readOwn": "allowed", "readContext": "denied", "readEtc": "denied", "write": "denied", "spawn": "denied", "net": "denied", "env": [] })
+            json!({ "readOwn": "allowed", "readContext": "denied", "readEtc": "denied", "write": "denied", "spawn": "denied", "net": "denied", "env": env })
         );
         assert!(!root.join("plugins/written.txt").exists());
         drop(h); // stop Node: Windows can\'t remove its working directory

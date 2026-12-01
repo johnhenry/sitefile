@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { SitefileError, type SourceSpan } from '../errors.js';
 import { TOOL_PLACEHOLDER_RE } from '../language/validate.js';
+import { toolEnv } from './env.js';
 import type { PluginResult } from './host.js';
 
 /**
@@ -33,7 +34,7 @@ export interface ResolvedTool {
   readonly mtimeMs: number;
 }
 
-/** The environment given to every tool: nothing but a fixed PATH (tools are started by absolute path). */
+/** The environment given to every tool: nothing but a fixed PATH (tools are started by absolute path); on Windows also `SystemRoot` (see env.ts). */
 export const TOOL_ENV: Readonly<Record<string, string>> = { PATH: '/usr/bin:/bin' };
 
 const FLAG_HINT = (name: string): string => `--allow-exec ${name}`;
@@ -126,7 +127,7 @@ export async function runTool(tool: ResolvedTool, call: ToolCall, policy: ToolPo
       oversized: boolean;
       spawnError: string | undefined;
     }>((resolve) => {
-      const child = spawn(tool.path, argv, { cwd: dir, env: { ...TOOL_ENV }, shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const child = spawn(tool.path, argv, { cwd: dir, env: toolEnv(TOOL_ENV), shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       let stdout = '';
       let stderr = '';
       let timedOut = false;
