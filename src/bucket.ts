@@ -302,7 +302,8 @@ async function fsyncPath(p: string, dir = false): Promise<void> {
   bucketHooks.flush?.(p);
   let fh;
   try {
-    fh = await fs.open(p, 'r');
+    // FlushFileBuffers needs write access to the handle: a file is opened for it on Windows (a directory cannot be opened there).
+    fh = await fs.open(p, process.platform === 'win32' && !dir ? 'r+' : 'r');
   } catch (e) {
     if (dir && DIR_CANNOT_FLUSH.includes(code(e) ?? '')) return;
     throw e;

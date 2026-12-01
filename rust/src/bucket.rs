@@ -587,7 +587,14 @@ fn fsync_path(p: &Path, dir: bool) -> Result<()> {
         }
     }
     let what = format!("cannot flush '{}'", p.display());
-    let f = match fs::File::open(p) {
+    // FlushFileBuffers needs write access to the handle: a file is opened for writing on Windows (a directory cannot
+    // be opened there at all).
+    let opened = if cfg!(windows) && !dir {
+        fs::OpenOptions::new().write(true).open(p)
+    } else {
+        fs::File::open(p)
+    };
+    let f = match opened {
         Ok(f) => f,
         Err(e) if dir && dir_cannot_flush(&e) => return Ok(()),
         Err(e) => return Err(io_err(&what, e)),
