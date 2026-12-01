@@ -150,6 +150,16 @@ const examples = {
     if (!run(['images']).match(/theme\s+1/)) examples.theme();
     assert.ok(files(build('themed-site')).includes('index.html'), 'a site builds FROM a stored theme image');
   },
+  buckets() {
+    const ctx = path.join(here, 'buckets');
+    run(['build', ctx, '-t', 'buckets:built', '--no-lockfile']);
+    run(['bucket', 'create', 'buckets']);
+    run(['bucket', 'put', 'buckets', path.join(ctx, 'public')]);
+    assert.equal(run(['bucket', 'ls', 'buckets', '-q']), '/_redirects\n/index.html\n/style.css\n', 'the files of ./public are in the bucket');
+    run(['bucket', 'snapshot', 'buckets', '-t', 'buckets:snapshot']);
+    const ids = Object.fromEntries(JSON.parse(run(['images', '--json'])).filter((i) => i.repository === 'buckets').map((i) => [i.tag, i.id]));
+    assert.ok(ids.built && ids.built === ids.snapshot, 'the snapshot of the bucket is the image the recipe builds (same ID)');
+  },
   bake() {
     const dist = path.join(here, 'bake', 'dist');
     rmSync(dist, { recursive: true, force: true });

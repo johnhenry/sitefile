@@ -1,0 +1,1 @@
+{ "steps": [{ "args": ["serve", "bucket:nope", "--respond-stdin"], "stdin": "[]" }] }

@@ -19,6 +19,9 @@ use std::path::Path;
 /// the file's directory; otherwise an image reference or ID, else an archive
 /// file by that name next to the file.
 fn file_source(store: &Store, dir: &Path, src: &str) -> Result<(String, ServerSource)> {
+    if src.starts_with("bucket:") {
+        return resolve_source(store, src);
+    }
     if looks_like_dir(src) {
         let p = crate::export::exporter::resolve_path(&dir.join(src));
         return resolve_source(store, &p.display().to_string());

@@ -16,6 +16,7 @@ const PATH_LIKE = /^(\.\.?|~.*|\.\.?\/.*|\/.*|.*\/)$/;
  * an image reference or ID, else an archive file by that name next to the file.
  */
 async function fileSource(store: Store, dir: string, src: string): Promise<Pick<DetachedServe, 'label' | 'source'>> {
+  if (src.startsWith('bucket:')) return resolveSource(store, src);
   if (PATH_LIKE.test(src)) return resolveSource(store, path.resolve(dir, src));
   try {
     return { label: src, source: { kind: 'image', imageId: await store.resolve(src) } };

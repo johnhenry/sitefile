@@ -1,0 +1,183 @@
+{
+  "steps": [
+    [
+      "build",
+      "${CTX}/site",
+      "-t",
+      "eq:build",
+      "--no-lockfile"
+    ],
+    [
+      "bucket",
+      "create",
+      "site"
+    ],
+    [
+      "bucket",
+      "put",
+      "site",
+      "${CTX}/site/files"
+    ],
+    {
+      "args": [
+        "bucket",
+        "put",
+        "site/extra/note.txt"
+      ],
+      "stdin": "a note\n"
+    },
+    {
+      "args": [
+        "bucket",
+        "put",
+        "site/extra/note.txt"
+      ],
+      "stdin": "a note\n"
+    },
+    {
+      "args": [
+        "bucket",
+        "put",
+        "site/extra/note.txt"
+      ],
+      "stdin": "changed\n"
+    },
+    [
+      "bucket",
+      "ls",
+      "site"
+    ],
+    [
+      "bucket",
+      "ls",
+      "site/docs",
+      "--json"
+    ],
+    [
+      "bucket",
+      "get",
+      "site/extra/note.txt"
+    ],
+    [
+      "bucket",
+      "rm",
+      "-r",
+      "site/extra"
+    ],
+    [
+      "bucket",
+      "ls",
+      "site",
+      "-q"
+    ],
+    [
+      "bucket",
+      "ls",
+      "-q"
+    ],
+    [
+      "bucket",
+      "snapshot",
+      "site",
+      "-t",
+      "eq:snap",
+      "-t",
+      "eq:latest"
+    ],
+    [
+      "images",
+      "-q"
+    ],
+    [
+      "bucket",
+      "snapshot",
+      "site",
+      "-t",
+      "eq:all",
+      "--include-hidden"
+    ],
+    [
+      "bucket",
+      "create",
+      "copy"
+    ],
+    [
+      "bucket",
+      "restore",
+      "eq:snap",
+      "copy"
+    ],
+    [
+      "bucket",
+      "restore",
+      "eq:snap",
+      "copy"
+    ],
+    {
+      "args": [
+        "bucket",
+        "put",
+        "copy/stray.txt"
+      ],
+      "stdin": "stray\n"
+    },
+    [
+      "bucket",
+      "restore",
+      "eq:snap",
+      "copy",
+      "--delete",
+      "--batch"
+    ],
+    [
+      "bucket",
+      "ls",
+      "copy",
+      "-q"
+    ],
+    {
+      "args": [
+        "serve",
+        "bucket:site",
+        "--respond-stdin"
+      ],
+      "stdin": "[{\"method\":\"GET\",\"target\":\"/\"},{\"method\":\"GET\",\"target\":\"/old\"},{\"method\":\"GET\",\"target\":\"/docs/en/guide.html\"},{\"method\":\"HEAD\",\"target\":\"/app.js\"},{\"method\":\"GET\",\"target\":\"/.hidden\"},{\"method\":\"GET\",\"target\":\"/.well-known/security.txt\"},{\"method\":\"GET\",\"target\":\"/nope\"}]"
+    },
+    {
+      "args": [
+        "serve",
+        "bucket:site/docs/",
+        "--respond-stdin",
+        "--spa"
+      ],
+      "stdin": "[{\"method\":\"GET\",\"target\":\"/en/guide.html\"},{\"method\":\"GET\",\"target\":\"/missing\",\"headers\":{\"accept\":\"text/html\",\"sec-fetch-mode\":\"navigate\"}}]"
+    },
+    [
+      "save",
+      "eq:snap",
+      "-o",
+      "${OUT}/snap.oci.tar",
+      "--format",
+      "oci"
+    ]
+  ],
+  "outputs": [
+    [
+      "snap.oci.tar",
+      "oci"
+    ]
+  ],
+  "stdout": true,
+  "scrub": [
+    [
+      "\"last-modified\",\"[^\"]*\"",
+      "\"last-modified\",\"X\""
+    ]
+  ],
+  "expect": [
+    [
+      13,
+      "c34f8994d613\n"
+    ]
+  ]
+}

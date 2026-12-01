@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Buckets: mutable named file trees in the store, served by name and snapshotted to images** (johnhenry/sitefile#340, PR #351, commit 6a6102a0):
+  `sitefile bucket create|ls|rm <name>`, `bucket put|get|rm <name>/<path>`, `bucket ls <name>[/prefix]`,
+  `bucket snapshot <name> -t <tag>` (an image of the bucket's current files: the image `build -t` makes from a recipe
+  that copies them, same ID) and `bucket restore <tag> <name>`. A bucket is plain files under
+  `$SITEFILE_HOME/buckets/<name>/` with its metadata beside the tree; `sitefile serve bucket:<name>[/prefix]` serves it
+  (also in a servers file, as `source: bucket:docs`, and with `-d`) through the site handler, so `_redirects`,
+  `_headers` and every serve option work as for a folder, and **follows changes** (a request after a put sees it within
+  250 ms; `--reload`/`--watch` also reload open pages). Files are written by temp file and rename under the store lock;
+  `put --batch` and `restore --batch` publish a set of changes with one rename. Bucket names are lowercase and one path
+  segment; paths refuse `..`, absolute and backslash paths, NUL, non-portable names and case collisions; a bucket never
+  follows a symbolic link nor reads a hard-linked file; `restore` and a directory `put` never replace different content
+  without `--overwrite`; `put` from stdin is limited (`--max-bytes`, default 256 MiB); `rm` of a bucket that holds files
+  or is served needs `-f`. `bucket snapshot` leaves hidden files out by default (an image serves every file it holds; `--include-hidden` opts in), a `--batch` swap is journaled (a data-only journal, fsynced before the first rename) and recovered from the directory state, journal or not, so neither a crash nor a power cut loses the old tree (and `bucket rm` removes what could bring a bucket back before the bucket, a sweep never takes a staged tree a journal names, a failed flush stops the swap before its first rename), a read never writes when the bucket is intact, every read of a file (the staged copy included) goes through one guarded no-follow, non-blocking, size-bounded open, every conflict of `restore` and `put <dir>` (empty directories included) is found before the first write, one planted link marks only its own bucket in `bucket ls`, a reload reads only the files that changed, and `--max-bytes` caps what `serve`, `snapshot` and `restore` hold in memory. an undeletable scratch leftover is warned about once and never blocks a write, `bucket ls` reports a broken swap entry as its own problem, `bucket rm` warns before removing, says "IS removed" on a late failure and unlinks a planted link, and a staged file is flushed before it is made read-only. `cache du` lists the `buckets` (never evictable). Both implementations, with conformance
+  cases `ok-bucket` and `err-bucket-*`, `examples/buckets/`, and the decisions in docs/CLI.md, "Buckets". The
+  conformance step cases gained `stdin`, `scrub` and `expect`.
+
 - Fix: `serve -d --watch <context>` reported itself ready, and answered requests with 404 from an empty tree, while its first build was still running (seen once in CI as conformance `watch/detached-build` step 1: TypeScript 404, Rust 200). The detached worker now builds first and starts listening, and records `ready`, only when the first build has finished (a failed first build still counts: the server then shows the error, as before), so `serve -d` returns when the site is there. Until then nothing is bound, so a connection is refused rather than answered. The wait for a build context is up to 120 seconds instead of 15. Both implementations (`src/cli/serve-worker.ts`, `rust/src/cli/servers.rs`), each with a test that holds the first build back on a named pipe and asserts nothing is answered meanwhile (johnhenry/sitefile#354).
 
 ## 0.0.8 (2026-12-01)

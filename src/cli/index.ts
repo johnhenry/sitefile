@@ -1,5 +1,6 @@
 import { runCommand, usageError, type Command } from './common.js';
 import { imageCommands, imageSubcommands } from './images.js';
+import { bucketSubcommands } from './bucket.js';
 import { registryCommands } from './registry.js';
 import { serverCommands, serverSubcommands } from './servers.js';
 import { cacheSubcommands } from './cache.js';
@@ -17,7 +18,7 @@ import { integrityCommands } from './integrity.js';
  */
 const TOP: ReadonlyMap<string, Command> = new Map([...imageCommands, ...serverCommands, ...registryCommands, ...vendorCommands, ...outdatedCommands, ...hostsCommands, ...bakeCommands, ...integrityCommands, ...upCommands, ...importConfigCommands].filter(([k]) => !k.includes(' ')));
 
-export const EXTRA_COMMANDS: readonly string[] = [...TOP.keys(), 'image', 'server', 'cache', 'lsp'];
+export const EXTRA_COMMANDS: readonly string[] = [...TOP.keys(), 'image', 'server', 'cache', 'bucket', 'lsp'];
 
 /**
  * The language server exists only in the Rust implementation (a tooling
@@ -39,6 +40,15 @@ Images (local store: $SITEFILE_HOME or ~/.sitefile):
   sitefile save <ref> -o out[.zip|.tar|.tar.gz|.wbn]   export an image
   sitefile push <registry/name[:tag]>              push a (tagged) image to an OCI registry
   sitefile pull <[registry/]name[:tag][@digest]>   pull an image (a bare name means Docker Hub)
+
+Buckets (named, mutable file trees in the store; serve one with 'sitefile serve bucket:<name>'):
+  sitefile bucket create|ls|rm <name>              create, list or remove buckets
+  sitefile bucket put <name>/<path> [file|dir|-]   put a file (stdin by default) or a directory
+  sitefile bucket get <name>/<path> [-o file]      write a file to stdout or a file
+  sitefile bucket ls <name>[/prefix]               list the files under a prefix
+  sitefile bucket rm <name>/<path> [-r]            remove a file or directory
+  sitefile bucket snapshot <name> -t <name:tag>    write an image from the bucket's files
+  sitefile bucket restore <ref> <name>             write an image's files into a bucket
 
 Integrity:
   sitefile build [context] --manifest m.json       also write a manifest: every file's size and SHA-256,
@@ -77,7 +87,7 @@ Build cache (TRANSFORM results: $SITEFILE_HOME/cache/transform):
   Evictable data over $SITEFILE_CACHE_MAX (default 1GiB, 0 = no limit) is deleted after each build.
 
 Serving sites (detached servers are tracked by name):
-  sitefile serve [--name n] [-p [host:]port] [-d] [--spa] <ref|./dir|file>
+  sitefile serve [--name n] [-p [host:]port] [-d] [--spa] <ref|./dir|file|bucket:name>
   sitefile serve --watch [-p [host:]port] [ctx]    build in memory, serve, rebuild + live reload
   sitefile servers [-a] [--json]                   list servers (alias: server ls)
   sitefile server stop|rm [-f]|restart|logs [-f] <name|id>
@@ -97,6 +107,7 @@ export function isExtraCommand(name: string | undefined): boolean {
 
 const GROUPS: ReadonlyMap<string, { subs: ReadonlyMap<string, Command>; usage: string }> = new Map([
   ['image', { subs: imageSubcommands, usage: 'image <ls|inspect|tag|rm|save|prune|diff>' }],
+  ['bucket', { subs: bucketSubcommands, usage: 'bucket <create|ls|rm|put|get|snapshot|restore>' }],
   ['server', { subs: serverSubcommands, usage: 'server <ls|stop|rm|logs|restart>' }],
   ['cache', { subs: cacheSubcommands, usage: 'cache <info|prune|du>' }],
 ]);

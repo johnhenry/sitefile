@@ -323,6 +323,12 @@ paths").
   event-stream events and `warning:` lines. The live-reload client script has
   one source, `src/reload-client.ts`, which `rust/src/server.rs` compiles in
   with `include_str!`.
+  Bucket cases (`ok-bucket`, `err-bucket-*`; docs/CLI.md, "Buckets") are step cases (`steps` without `network`, run by
+  `conformance/network.mjs`): each step may feed the command's stdin (`stdin`), `scrub` rewrites what legitimately
+  differs (a `Last-Modified` time) and `expect` pins a step's exact stdout. `ok-bucket` fills a bucket, snapshots it,
+  restores it, answers requests from the bucket and from a prefix of it with the site handler alone
+  (`serve bucket:… --respond-stdin`, headers sorted), and requires that `build` of a recipe that copies the same files
+  and `bucket snapshot` print the same image ID (`expect`).
     Compressed outputs (zip, tar.gz, OCI archives, gzip and uncompressed
   layers) are compared byte for byte, and OCI images by manifest digest
   (and, with `--provenance` / `--sbom`, by the digest of every attestation).

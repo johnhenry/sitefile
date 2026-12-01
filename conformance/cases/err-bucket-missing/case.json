@@ -1,0 +1,1 @@
+{ "steps": [["bucket", "get", "nope/x"]] }

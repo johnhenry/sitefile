@@ -1,0 +1,7 @@
+# Buckets: a bucket is a named, mutable tree of files in the store. Fill one from ./public, serve it by name
+# (`sitefile serve bucket:buckets`) and snapshot it: the image `sitefile bucket snapshot buckets -t site:1` writes
+# is the image this recipe builds (`sitefile build . -t site:2`), the same ID (the image title is the name of the
+# context directory, so the bucket is named like it). examples/run.mjs checks that.
+FROM scratch
+COPY ./public/ /
+EXPORT /

@@ -47,6 +47,7 @@ pub mod yaml;
 pub mod resources;
 
 // Outputs, store and servers
+pub mod bucket;
 pub mod cache_limit;
 pub mod canonical;
 pub mod checklinks;

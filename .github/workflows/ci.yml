@@ -57,6 +57,23 @@ jobs:
       - name: cargo build --release
         run: cargo build --release
 
+      # The binary to upload is the one built above, before `cargo test` rebuilds it with the test seams (the tests
+      # get the `test-seams` feature from a dev-dependency); it must not name any of them.
+      - name: The release binary has no test seams
+        run: |
+          for marker in 'simulated crash' 'test seam' SITEFILE_TEST_CRASH; do
+            if grep -aqF "$marker" target/release/sitefile; then
+              echo "::error::the release binary contains the test-seam marker '$marker'"
+              exit 1
+            fi
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sitefile-linux
+          path: rust/target/release/sitefile
+          retention-days: 3
+
       - name: cargo test --release
         run: cargo test --release
 
@@ -65,12 +82,6 @@ jobs:
       - name: cargo clippy (non-blocking)
         continue-on-error: true
         run: cargo clippy --release --all-targets
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sitefile-linux
-          path: rust/target/release/sitefile
-          retention-days: 3
 
   # The Rust port on Windows (#318): it must build there, and the tests that
   # don't need Unix (symlinks, permission bits, shell scripts, detached

@@ -173,13 +173,13 @@ fn files(dir: &Path) -> Vec<FileStat> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheUsage {
-    /// `transform`, `wasm`, `store` or `servers`.
+    /// `transform`, `wasm`, `store`, `servers` or `buckets`.
     pub name: &'static str,
     pub path: PathBuf,
-    /// TRANSFORM entries, .cwasm modules, store blobs, server files.
+    /// TRANSFORM entries, .cwasm modules, store blobs, server files, bucket files.
     pub items: u64,
     pub bytes: u64,
-    /// Bytes the size limit may delete (everything but tagged images' blobs and server state).
+    /// Bytes the size limit may delete (everything but tagged images' blobs, server state and buckets).
     pub evictable: u64,
 }
 
@@ -188,6 +188,7 @@ pub struct CachePaths {
     pub wasm: PathBuf,
     pub store: PathBuf,
     pub servers: PathBuf,
+    pub buckets: PathBuf,
 }
 
 pub fn cache_paths(home: &Path) -> CachePaths {
@@ -196,6 +197,7 @@ pub fn cache_paths(home: &Path) -> CachePaths {
         wasm: home.join("cache").join("wasm"),
         store: home.join("blobs").join("sha256"),
         servers: home.join("servers"),
+        buckets: home.join("buckets"),
     }
 }
 
@@ -337,6 +339,28 @@ fn size_of(dir: &Path) -> (u64, u64) {
     (f.len() as u64, f.iter().map(|x| x.size).sum())
 }
 
+/// Files and bytes under `dir`, below its subdirectories too (links are not followed, never counted).
+fn deep_size_of(dir: &Path) -> (u64, u64) {
+    let (mut items, mut bytes) = (0, 0);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for e in rd.flatten() {
+        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        if m.is_dir() {
+            let (i, b) = deep_size_of(&e.path());
+            items += i;
+            bytes += b;
+        } else if m.is_file() {
+            items += 1;
+            bytes += m.len();
+        }
+    }
+    (items, bytes)
+}
+
 /// Sizes per cache under `home` (for `cache du`).
 pub fn cache_usage(home: &Path) -> Result<Vec<CacheUsage>> {
     let p = cache_paths(home);
@@ -350,6 +374,7 @@ pub fn cache_usage(home: &Path) -> Result<Vec<CacheUsage>> {
         (store_items, store_bytes) = add_store(&mut s, &store, &p.store)?;
     }
     let (server_items, server_bytes) = size_of(&p.servers);
+    let (bucket_items, bucket_bytes) = deep_size_of(&p.buckets);
     Ok(vec![
         CacheUsage {
             name: "transform",
@@ -377,6 +402,13 @@ pub fn cache_usage(home: &Path) -> Result<Vec<CacheUsage>> {
             path: p.servers,
             items: server_items,
             bytes: server_bytes,
+            evictable: 0,
+        },
+        CacheUsage {
+            name: "buckets",
+            path: p.buckets,
+            items: bucket_items,
+            bytes: bucket_bytes,
             evictable: 0,
         },
     ])

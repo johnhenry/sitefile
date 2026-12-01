@@ -978,7 +978,7 @@ fn cache_size_limit_evicts_after_build_and_cache_du_reports() {
         .iter()
         .map(|c| c["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["transform", "wasm", "store", "servers"]);
+    assert_eq!(names, ["transform", "wasm", "store", "servers", "buckets"]);
     assert_eq!(j["caches"][0]["items"], 2);
     let text = sitefile_env(&work, &["cache", "ls"], &[("SITEFILE_CACHE_MAX", "3K")]);
     let lines: Vec<Vec<&str>> = text

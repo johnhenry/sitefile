@@ -1,0 +1,52 @@
+{
+  "steps": [
+    [
+      "build",
+      "${CTX}/site",
+      "-t",
+      "h:build",
+      "--no-lockfile"
+    ],
+    [
+      "bucket",
+      "create",
+      "site"
+    ],
+    [
+      "bucket",
+      "put",
+      "site",
+      "${CTX}/site/files"
+    ],
+    [
+      "bucket",
+      "ls",
+      "site",
+      "-q"
+    ],
+    [
+      "bucket",
+      "snapshot",
+      "site",
+      "-t",
+      "h:snap"
+    ],
+    [
+      "images",
+      "-q"
+    ],
+    [
+      "image",
+      "diff",
+      "h:build",
+      "h:snap"
+    ]
+  ],
+  "stdout": true,
+  "expect": [
+    [
+      5,
+      "80ade88064e3\n"
+    ]
+  ]
+}

@@ -145,6 +145,48 @@
       "cache",
       "du",
       "--help"
+    ],
+    [
+      "bucket",
+      "--help"
+    ],
+    [
+      "bucket",
+      "create",
+      "--help"
+    ],
+    [
+      "bucket",
+      "ls",
+      "--help"
+    ],
+    [
+      "bucket",
+      "rm",
+      "--help"
+    ],
+    [
+      "bucket",
+      "put",
+      "--help"
+    ],
+    [
+      "bucket",
+      "get",
+      "--help"
+    ],
+    [
+      "bucket",
+      "snapshot",
+      "--help"
+    ],
+    [
+      "bucket",
+      "restore",
+      "--help"
+    ],
+    [
+      "bucket"
     ]
   ],
   "stdout": true
