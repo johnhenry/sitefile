@@ -1087,6 +1087,96 @@ fn serve_detached_watch_builds_a_context() {
     }
 }
 
+/// johnhenry/sitefile#354: nothing listens, and `serve -d --watch <context>` does not return, until
+/// the first build has finished. The first build is held on a named pipe (a build-arg file).
+#[test]
+fn serve_detached_watch_waits_for_the_first_build() {
+    use std::sync::mpsc::channel;
+    let t = Tmp::new();
+    let home = t.0.join("home");
+    let site = make_site(&t, &[], "COPY ./public/ /\nEXPORT /\n");
+    let fifo = t.0.join("gate.env");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let bind = format!("127.0.0.1:{port}");
+    let (held_tx, held) = channel::<()>();
+    let (release, gate) = channel::<()>();
+    // Read 1 is the CLI checking the flag, read 2 the worker's first build (held); later reads are served at once.
+    let feeder_fifo = fifo.clone();
+    std::thread::spawn(move || {
+        let mut reads = 0;
+        loop {
+            let Ok(mut f) = fs::OpenOptions::new().write(true).open(&feeder_fifo) else {
+                return;
+            };
+            reads += 1;
+            if reads == 2 {
+                let _ = held_tx.send(());
+                let _ = gate.recv();
+            }
+            let _ = f.write_all(b"GATE=1\n");
+        }
+    });
+    let (done_tx, done) = channel();
+    let (h, args) = (
+        home.clone(),
+        [
+            "serve".to_string(),
+            "-d".into(),
+            "--watch".into(),
+            "--name".into(),
+            "gate".into(),
+            "-p".into(),
+            bind,
+            "--poll-interval".into(),
+            "50".into(),
+            "--no-lockfile".into(),
+            "--build-arg-file".into(),
+            s(&fifo).into(),
+            s(&site).into(),
+        ],
+    );
+    std::thread::spawn(move || {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let _ = done_tx.send(run(&h, &a));
+    });
+    let check = || {
+        held.recv_timeout(Duration::from_secs(30))
+            .expect("the worker never started its first build");
+        for _ in 0..12 {
+            assert!(
+                TcpStream::connect(("127.0.0.1", port)).is_err(),
+                "a request can be answered while the first build runs"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            done.try_recv().is_err(),
+            "serve -d returned before the first build finished"
+        );
+        release.send(()).unwrap();
+        let (code, _out, err) = done.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert_eq!(code, 0, "{err}");
+        let (status, _, body) = get(port, "/");
+        assert_eq!(status, 200, "the first answer is the built page");
+        assert!(body.contains("<title>Home</title>"), "{body}");
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+    let _ = release.send(());
+    run(&home, &["server", "rm", "-f", "gate"]);
+    if let Err(e) = r {
+        std::panic::resume_unwind(e);
+    }
+}
+
 #[test]
 fn build_watch_and_serve_use_the_listed_recipe_names() {
     // $SITEFILE_RECIPE_NAMES = Stockerfile,Sitefile: the Stockerfile is the recipe, a change to it

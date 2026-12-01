@@ -1765,17 +1765,16 @@ struct WatchedBuild {
     modified: Arc<RwLock<Option<i64>>>,
     base: Arc<RwLock<Option<String>>>,
     rewrite_base: Arc<RwLock<Option<String>>>,
-    /// Where the server listens, for the "serving" line.
-    host: String,
-    port: u16,
+    /// Told once the first build has finished: only then does the server listen (#354).
+    first: std::sync::mpsc::Sender<()>,
     stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// `-d --watch` on a build context (johnhenry/sitefile#306): build it in memory (like `serve
 /// --watch`), then rebuild whenever the context, the Sitefile or a `--build-arg-file` changes,
 /// until `stop`. A good build is served and open pages are told what changed; a failed one is
-/// logged and shown in open pages, and the last good build stays. The first build runs while the
-/// server already listens (on an empty tree). Port of `watchBuild` in src/cli/serve-worker.ts.
+/// logged and shown in open pages, and the last good build stays. The server starts listening only
+/// once the first build has finished (#354), signalled through `first`. Port of `watchBuild` in src/cli/serve-worker.ts.
 fn watch_build(w: WatchedBuild) {
     let json = w.json;
     let stamp = move |m: &str| stamp_line(json, m);
@@ -1890,19 +1889,7 @@ fn watch_build(w: WatchedBuild) {
         }
     };
     let mut on_started = || -> Result<()> {
-        let n = w.current.read().map(|t| t.len()).unwrap_or(0);
-        let base = w.base.read().ok().and_then(|b| b.clone());
-        let url = site_url(&w.host, w.port, base.as_deref(), w.state.tls_cert.is_some());
-        if json {
-            stamp(&crate::server::started_log_line(
-                &now_iso(),
-                &w.state.image,
-                n,
-                &url,
-            ));
-        } else {
-            stamp(&format!("serving {} ({n} files) at {url}", w.state.image));
-        }
+        let _ = w.first.send(());
         Ok(())
     };
     let say = move |line: &str, _: bool| stamp(line.strip_suffix('\n').unwrap_or(line));
@@ -1993,6 +1980,8 @@ pub fn serve_worker(id: &str) -> i32 {
     let base: Arc<RwLock<Option<String>>> = Arc::new(RwLock::new(state.base.clone()));
     let rewrite_base: Arc<RwLock<Option<String>>> =
         Arc::new(RwLock::new(state.rewrite_base.clone()));
+    let stop_watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut watcher: Option<std::thread::JoinHandle<()>> = None;
     let started = (|| -> Result<crate::server::ListeningServer> {
         if left_ms.is_some_and(|l| l <= 0) {
             return Err(SitefileError::plain(
@@ -2002,6 +1991,25 @@ pub fn serve_worker(id: &str) -> i32 {
                     state.expires.as_deref().unwrap_or("")
                 ),
             ));
+        }
+        // A build context (#354): the first build runs before the server listens, so no request is
+        // answered from the empty tree and the record is ready only once the site is there.
+        let mut first_built = None;
+        if let (true, Some(live)) = (building, live.as_ref()) {
+            let (first, built) = std::sync::mpsc::channel::<()>();
+            let ctx = WatchedBuild {
+                state: state.clone(),
+                json,
+                live: live.clone(),
+                current: current.clone(),
+                modified: modified.clone(),
+                base: base.clone(),
+                rewrite_base: rewrite_base.clone(),
+                first,
+                stop: stop_watch.clone(),
+            };
+            watcher = Some(std::thread::spawn(move || watch_build(ctx)));
+            first_built = Some(built);
         }
         let warn = |m: &str| stamp(&format!("warning: {m}"));
         let site = if building {
@@ -2041,6 +2049,30 @@ pub fn serve_worker(id: &str) -> i32 {
         if let Ok(mut t) = current.write() {
             *t = Arc::new(tree);
         }
+        if let Some(built) = &first_built {
+            // Until the first build is done (good or failed) nothing listens. The sender is dropped
+            // when the build loop ends without one, which is a failure.
+            loop {
+                match built.recv_timeout(Duration::from_millis(50)) {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if received().is_some() {
+                            return Err(SitefileError::plain(
+                                E_SERVER,
+                                "stopped before the first build finished",
+                            ));
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(SitefileError::plain(
+                            E_SERVER,
+                            "the first build did not finish",
+                        ));
+                    }
+                }
+            }
+        }
+        let n = current.read().map(|t| t.len()).unwrap_or(n);
         let log: crate::server::LogFn = Arc::new(stamp);
         let server = listen_shared(
             current.clone(),
@@ -2140,52 +2172,38 @@ pub fn serve_worker(id: &str) -> i32 {
             s.ready = true;
             s.error = None;
         })?;
-        if building {
-            // logged by watch_build after the first build
-        } else if json {
+        let shown_base = if building {
+            base.read().ok().and_then(|b| b.clone())
+        } else {
+            state.base.clone()
+        };
+        let url = site_url(&host, port, shown_base.as_deref(), state.tls_cert.is_some());
+        if json {
             stamp(&crate::server::started_log_line(
                 &now_iso(),
                 &state.image,
                 n,
-                &site_url(&host, port, state.base.as_deref(), state.tls_cert.is_some()),
+                &url,
             ));
         } else {
-            stamp(&format!(
-                "serving {} ({n} files) at {}",
-                state.image,
-                site_url(&host, port, state.base.as_deref(), state.tls_cert.is_some())
-            ));
+            stamp(&format!("serving {} ({n} files) at {url}", state.image));
         }
         Ok(server)
     })();
     match started {
         Ok(server) => {
-            let stop_watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let watcher = live.as_ref().filter(|_| watching).map(|live| {
-                if building {
-                    let ctx = WatchedBuild {
+            let watcher = watcher.or_else(|| {
+                live.as_ref().filter(|_| watching && !building).map(|live| {
+                    let ctx = WatchedDirectory {
+                        store: reg.store.clone(),
                         state: state.clone(),
-                        json,
                         live: live.clone(),
                         current: current.clone(),
                         modified: modified.clone(),
-                        base: base.clone(),
-                        rewrite_base: rewrite_base.clone(),
-                        host: server.host.clone(),
-                        port: server.port,
                         stop: stop_watch.clone(),
                     };
-                    return std::thread::spawn(move || watch_build(ctx));
-                }
-                let ctx = WatchedDirectory {
-                    store: reg.store.clone(),
-                    state: state.clone(),
-                    live: live.clone(),
-                    current: current.clone(),
-                    modified: modified.clone(),
-                    stop: stop_watch.clone(),
-                };
-                std::thread::spawn(move || watch_directory(ctx, &stamp))
+                    std::thread::spawn(move || watch_directory(ctx, &stamp))
+                })
             });
             match wait_for_signal_until(deadline) {
                 Some(sig) if json => stamp(&crate::server::stopped_log_line(&now_iso(), sig)),
@@ -2210,6 +2228,7 @@ pub fn serve_worker(id: &str) -> i32 {
             0
         }
         Err(e) => {
+            stop_watch.store(true, Ordering::SeqCst);
             let message = format!("error[{}]: {}", e.code, e.message());
             let ts = now_iso();
             if json {
