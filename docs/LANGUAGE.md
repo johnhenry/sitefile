@@ -1604,6 +1604,13 @@ EXPORT /
   `E_VALIDATION` (a Git import is pinned by its commit); `SECRET` works as for any Git import; `SORT BY` and the
   other kinds' clauses do not apply. Like an `ARG`, an `IMPORT … AS sitefile` may come before the first `FROM`
   without starting the implicit `FROM scratch` stage, so the first stage can start from one of its stages.
+  The recipe read from `<dir>` is the first existing name of the build's recipe name list (`Sitefile` unless
+  `SITEFILE_RECIPE_NAMES`, `BuildOptions.recipeNames` or the embedder's `setRecipeNames` changed it; see
+  docs/CLI.md, "Which file is the recipe"), for local, Git and nested directories alike. With a longer
+  list, the error for a directory with none of them names every file tried
+  (`IMPORT theme: './theme' has no recipe (tried: Stockerfile, Sitefile)`); with the default list it is still
+  `has no Sitefile`. A directory of that name is skipped, a symlink out of the imported directory is refused,
+  and messages and file origins of the imported recipe use the name that was read.
 - **Naming its stages.** `<name>+<stage>` is the final tree of the imported Sitefile's named stage `<stage>`,
   wherever a stage of this file can be read: `FROM theme+assets`, `STAGE site FROM theme+assets`,
   `COPY|RENDER|TRANSFORM --from=theme+assets`. `<name>` must be an `IMPORT … AS sitefile` on an earlier line
