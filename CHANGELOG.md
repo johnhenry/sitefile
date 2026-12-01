@@ -18,6 +18,8 @@
   cases `ok-bucket` and `err-bucket-*`, `examples/buckets/`, and the decisions in docs/CLI.md, "Buckets". The
   conformance step cases gained `stdin`, `scrub` and `expect`.
 
+- Fix: `serve -d --watch <context>` reported itself ready, and answered requests with 404 from an empty tree, while its first build was still running (seen once in CI as conformance `watch/detached-build` step 1: TypeScript 404, Rust 200). The detached worker now builds first and starts listening, and records `ready`, only when the first build has finished (a failed first build still counts: the server then shows the error, as before), so `serve -d` returns when the site is there. Until then nothing is bound, so a connection is refused rather than answered. The wait for a build context is up to 120 seconds instead of 15. Both implementations (`src/cli/serve-worker.ts`, `rust/src/cli/servers.rs`), each with a test that holds the first build back on a named pipe and asserts nothing is answered meanwhile (johnhenry/sitefile#354).
+
 ## 0.0.8 (2026-12-01)
 
 - Fix: on Windows, a plugin or tool that starts Node exited with code 134 (`Assertion failed: ncrypto::CSPRNG(nullptr, 0)`) on Node 26.14.0, because the scrubbed environment had no `SystemRoot`. On Windows only, the environment of a JavaScript plugin's Node process (and its `--version` check) and of a `TOOL` now also holds `SystemRoot`, copied from the build's environment (nothing is added if it has none); on other platforms the environment is unchanged, and no other variable is passed on. Both implementations (`src/plugins/env.ts`, `rust/src/plugins/env.rs`), with unit tests that run the Windows case on any system (johnhenry/sitefile#350).

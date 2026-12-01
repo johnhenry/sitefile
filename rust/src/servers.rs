@@ -1629,7 +1629,12 @@ pub fn start_detached(
         || {
             let _ = child.borrow_mut().kill();
         },
-        START_TIMEOUT,
+        // A build context is ready after its first build (#354), which may take a while.
+        if state.watch && state.build.is_some() {
+            START_TIMEOUT.max(Duration::from_secs(120))
+        } else {
+            START_TIMEOUT
+        },
     );
     let child = child.into_inner();
     reap(child);

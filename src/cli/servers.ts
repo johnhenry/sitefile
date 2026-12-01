@@ -178,6 +178,8 @@ async function startDetached(reg: ServerRegistry, state: ServerState): Promise<S
     () => reg.read(state.id),
     () => exited,
     () => child.kill('SIGKILL'),
+    // A build context is ready after its first build (#354), which may take a while.
+    state.watch && state.build !== undefined ? { timeoutMs: 120_000 } : {},
   );
   child.unref();
   return up;
