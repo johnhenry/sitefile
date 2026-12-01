@@ -672,6 +672,7 @@ const SERVE_OPTS: &[OptSpec] = &[
     strings("mime"),
     string("mime-file"),
     string("tls-key"),
+    flag("stdio"),
     flag("watch"),
     string_s("file", 'f'),
     string("target"),
@@ -891,7 +892,27 @@ fn watched_directory(arg: &str) -> Result<(String, crate::servers::ServerSource)
     ))
 }
 
+/// serve flags that need a listener (refused with --stdio).
+const STDIO_REFUSED: &[&str] = &[
+    "open",
+    "qr",
+    "reload",
+    "tls-cert",
+    "tls-key",
+    "throttle",
+    "stop-after",
+    "max-connections-per-ip",
+];
+
 fn run_serve(v: &Parsed) -> Result<i32> {
+    if v.flag("stdio") {
+        if v.flag("detach") || v.flag("watch") {
+            return usage("--stdio answers requests on standard input; it cannot be combined with -d or --watch");
+        }
+        if let Some(f) = STDIO_REFUSED.iter().find(|f| v.has(f)) {
+            return usage(format!("--{f} needs a listener, not --stdio"));
+        }
+    }
     if v.flag("watch") && !v.flag("detach") {
         return serve_watch(v);
     }
@@ -958,7 +979,7 @@ fn run_serve(v: &Parsed) -> Result<i32> {
     } else {
         (None, crate::servers::WatchPage::default())
     };
-    if is_wildcard(&bind.host) {
+    if is_wildcard(&bind.host) && !v.flag("stdio") {
         err(&format!(
             "warning: binding {}: the site will be reachable from other machines\n",
             bind.host
@@ -983,61 +1004,76 @@ fn run_serve(v: &Parsed) -> Result<i32> {
         warn_spa_fallback(&tree, spa_fallback.as_deref(), &warn);
         let modified = served_last_modified(&store, &source);
         let n = tree.len();
+        let options = SiteServerOptions {
+            log: Some(log_writer(log_json)),
+            spa,
+            spa_exclude,
+            spa_fallback,
+            base: base
+                .clone()
+                .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
+            rewrite_base: rewrite_base
+                .clone()
+                .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
+            profile,
+            dev_not_found: !is_wildcard(&bind.host),
+            country: country.clone(),
+            server_id: None,
+            live_reload: reload.map(|morph| {
+                LiveReload::with_options(&crate::server::LiveReloadOptions {
+                    morph,
+                    ..Default::default()
+                })
+            }),
+            last_modified: Some(Arc::new(move || modified)),
+            warn: reload.map(|_| -> crate::server::LogFn {
+                Arc::new(|m: &str| err(&format!("warning: {m}\n")))
+            }),
+            allowed_hosts: Some(allowed_hosts.clone()),
+            proxy: Some(proxy_option(v)?),
+            cors: v.flag("cors"),
+            isolate: isolate.clone(),
+            cache: cache.clone(),
+            log_json,
+            log_ip,
+            quiet,
+            auth: auth.clone(),
+            max_connections_per_ip: per_ip,
+            limit_loopback: false,
+            hide_base: sharing.random_base.is_some(),
+            ip_rules: sharing.ip_rules.clone(),
+            noindex: sharing.noindex,
+            client_info: true,
+            tls: tls.clone(),
+            compress: v.flag("compress"),
+            gzip_cache: Default::default(),
+            throttle: throttle.as_ref().map(|t| t.1),
+            mime: mime.as_deref().map(mime_map),
+            content: site.content,
+            ..Default::default()
+        };
+        if v.flag("stdio") {
+            // No listener: the handler answers request lines (errors reading a file go to
+            // stderr, not into the answers).
+            let handler = crate::site_handler::SiteHandler::new(
+                Arc::new(tree),
+                SiteServerOptions {
+                    log: Some(Arc::new(|m: &str| err(&format!("{m}\n")))),
+                    ..options
+                },
+            );
+            let stdin = std::io::stdin();
+            for line in std::io::BufRead::lines(stdin.lock()) {
+                let Ok(line) = line else { break };
+                if !line.trim().is_empty() {
+                    out(&format!("{}\n", handler.answer_line(&line)));
+                }
+            }
+            return Ok(0);
+        }
         catch_signals();
         let shared: crate::server::SharedTree = Arc::new(std::sync::RwLock::new(Arc::new(tree)));
-        let server = listen_shared(
-            shared.clone(),
-            SiteServerOptions {
-                log: Some(log_writer(log_json)),
-                spa,
-                spa_exclude,
-                spa_fallback,
-                base: base
-                    .clone()
-                    .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
-                rewrite_base: rewrite_base
-                    .clone()
-                    .map(|b| -> crate::server::BaseFn { Arc::new(move || Some(b.clone())) }),
-                profile,
-                dev_not_found: !is_wildcard(&bind.host),
-                country: country.clone(),
-                server_id: None,
-                live_reload: reload.map(|morph| {
-                    LiveReload::with_options(&crate::server::LiveReloadOptions {
-                        morph,
-                        ..Default::default()
-                    })
-                }),
-                last_modified: Some(Arc::new(move || modified)),
-                warn: reload.map(|_| -> crate::server::LogFn {
-                    Arc::new(|m: &str| err(&format!("warning: {m}\n")))
-                }),
-                allowed_hosts: Some(allowed_hosts.clone()),
-                proxy: Some(proxy_option(v)?),
-                cors: v.flag("cors"),
-                isolate: isolate.clone(),
-                cache: cache.clone(),
-                log_json,
-                log_ip,
-                quiet,
-                auth: auth.clone(),
-                max_connections_per_ip: per_ip,
-                limit_loopback: false,
-                hide_base: sharing.random_base.is_some(),
-                ip_rules: sharing.ip_rules.clone(),
-                noindex: sharing.noindex,
-                client_info: true,
-                tls: tls.clone(),
-                compress: v.flag("compress"),
-                gzip_cache: Default::default(),
-                throttle: throttle.as_ref().map(|t| t.1),
-                mime: mime.as_deref().map(mime_map),
-                content: site.content,
-                ..Default::default()
-            },
-            &bind.host,
-            bind.port,
-        )?;
+        let server = listen_shared(shared.clone(), options, &bind.host, bind.port)?;
         if log_json {
             out(&format!(
                 "{}\n",

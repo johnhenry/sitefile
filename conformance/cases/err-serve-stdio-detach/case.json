@@ -1,0 +1,3 @@
+{
+  "steps": [["serve", "--stdio", "-d", "${CTX}/site"]]
+}

@@ -273,7 +273,7 @@ try {
     if (c.command === 'serve') {
       const res = await runServeCase(c, { impls: [['ts', TS], ['rust', RUST]], tmp, root });
       results.push(res);
-      console.log(`${res.pass ? 'PASS' : 'FAIL'}  ${c.name}`);
+      console.log(`${res.pass ? 'PASS' : 'FAIL'}  ${c.name}${res.handled > 0 ? `  (handler: ${res.handled}/${c.requests.length} requests)` : c.handler === false ? '  (listener only)' : ''}`);
       if (!res.pass) for (const line of res.detail) console.log(`        ${line.replace(/\n/g, '\n        ')}`);
       continue;
     }
@@ -385,6 +385,8 @@ try {
 
 const passed = results.filter((r) => r.pass).length;
 console.log(`\n${passed}/${results.length} cases match`);
+const served = results.filter((r) => r.compare === 'serve');
+if (served.length > 0) console.log(`serve: ${served.filter((r) => r.handled > 0).length}/${served.length} cases also answered through the handler (${served.reduce((n, r) => n + (r.handled ?? 0), 0)} requests)`);
 const jsonOut = flag('--json');
 if (jsonOut) await fs.writeFile(jsonOut, JSON.stringify({ date: new Date().toISOString(), passed, total: results.length, results }, null, 2) + '\n');
 process.exitCode = passed === results.length ? 0 : 1;

@@ -1262,6 +1262,7 @@ Surge's `200.html` needs no import: `/* /200.html 200` in `_redirects` does the 
 sitefile serve [--name n] [-p [host:]port] [-d] [--spa] [--spa-exclude glob]... [--spa-fallback path] [--base /path/] [--rewrite-base url] [--host-profile host] [--html-handling mode] [--country cc] [--strict-site-files] [--open[=path]] [--qr] <ref|id|./dir|file>
 sitefile serve --watch [-p [host:]port] [--spa] [build options] [context]   # see Watch mode
 sitefile serve -d --watch [serve options] [./dir]  # a detached server that re-reads the directory; see Watch mode
+sitefile serve --stdio [serve options] <ref|id|./dir|file>  # no listener: JSON requests in, JSON responses out; see The site handler
 sitefile servers [-a] [--json]                   # also: sitefile server ls
 sitefile server stop [--time secs] <name|id>...
 sitefile server rm [-f] <name|id>...
@@ -1604,6 +1605,73 @@ on disk after the server started answers `500` for the entries that changed (`se
 - `stop` sends `SIGTERM`, waits `--time` seconds (default 5), then `SIGKILL`; stopping an exited server is a no-op.
   `rm` refuses a running server unless `-f`. `restart` stops and starts it again with the same name and bind
   address, serving the same image ID (a directory or archive file is re-read). `logs -f` follows the log until Ctrl-C.
+
+### The site handler: `createSiteHandler` and `serve --stdio`
+
+Everything `serve` decides about a request (clean URLs, `/404.html`, `_redirects`, `_headers`, ETags, ranges,
+precompressed sidecars, `--spa`, `--base`, `--isolate`, host profiles) is one function from a request to a
+response, with no listener (johnhenry/sitefile#339). The server on a port is an adapter over it.
+
+**TypeScript** (`src/site-handler.ts`; exported from the package root and, on its own, as
+`@johnhenry/sitefile/site-handler`):
+
+```ts
+import { createSiteHandler, siteTreeFromFiles } from '@johnhenry/sitefile/site-handler';
+
+const tree = await siteTreeFromFiles([['/index.html', bytes], ['/_redirects', rules]]);
+const handle = createSiteHandler(tree, { spa: true });   // (request: Request) => Promise<Response>
+self.addEventListener('fetch', (event) => event.respondWith(handle(event.request)));
+```
+
+- The module and everything it imports use web-standard globals only (`Request`, `Response`, `Headers`,
+  `URL`, `TextEncoder`, `crypto.subtle`): no `node:` module, no `Buffer`, no `process`. It runs as it is in a
+  browser page, a service worker, Deno, Bun and edge runtimes, and with anything that takes a
+  `(Request) => Response` function. `tools/handler-in-browser.mjs` checks it in headless Chrome.
+- `site` is a `Tree` (a build's output, an image's files), any object with `get`, `isFile`, `isDirectory`
+  and `entries` (`SiteTree`), or a function read per request. `siteTreeFromFiles` makes one from
+  `[path, bytes]` pairs with Web Crypto, where `Tree` (which needs `node:crypto`) is not available.
+- Options are `serve`'s flags: `spa`, `spaExclude`, `spaFallback`, `base`, `hideBase`, `rewriteBase`,
+  `profile` (`hostProfile('netlify')`), `country`, `cors`, `isolate`, `cache`, `compress`, `mime`,
+  `lastModified`, `devNotFound`, `noindex`, `allowedHosts`, `auth`, `content`, `proxy`.
+- **What the handler does not do**, because it needs a listener or a client address: `--allow-ip` and
+  `--deny-ip`, `--max-connections-per-ip`, the access log, `--throttle`, `103 Early Hints`, TLS, and the
+  live-reload event stream, console and `--sync` endpoints (`reloadScript: true` only adds the script tag to
+  navigated HTML). `Host` is the URL's host when the request has no such header (a browser never sets it), and
+  the `Host` allow-list and `auth` are checked first when given.
+- **Proxy rules** (`_redirects` status 200 to a URL) are answered with `502` unless `proxy.fetch` is given: the
+  host decides what an upstream request may reach. `serve` passes its own fetch policy.
+- The body is the file's bytes, not a stream; request bodies are never read. A `Request`'s URL is already
+  normalized by the URL parser (`/a/../b` is `/b`), where a listener answers such a raw target with `400`.
+
+**Rust** (`sitefile::site_handler`, an embedding hook; docs/RUST.md): `SiteHandler::new(tree, options)`, then
+`handler.handle(method, target, &headers) -> Response`.
+
+**`serve --stdio`** runs the handler from the CLI with no listener: nothing is bound, and nothing is printed but
+the answers. One JSON request per line on standard input, one JSON response per line on standard output, until
+end of input:
+
+```
+$ echo '{"target":"/about","headers":{"host":"localhost"}}' | sitefile serve ./site --stdio
+{"status":200,"headers":[["accept-ranges","bytes"],["cache-control","no-cache"],...],"body":"PGgxPmFib3V0PC9oMT4="}
+```
+
+- A request is `{"method"?, "target", "headers"?}`: `method` defaults to `GET`; `target` is what a request line
+  carries (`/path?query`, or an absolute-form URL); `headers` maps names (lowercased) to string values. A line
+  that is not one is answered `{"error":"not a request"}`; blank lines are skipped.
+- A response is `{"status", "headers": [[name, value], ...], "body": "<base64>"}`, as a fetch `Response` carries
+  it: headers sorted by name, values of one name joined with `, ` (`set-cookie` one entry per value), no body
+  for `HEAD`, `204`, `205` and `304`.
+- Every `serve` flag that shapes a response applies. `-d` and `--watch` are refused
+  (`error: --stdio answers requests on standard input; it cannot be combined with -d or --watch`), and so are the
+  flags that need a listener: `--open`, `--qr`, `--reload`, `--tls-cert`, `--tls-key`, `--throttle`,
+  `--stop-after` and `--max-connections-per-ip` (`error: --throttle needs a listener, not --stdio`). `-p` binds
+  nothing; its address still decides what a bind to it would (`X-Robots-Tag: noindex` off loopback). There is no
+  client address, so `--allow-ip` and `--deny-ip` refuse nobody, and no access log.
+- Both implementations write the same bytes, and the conformance run sends every `serve` case's requests
+  through `--stdio` as well as over a port and requires the same status, headers and body from each
+  (`conformance/servers.mjs`). In TypeScript a request travels as a real `Request` through `createSiteHandler`
+  whenever one can say exactly the same thing, and from its parts otherwise (a target the URL parser would
+  rewrite, a request without `Host`).
 
 ### Several servers: `up`, `down`, `ps`
 

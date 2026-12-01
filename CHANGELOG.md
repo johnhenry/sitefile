@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **The site handler: `serve` without a listener** (johnhenry/sitefile#339): everything `serve` decides about a
+  request (clean URLs, `/404.html`, `_redirects`, `_headers`, ETags, ranges, precompressed sidecars, `--spa`,
+  `--base`, `--isolate`, host profiles) is now one function from a request to a response.
+  - TypeScript: `createSiteHandler(tree, options): (request: Request) => Promise<Response>` and
+    `siteTreeFromFiles`, exported from the package root and from the new subpath
+    `@johnhenry/sitefile/site-handler`. `src/site-handler.ts` and what it imports use web-standard globals only
+    (no `node:` module, no `Buffer`, no `process`), so it runs as it is in a browser page, a service worker,
+    Deno, Bun and edge runtimes; `src/server.ts` is the `node:http` adapter over it (client address rules, the
+    access log, throttling, `103 Early Hints`, TLS, the live-reload endpoints). Answers over a port are
+    unchanged.
+  - Rust: `sitefile::site_handler::SiteHandler` (an embedding hook, docs/RUST.md) over the existing
+    `server::respond`.
+  - CLI, both implementations: `serve --stdio` answers one JSON request per line on standard input with one
+    JSON response per line, binding nothing.
+  - Conformance: every `serve` case's requests now also go through `--stdio` in both implementations and must
+    get the same status, headers and body as over the port (42 cases, 365 requests), plus the new cases
+    `serve-handler-targets`, `err-serve-stdio-detach` and `err-serve-stdio-listener-flag`.
+    docs/CLI.md, "The site handler".
+
 - Fix (Windows): concurrent writers could fail with `cannot lock the store … Access is denied (os error 5)` when one created the lock file while another was deleting it. A lock file pending deletion now counts as busy, in both implementations; any other error is unchanged, and a denial that lasts past the 20 s deadline is still reported (#337).
 
 - Tests: the Brotli parity check accepts node:zlib Brotli 1.2.1, which newer Node 26 releases bundle: it writes the same bytes as the vendored 1.2.0 (pinned digests and a 130-file corpus). The bytes are checked first, and an unverified version still fails (#335, #336).

@@ -225,6 +225,7 @@ sitefile cache info | cache prune [--older-than days]   # TRANSFORM result cache
 sitefile cache du                                       # cache sizes; SITEFILE_CACHE_MAX bounds them (default 1G)
 sitefile serve [-d] [--name n] [-p [host:]port] [--spa] <image|./dir|site.zip>
 sitefile serve --watch [-p [host:]port] [--spa] [context]   # build in memory, serve, live reload
+sitefile serve --stdio <image|./dir|site.zip>   # no listener: JSON requests on stdin, JSON responses on stdout
 sitefile servers [-a] | server stop|rm [-f]|restart|logs [-f] <name>
 sitefile up | down | ps [-f sitefile.servers.yaml]   # several servers from one file, like docker compose
 ```

@@ -538,3 +538,57 @@ fn detached_servers_serve_archive_files_and_reread_them_on_restart() {
     assert!(e.message().contains("notes.txt: not a recognized archive"));
     assert!(reg.all().unwrap().is_empty());
 }
+
+#[test]
+fn the_site_handler_answers_requests_without_a_listener() {
+    use sitefile::site_handler::{SiteHandler, SiteServerOptions};
+    use sitefile::tree::{make_file, Tree};
+    use std::collections::HashMap;
+    let file = |s: &str| make_file(s.as_bytes().to_vec(), "test", 0o644);
+    let tree = Tree::from_files(vec![
+        ("/index.html".to_string(), file("<h1>home</h1>")),
+        ("/about.html".to_string(), file("about")),
+        ("/404.html".to_string(), file("nothing here")),
+        ("/_redirects".to_string(), file("/old /about 301\n")),
+        (
+            "/_headers".to_string(),
+            file("/about\n  X-Frame-Options: DENY\n"),
+        ),
+    ])
+    .unwrap();
+    let handler = SiteHandler::new(
+        Arc::new(tree),
+        SiteServerOptions {
+            isolate: Some("require-corp".into()),
+            ..Default::default()
+        },
+    );
+    let none = HashMap::new();
+    let about = handler.handle("GET", "/about", &none);
+    assert_eq!((about.status, about.body.as_slice()), (200, &b"about"[..]));
+    assert_eq!(about.header("x-frame-options"), Some("DENY"));
+    assert_eq!(
+        about.header("cross-origin-embedder-policy"),
+        Some("require-corp")
+    );
+    let old = handler.handle("GET", "/old?x=1", &none);
+    assert_eq!(
+        (old.status, old.header("location")),
+        (301, Some("/about?x=1"))
+    );
+    let missing = handler.handle("GET", "/nope", &none);
+    assert_eq!(
+        (missing.status, missing.body.as_slice()),
+        (404, &b"nothing here"[..])
+    );
+    assert_eq!(handler.handle("GET", "/_headers", &none).status, 404);
+    let etag = about.header("etag").unwrap().to_string();
+    let conditional = HashMap::from([("if-none-match".to_string(), etag)]);
+    let cached = handler.handle("GET", "/about", &conditional);
+    assert_eq!((cached.status, cached.body.len()), (304, 0));
+    // One `serve --stdio` exchange.
+    assert_eq!(
+        handler.answer_line(r#"{"method":"HEAD","target":"/old"}"#),
+        r#"{"status":301,"headers":[["cache-control","no-cache"],["content-length","0"],["cross-origin-embedder-policy","require-corp"],["cross-origin-opener-policy","same-origin"],["cross-origin-resource-policy","same-origin"],["location","/about"],["x-content-type-options","nosniff"]],"body":""}"#
+    );
+}

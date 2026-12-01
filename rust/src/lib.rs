@@ -67,6 +67,7 @@ pub mod server;
 pub mod servers;
 pub mod servers_file;
 pub mod site;
+pub mod site_handler;
 pub mod store;
 pub mod toml;
 

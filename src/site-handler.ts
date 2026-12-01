@@ -1056,8 +1056,13 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), options: 
 export function answerResponse(a: SiteAnswer): Response {
   const headers = new Headers();
   for (const [k, v] of Object.entries(a.headers)) {
-    if (Array.isArray(v)) for (const x of v) headers.append(k, x);
-    else headers.set(k, String(v));
+    // `Headers` refuses what cannot be sent (a name that is not a token, a value outside ISO 8859-1 or with a line break): left out.
+    try {
+      if (Array.isArray(v)) for (const x of v) headers.append(k, x);
+      else headers.set(k, String(v));
+    } catch {
+      continue;
+    }
   }
   const status = a.status >= 200 && a.status <= 599 ? a.status : 502;
   const bodiless = a.body === undefined || status === 204 || status === 205 || status === 304;

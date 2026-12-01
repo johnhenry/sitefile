@@ -1,0 +1,18 @@
+{
+  "command": "serve",
+  "requests": [
+    { "target": "/dir/../index.html", "expect": { "status": 400 } },
+    { "target": "/dir/./page", "expect": { "status": 400 } },
+    { "target": "/dir%2Fpage", "expect": { "status": 400 } },
+    { "target": "/dir\\page", "expect": { "status": 400 } },
+    { "target": "//index.html", "expect": { "status": 200, "body": "home\n" } },
+    { "target": "/index.html?", "expect": { "status": 200, "body": "home\n" } },
+    { "target": "/dir/page?a=1&b=%20", "expect": { "status": 200, "body": "page\n" } },
+    { "target": "/sp%20ace.txt", "expect": { "status": 200, "body": "sp ace\n" } },
+    { "target": "/%E0%A4%A", "expect": { "status": 400 } },
+    { "method": "POST", "target": "/index.html", "expect": { "status": 405 } },
+    { "method": "DELETE", "target": "/index.html", "expect": { "status": 405 } },
+    { "method": "HEAD", "target": "/dir/page", "expect": { "status": 200, "body": "" } },
+    { "target": "/index.html", "headers": { "If-None-Match": "*" }, "expect": { "status": 304, "body": "" } }
+  ]
+}

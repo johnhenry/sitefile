@@ -11,7 +11,7 @@
 // Nothing listens on a fixed port, nothing is written outside `dir`, and the
 // servers are closed by `close()`.
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
@@ -265,6 +265,15 @@ export async function startServers(root, dir) {
 // stdout and stderr (the Serving line, warnings and access log) must match too, after
 // the port and each request's time (`1.2ms`) are replaced by fixed text; `expectLog`
 // lists lines both logs must contain.
+//
+// The handler (#339): the same requests then go to `sitefile serve <args> <site> --stdio` of
+// each CLI, which answers them through the site handler with no listener (TypeScript:
+// `createSiteHandler`, with real `Request` and `Response` objects; Rust: `SiteHandler`). The
+// two CLIs' response lines must be the same bytes, and each must say what that CLI answered
+// over its port: the same status, headers (as a fetch `Headers` lists them) and body. The
+// only header left out of that comparison is the listener's own `transfer-encoding`.
+// `"handler": false` on a case (with `"handlerWhy"`) skips this for a case that tests the
+// listener itself; on a request, for a request only a listener can answer that way.
 
 const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive']);
 
@@ -332,6 +341,31 @@ function startServe(cmd, argv, env, cwd) {
   });
 }
 
+/** Answer `requests` with `serve --stdio`; resolves with one { status, headers, body } (or { error }) per request. */
+function stdioAnswers(cmd, argv, env, cwd, requests, host) {
+  const lines = requests.map(({ method = 'GET', target, headers = {} }) => {
+    const h = Object.fromEntries(Object.entries(headers).map(([k, v]) => [k.toLowerCase(), v]));
+    return JSON.stringify({ method, target, headers: h.host === undefined ? { host, ...h } : h });
+  });
+  const res = spawnSync(cmd[0], [...cmd.slice(1), ...argv], { cwd, env: { ...process.env, ...env }, input: lines.join('\n') + '\n', maxBuffer: 1 << 28 });
+  if (res.status !== 0) throw new Error(`serve --stdio exited (${res.status}): ${res.stderr}`);
+  const out = res.stdout.toString('utf8').split('\n').filter((l) => l !== '');
+  if (out.length !== requests.length) throw new Error(`serve --stdio answered ${out.length} of ${requests.length} requests`);
+  return { raw: out, answers: out.map((l) => JSON.parse(l)).map((a) => (a.error ? a : { interim: [], status: a.status, headers: a.headers, body: Buffer.from(a.body, 'base64') })) };
+}
+
+/** A port answer as a fetch `Headers` would list it: values of one name joined with `, ` (not `set-cookie`), the listener's `transfer-encoding` left out. */
+function asFetch(r, replace) {
+  const fix = (v) => (replace ? v.split(replace[0]).join(replace[1]) : v);
+  const by = new Map();
+  for (const [k, v] of r.headers) {
+    if (k === 'transfer-encoding') continue;
+    by.set(k, [...(by.get(k) ?? []), fix(v)]);
+  }
+  const headers = [...by].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).flatMap(([k, vs]) => (k === 'set-cookie' ? vs.map((v) => [k, v]) : [[k, vs.join(', ')]]));
+  return { interim: [], status: r.status, headers, body: replace ? Buffer.from(fix(r.body.toString('latin1')), 'latin1') : r.body };
+}
+
 const show = (r) =>
   [
     ...r.interim.map((i) => `${i.status} ${i.headers.map(([k, v]) => `${k}: ${v}`).join(' | ')}`),
@@ -356,6 +390,7 @@ export async function runServeCase(c, { impls, tmp, root }) {
   }
   const answers = {};
   const logs = {};
+  const ports = {};
   for (const [impl, cmd] of impls) {
     const home = path.join(tmp, impl, '.home');
     await fs.mkdir(home, { recursive: true });
@@ -363,6 +398,7 @@ export async function runServeCase(c, { impls, tmp, root }) {
     try {
       server = await startServe(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context);
       answers[impl] = [];
+      ports[impl] = server.port;
       for (const r of c.requests) answers[impl].push(await rawRequest(server.port, r, !!c.tls));
       // The access-log line of the last request is written after its answer.
       if (c.log) await new Promise((r) => setTimeout(r, 600));
@@ -413,7 +449,42 @@ export async function runServeCase(c, { impls, tmp, root }) {
       }
     });
   }
+  // The same requests through the handler, with no listener.
+  let handled = 0;
+  if (detail.length === 0 && c.handler !== false) {
+    const [first] = impls[0];
+    const host = `127.0.0.1:${ports[first]}`;
+    const direct = {};
+    for (const [impl, cmd] of impls) {
+      try {
+        direct[impl] = stdioAnswers(cmd, ['serve', ...(c.args ?? []), `./${c.site ?? 'site'}`, '--stdio'], { SITEFILE_HOME: path.join(tmp, impl, '.home'), ...(c.env ?? {}) }, c.context, c.requests, host);
+      } catch (e) {
+        detail.push(`${impl} handler: ${e.message}`);
+      }
+    }
+    if (detail.length === 0) {
+      c.requests.forEach((r, i) => {
+        const label = `handler ${r.method ?? 'GET'} ${r.target}${r.headers ? ' ' + JSON.stringify(r.headers) : ''}`;
+        const [a, b] = impls.map(([impl]) => direct[impl].raw[i]);
+        if (a !== b) detail.push(`${label}: response lines differ\nts:\n${a}\nrust:\n${b}`);
+        if (r.handler === false) return;
+        handled++;
+        for (const [impl] of impls) {
+          const got = direct[impl].answers[i];
+          if (got.error) {
+            detail.push(`${impl} ${label}: ${got.error}`);
+            continue;
+          }
+          // The handler runs were given the first CLI's port as their Host.
+          const want = asFetch(answers[impl][i], impl === first ? undefined : [`127.0.0.1:${ports[impl]}`, host]);
+          const sg = show(got);
+          const sw = show(want);
+          if (sg !== sw || !got.body.equals(want.body)) detail.push(`${impl} ${label}: the handler and the listener differ\nhandler:\n${sg}\nlistener:\n${sw}`);
+        }
+      });
+    }
+  }
   pki?.dispose();
   const summary = (impl) => ({ requests: c.requests.length, statuses: (answers[impl] ?? []).map((a) => a.status) });
-  return { name: c.name, compare: 'serve', pass: detail.length === 0, detail, ts: summary('ts'), rust: summary('rust') };
+  return { name: c.name, compare: 'serve', pass: detail.length === 0, detail, handled, ts: summary('ts'), rust: summary('rust') };
 }

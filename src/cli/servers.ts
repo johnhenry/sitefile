@@ -10,7 +10,9 @@ import { collectBuildArgs } from '../build-args.js';
 import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
-import { BUILDING_EVENT, closeServer, createSiteServer, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
+import { BUILDING_EVENT, closeServer, createSiteServer, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode, siteHandlerOptions, type SiteServerOptions } from '../server.js';
+import { StdioSite } from '../serve-stdio.js';
+import { createInterface } from 'node:readline';
 import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
@@ -236,6 +238,7 @@ const run: Command = {
     '--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)',
     '--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)',
     '--qr              print a QR code of the network URL (with -p 0.0.0.0:...), else of the local URL',
+    '--stdio           no listener: answer one JSON request per line on standard input with one JSON response per line',
     '--watch           build the context, serve it, rebuild on change and live-reload pages (also with -d)',
     '-f, --file <path>            Sitefile path (--watch; default <context>/Sitefile)',
     '--target <stage>             build up to this stage and serve its whole tree (--watch)',
@@ -300,6 +303,7 @@ const run: Command = {
     mime: { type: 'string', multiple: true },
     'mime-file': { type: 'string' },
     'tls-key': { type: 'string' },
+    stdio: { type: 'boolean' },
     watch: { type: 'boolean' },
     file: { type: 'string', short: 'f' },
     target: { type: 'string' },
@@ -318,6 +322,10 @@ const run: Command = {
     sync: { type: 'string' },
   },
   async run(v, pos) {
+    if (v.stdio) {
+      if (v.detach || v.watch) usage('--stdio answers requests on standard input; it cannot be combined with -d or --watch');
+      for (const f of STDIO_REFUSED) if (v[f] !== undefined) usage(`--${f} needs a listener, not --stdio`);
+    }
     if (v.watch && !v.detach) return serveWatch(v, pos);
     // `-d --watch`: a plain directory re-read on change, or a build context built and rebuilt on change,
     // by the detached worker (with live reload).
@@ -352,7 +360,7 @@ const run: Command = {
     const store = await Store.open();
     const { label, source } = watchDetached ? await watchedDirectory(pos[0] ?? '.') : await resolveSource(store, pos[0] as string);
     const watchRecord = watchDetached ? await detachedWatchOf(v, source) : {};
-    if (isWildcard(bind.host)) process.stderr.write(`warning: binding ${bind.host}: the site will be reachable from other machines\n`);
+    if (isWildcard(bind.host) && !v.stdio) process.stderr.write(`warning: binding ${bind.host}: the site will be reachable from other machines\n`);
 
     const keepOsMetadata = !!v['keep-os-metadata'];
     const warn = (m: string): void => void process.stderr.write(`warning: ${m}\n`);
@@ -364,7 +372,17 @@ const run: Command = {
       let current = tree;
       const proxy = proxyOption(v);
       const live = reload !== undefined ? new LiveReload({ reload }) : undefined;
-      const server = createSiteServer(() => current, { ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) });
+      const serverOptions: SiteServerOptions = { ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) };
+      if (v.stdio) {
+        // No listener: the handler answers request lines (errors reading a file go to stderr, not into the answers).
+        const stdio = new StdioSite(() => current, { ...siteHandlerOptions(serverOptions), log: (line) => void process.stderr.write(`${line}\n`) });
+        for await (const line of createInterface({ input: process.stdin, crlfDelay: Infinity })) {
+          if (line.trim() !== '') process.stdout.write(`${await stdio.answer(line)}\n`);
+        }
+        close();
+        return 0;
+      }
+      const server = createSiteServer(() => current, serverOptions);
       const addr = await listen(server, bind.host, bind.port);
       if (logging.logFormat === 'json') process.stdout.write(`${startedLogLine(new Date().toISOString(), label, tree.size, siteUrl(addr.host, addr.port, base, tls.scheme))}\n`);
       else process.stdout.write(`Serving ${label} (${tree.size} files) at ${siteUrl(addr.host, addr.port, base, tls.scheme)}  (Ctrl-C to stop)\n${networkLines(addr.host, addr.port, base, tls.scheme)}${throttleLine(throttle?.spec)}`);
@@ -679,6 +697,9 @@ function syncOf(v: ParsedValues): SyncMode | undefined {
  * as it is (re-read on change) instead of built.
  */
 /** serve flags for proxying (#172); a detached server has none, so its proxy rules are all refused. */
+/** serve flags that need a listener (refused with --stdio). */
+const STDIO_REFUSED = ['open', 'qr', 'reload', 'tls-cert', 'tls-key', 'throttle', 'stop-after', 'max-connections-per-ip'] as const;
+
 const PROXY_FLAGS = ['proxy', 'allow-hosts', 'deny-hosts', 'allow-http', 'allow-private-network', 'connect-timeout', 'read-timeout'] as const;
 
 /** `--proxy /prefix=url`: a path prefix (no trailing slash, except `/`) and an http(s) URL. */

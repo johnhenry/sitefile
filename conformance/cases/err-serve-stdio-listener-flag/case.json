@@ -1,0 +1,3 @@
+{
+  "steps": [["serve", "--stdio", "--throttle", "3g", "${CTX}/site"]]
+}
