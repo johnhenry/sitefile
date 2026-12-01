@@ -1601,6 +1601,7 @@ fn recovery_takes_no_path_from_the_journal() {
         };
         fs::write(root.join(".swap").join(format!("{name}.json")), &body).unwrap();
         fs::write(root.join(".swap/other.old"), "another bucket's entry").unwrap();
+        fs::create_dir_all(root.join(".staging/other.0123456789abcdef")).unwrap(); // another bucket's staged tree, same token
         let r = run(&t, &["bucket", "get", &format!("{name}/a.txt")]);
         assert_eq!(r.stdout, "mine", "{body}: {}", r.stderr);
         assert_eq!(
@@ -1618,6 +1619,11 @@ fn recovery_takes_no_path_from_the_journal() {
             "mine",
             "{body}"
         );
+        assert!(
+            root.join(".staging/other.0123456789abcdef").exists(),
+            "{body}: another bucket's staged tree is untouched"
+        );
+        let _ = fs::remove_dir_all(root.join(".staging/other.0123456789abcdef"));
         assert!(
             root.join(".swap/other.old").exists(),
             "{body}: another bucket's swap entry is untouched"
@@ -1741,7 +1747,7 @@ fn every_state_of_a_swap_on_disk_is_recovered_as_the_table_says() {
             make(&root.join(".swap/b.old"), "O");
         }
         if staged {
-            make(&root.join(".staging").join(token), "S");
+            make(&root.join(".staging").join(format!("b.{token}")), "S");
         }
         if journal {
             fs::write(
@@ -1755,7 +1761,7 @@ fn every_state_of_a_swap_on_disk_is_recovered_as_the_table_says() {
                 fs::read_to_string(root.join("b/f.txt")).ok(),
                 root.join(".swap/b.old").exists(),
                 root.join(".swap/b.json").exists(),
-                root.join(".staging").join(token).exists(),
+                root.join(".staging").join(format!("b.{token}")).exists(),
             )
         };
         b.recover("b").unwrap();
@@ -2462,4 +2468,214 @@ fn a_file_that_vanishes_mid_read_is_looked_at_again_and_a_follower_retries_a_fai
         "the failed reload was retried"
     );
     assert_eq!(errors.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------- round three: rm, sweep, flush, names, modes
+
+static RM_CRASH_AT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+fn rm_crash_here(p: &str) -> bool {
+    RM_CRASH_AT.lock().map(|g| *g == p).unwrap_or(false)
+}
+
+#[test]
+fn bucket_rm_cannot_resurrect_a_bucket_whatever_step_a_crash_stops_at() {
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    for point in ["rm-cleaned", "rm-displaced", "none"] {
+        let t = Tmp::new();
+        let store = sitefile::store::Store::open(t.home()).unwrap();
+        let b = Buckets::open(&store);
+        b.create("b").unwrap();
+        put(&t, "b/f.txt", "NEW");
+        let root = t.home().join("buckets");
+        // The "no journal, bucket, leftover old" row, plus a journal and a staged tree of the bucket.
+        fs::create_dir_all(root.join(".swap/b.old")).unwrap();
+        fs::write(root.join(".swap/b.old/f.txt"), "OLD").unwrap();
+        fs::write(root.join(".swap/b.json"), r#"{"token":"0123456789abcdef"}"#).unwrap();
+        fs::create_dir_all(root.join(".staging/b.0123456789abcdef")).unwrap();
+        *RM_CRASH_AT.lock().unwrap() = point.to_string();
+        *sitefile::bucket::CRASH.lock().unwrap() = Some(rm_crash_here);
+        let r = b.remove("b");
+        *sitefile::bucket::CRASH.lock().unwrap() = None;
+        if point == "none" {
+            r.unwrap();
+        } else {
+            assert_eq!(
+                r.unwrap_err().detail,
+                sitefile::bucket::SWAP_CRASH,
+                "{point}"
+            );
+        }
+        run(&t, &["bucket", "ls"]);
+        let created = run(&t, &["bucket", "create", "b"]);
+        if created.code == 0 {
+            assert_eq!(
+                fs::read_dir(root.join("b")).unwrap().count(),
+                0,
+                "{point}: a new bucket is empty"
+            );
+        } else {
+            assert!(
+                created.stderr.contains("already exists"),
+                "{point}: {}",
+                created.stderr
+            );
+            assert_eq!(
+                run(&t, &["bucket", "get", "b/f.txt"]).stdout,
+                "NEW",
+                "{point}: the intact bucket, not the displaced one"
+            );
+        }
+        if let Ok(rd) = fs::read_dir(root.join("b")) {
+            for e in rd.flatten() {
+                assert_ne!(
+                    fs::read_to_string(e.path()).unwrap_or_default(),
+                    "OLD",
+                    "{point}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_sweep_never_takes_another_buckets_staged_tree() {
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "seed"]);
+    let root = t.home().join("buckets");
+    let token = "0123456789abcdef";
+    fs::create_dir_all(root.join(".swap")).unwrap();
+    fs::write(
+        root.join(".swap/a.json"),
+        format!(r#"{{"token":"{token}"}}"#),
+    )
+    .unwrap();
+    fs::create_dir_all(root.join(format!(".staging/a.{token}"))).unwrap();
+    fs::write(root.join(format!(".staging/a.{token}/f.txt")), "STAGED").unwrap();
+    fs::create_dir_all(root.join(format!(".staging/c.{token}"))).unwrap();
+    fs::create_dir_all(root.join(".staging/zombie.ffffffffffffffff")).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(2 * 3600);
+    for e in fs::read_dir(root.join(".staging")).unwrap().flatten() {
+        fs::File::open(e.path()).unwrap().set_modified(old).unwrap();
+    }
+    assert_eq!(run(&t, &["bucket", "create", "bb"]).code, 0);
+    assert_eq!(
+        run(&t, &["bucket", "get", "a/f.txt"]).stdout,
+        "STAGED",
+        "a rolled forward to its staged tree"
+    );
+    assert!(
+        !root.join(format!(".staging/c.{token}")).exists(),
+        "no journal names c, so its aged staged tree is swept"
+    );
+    assert!(
+        !root.join(".staging/zombie.ffffffffffffffff").exists(),
+        "an unowned aged staged tree is swept"
+    );
+    fs::create_dir_all(root.join(format!(".staging/d.{token}"))).unwrap();
+    fs::write(root.join(format!(".staging/d.{token}/f.txt")), "D").unwrap();
+    fs::write(
+        root.join(".swap/d.json"),
+        format!(r#"{{"token":"{token}"}}"#),
+    )
+    .unwrap();
+    fs::File::open(root.join(format!(".staging/d.{token}")))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(run(&t, &["bucket", "create", "ee"]).code, 0);
+    assert_eq!(run(&t, &["bucket", "get", "d/f.txt"]).stdout, "D");
+}
+
+static FLUSH_FAIL: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+fn flush_fails_here(p: &Path) -> bool {
+    let fail = FLUSH_FAIL.lock().map(|g| g.clone()).unwrap_or_default();
+    let base = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match fail.as_str() {
+        "staging" => base == ".staging",
+        "swap" => base == ".swap",
+        _ => base == "a.txt" && p.to_string_lossy().contains(".staging"),
+    }
+}
+
+#[test]
+fn a_failed_flush_stops_the_swap_before_its_first_rename_and_leaves_the_bucket_as_it_was() {
+    use sitefile::tree::make_file;
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    for failing in ["staging", "swap", "file"] {
+        let t = Tmp::new();
+        let store = sitefile::store::Store::open(t.home()).unwrap();
+        let b = Buckets::open(&store);
+        b.create("b").unwrap();
+        put(&t, "b/a.txt", "old");
+        put(&t, "b/k.txt", "keep");
+        let before = disk_state(&t, "b");
+        let change = || sitefile::bucket::BucketChange {
+            writes: vec![(
+                "/a.txt".to_string(),
+                make_file(b"new".to_vec(), "test", 0o644),
+            )],
+            delete_others: false,
+        };
+        *FLUSH_FAIL.lock().unwrap() = failing.to_string();
+        *sitefile::bucket::FLUSH.lock().unwrap() = Some(flush_fails_here);
+        let r = b.apply("b", &change(), true, true);
+        *sitefile::bucket::FLUSH.lock().unwrap() = None;
+        assert!(r.unwrap_err().message().contains("EIO"), "{failing}");
+        assert_eq!(
+            disk_state(&t, "b"),
+            before,
+            "{failing}: the bucket is as it was"
+        );
+        assert_eq!(
+            fs::read_dir(t.home().join("buckets/.swap"))
+                .map(|d| d.count())
+                .unwrap_or(0),
+            0,
+            "{failing}: no journal, no displaced tree"
+        );
+        let staged = fs::read_dir(t.home().join("buckets/.staging"))
+            .map(|d| {
+                d.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("b."))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(staged, 0, "{failing}: no staged tree");
+        b.apply("b", &change(), true, true).unwrap();
+        assert_eq!(run(&t, &["bucket", "get", "b/a.txt"]).stdout, "new");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_journal_is_private_and_the_staged_tree_is_named_for_its_bucket() {
+    use std::os::unix::fs::PermissionsExt;
+    let _lib = LIB.lock().unwrap_or_else(|e| e.into_inner());
+    let t = Tmp::new();
+    run(&t, &["bucket", "create", "b"]);
+    put(&t, "b/a.txt", "old");
+    let src = t.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), "new").unwrap();
+    crash_at(&t.home(), "swap-journal", &src);
+    let j = t.home().join("buckets/.swap/b.json");
+    assert_eq!(
+        fs::metadata(&j).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&j).unwrap()).unwrap();
+    let token = v["token"].as_str().unwrap().to_string();
+    assert!(
+        token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{token}"
+    );
+    let names: Vec<String> = fs::read_dir(t.home().join("buckets/.staging"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [format!("b.{token}")]);
 }

@@ -1316,19 +1316,24 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   *different* content stops everything before anything is written unless `--overwrite`, and the limit applies to the
   directory as a whole.
 - **`--batch`** (a directory `put`, `restore`): by default each file is written atomically on its own, so a visitor can see
-  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/<token>` (unchanged
+  a half-applied set of changes. With `--batch` the resulting tree is built in `buckets/.staging/<name>.<token>` (a staged tree belongs to its bucket by its name; unchanged
   files are copied through the same guarded open as every read, changed ones written; empty directories are not
   carried over) and swapped in, so a reader sees all of the change or none of it. The swap is journaled so that **no
   crash point, and no power cut, loses the old tree**:
-  1. every staged file and directory is fsynced;
-  2. the journal `buckets/.swap/<name>.json` is written to a temporary file, fsynced, renamed, and `.swap` is fsynced,
+  1. every staged file and directory is fsynced (a flush that fails with a real error, EIO, ENOSPC, EMFILE, EACCES …,
+     fails the swap before its first rename and leaves the bucket as it was, journal and staged tree removed; the only
+     failure excused, identically in both implementations, is a **directory** that cannot be opened or flushed because the
+     file system or platform has no such thing (EINVAL, ENOTSUP, EISDIR, EBADF, EPERM; Windows): there the rename is as
+     durable as the file system makes it and only the recovery table protects you; on macOS the Rust port falls back from
+     `F_FULLFSYNC` to `fsync` where the former is refused);
+  2. the journal `buckets/.swap/<name>.json` is written to a private (`0600`) temporary file, fsynced, renamed, and `.swap` is fsynced,
      all **before** the first bucket rename (otherwise power loss could keep the rename and lose the journal);
   3. the bucket directory is renamed to `.swap/<name>.old`; the bucket's parent and `.swap` are fsynced (the rename
      changed both);
   4. the staged tree is renamed to the bucket; the parent and `.staging` are fsynced;
   5. the journal is removed, `.swap` fsynced, and `.old` removed.
 
-  The journal is **data only**: `{"token": "<hex>"}`, a token that must match `^[a-f0-9]{16,64}$`; every path is derived
+  The journal is **data only**: `{"token": "<hex>"}`, a token that must match `^[a-f0-9]{16,64}$` (32 hex digits from the operating system's random source, on every platform); every path is derived
   from the bucket name and that token, so a crafted journal can name nothing outside that bucket's own staging and swap
   entries. A journal that is empty, garbage or not UTF-8 names no token and recovery goes on from the directory state.
   Windows cannot fsync a directory: there files are flushed (`FlushFileBuffers`) and NTFS journals its own metadata, but
@@ -1348,6 +1353,13 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   | yes | no | yes | . | the new tree was never placed: **put O back as D** (rolled back, not finished), remove S and J |
   | yes | no | no | yes | O is gone and D is not there: the complete staged tree becomes D, J is removed |
   | yes | no | no | no | nothing left to restore: remove J |
+
+  `bucket rm` runs the other way round, so that a removed bucket cannot come back: it recovers, then removes O, J and every
+  S of the bucket (`.staging/<name>.*`) and fsyncs `.swap`, failing loudly if it cannot (no removal of an O, J or S is ever
+  ignored), and only then renames D away, removes its metadata and deletes the tree. A crash after the first step leaves
+  D (the intact bucket) or, after the rename, nothing; never an O for the next command to put back (tested at each step).
+  Staged trees are never swept while a journal names them, and the sweep first recovers every journaled bucket, so
+  `create B` cannot destroy the staged tree bucket A is waiting to roll forward to.
 
   Recovering again changes nothing (a table-driven test sets up every row, in both implementations). The scratch sweep
   removes only `.tmp` and `.staging` leftovers older than an hour, never `.swap`. A **read** never writes when it does
@@ -1394,6 +1406,9 @@ sitefile bucket restore site:1 site --overwrite --delete   # check it out again
   reload only with `--reload [full|morph]`; `--watch` on a bucket means the same (the other watch flags, `--poll` among
   them, are a usage error: a bucket is already followed). The server record keeps `{"kind": "bucket", "name": ..., "prefix": ...}`
   (a name, never a path), `Last-Modified` is the newest served file's mtime, and the `r` key says there is nothing to re-read.
+- **What the follower cannot see.** A file rewritten in place with the same size and mtime by an outside editor is not
+  detected by a running server until something else changes (bucket commands always replace by rename, which does
+  change the inode).
 - **Large buckets.** A served or snapshotted bucket is held in memory, as a folder is: peak memory is the files plus the
   files that changed during a reload, never two copies of the bucket. The listing is by `lstat` (cost proportional to the
   number of entries, not their size), and a reload reads only the files whose size, mtime, ctime or inode changed and

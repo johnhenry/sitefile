@@ -26,7 +26,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(feature = "test-seams")]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "test-seams")]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -246,11 +249,24 @@ fn is_race(e: &SitefileError) -> bool {
     e.detail.ends_with(VANISHED) || e.detail.ends_with(CHANGED)
 }
 
+// The test seams below exist only with the `test-seams` feature, which the release profile and the release-binaries
+// workflow do not enable (the tests get it through a dev-dependency of the package on itself): no library consumer
+// and no shipped binary has them.
+
 /// How many files have been read (a test spy, as `bucketStats.fileReads` in TypeScript).
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
 pub static FILE_READS: AtomicU64 = AtomicU64::new(0);
 
 /// Test hook: called with the path of every file about to be read (`bucketHooks.beforeRead`).
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
 pub static BEFORE_READ: Mutex<Option<fn(&Path)>> = Mutex::new(None);
+
+/// Test hook: called before every flush with its path; true makes that flush fail (`bucketHooks.flush`).
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub static FLUSH: Mutex<Option<fn(&Path) -> bool>> = Mutex::new(None);
 
 /// The flags that keep an open from following a link (`O_NOFOLLOW`) and from blocking on a FIFO swapped in
 /// after the listing (`O_NONBLOCK`), from `libc` (already in the build through std's dependencies; named directly
@@ -281,7 +297,7 @@ fn is_eloop(_: &io::Error) -> bool {
 
 /// The bytes and mode of a regular file with one link. It is opened without following a symbolic link and without
 /// blocking, and the open file must still be the one `st` described.
-pub fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
+fn read_regular_impl(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
     if is_link(st) {
         return Err(symlink_error(what));
     }
@@ -313,18 +329,27 @@ pub fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)
     if bytes.len() as u64 != st.len() {
         return Err(plain(E_PATH_ESCAPE, format!("{what} {CHANGED}")));
     }
+    #[cfg(feature = "test-seams")]
     FILE_READS.fetch_add(1, Ordering::SeqCst);
     Ok((bytes, mode_of(&now)))
 }
 
+/// [`read_regular_impl`] for the tests.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub fn read_regular(file: &Path, st: &Meta, what: &str) -> Result<(Vec<u8>, u32)> {
+    read_regular_impl(file, st, what)
+}
+
 /// Every read of a bucket file goes through here: the hook (tests), then the one guarded open.
 fn read_entry(e: &BucketEntry, what: &str) -> Result<(Vec<u8>, u32)> {
+    #[cfg(feature = "test-seams")]
     if let Ok(g) = BEFORE_READ.lock() {
         if let Some(h) = *g {
             h(&e.file);
         }
     }
-    read_regular(&e.file, &e.st, what)
+    read_regular_impl(&e.file, &e.st, what)
 }
 
 fn names_of(dir: &Path) -> Result<Vec<String>> {
@@ -492,13 +517,21 @@ pub struct BucketChangeResult {
 /// The most bytes `serve`, `snapshot` and `restore` hold in memory for a bucket unless `--max-bytes` says otherwise.
 pub const DEFAULT_LOAD_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Test seam: called at each point of a swap with its name (`swap-journal`, `swap-displaced`, `swap-placed`); when
-/// it returns true the swap stops there as a crash would (nothing is cleaned up). Nothing reads the environment.
+/// Test seam: called at each point of a swap or of a removal with its name (`swap-journal`, `swap-displaced`,
+/// `swap-placed`, `rm-cleaned`, `rm-displaced`); when it returns true the operation stops there as a crash would
+/// (nothing is cleaned up). Nothing reads the environment.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
 pub static CRASH: Mutex<Option<fn(&str) -> bool>> = Mutex::new(None);
 
-/// The error a swap stopped by [`CRASH`] returns, and what tells the swap not to clean up.
+/// The error an operation stopped by the crash seam returns, and what tells it not to clean up.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
 pub const SWAP_CRASH: &str = "simulated crash (test seam)";
+#[cfg(not(feature = "test-seams"))]
+const SWAP_CRASH: &str = "simulated crash (test seam)";
 
+#[cfg(feature = "test-seams")]
 fn crash_point(point: &str) -> Result<()> {
     if let Ok(g) = CRASH.lock() {
         if let Some(h) = *g {
@@ -509,33 +542,131 @@ fn crash_point(point: &str) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(not(feature = "test-seams"))]
+fn crash_point(_point: &str) -> Result<()> {
+    Ok(())
+}
 
 /// What a swap's staging directory is called: the journal may name nothing else (`^[a-f0-9]{16,64}$`).
 fn stage_token_ok(t: &str) -> bool {
     (16..=64).contains(&t.len()) && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Flush a file or a directory to disk. A directory cannot be opened on Windows: there it is skipped (see the
-/// protocol in [`Buckets::recover`]).
-fn fsync_path(p: &Path) {
-    if let Ok(f) = fs::File::open(p) {
-        let _ = f.sync_all();
+/// Whether a directory that could not be opened or flushed is one the platform or file system simply cannot flush
+/// (EINVAL, ENOTSUP, EISDIR, EBADF, EPERM; on Windows a directory cannot be opened for it): the only failure of a
+/// flush that is excused, the same in the TypeScript port. A file is never excused, nor is EIO, ENOSPC, EMFILE, EACCES.
+fn dir_cannot_flush(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(e.raw_os_error(), Some(c) if c == libc::EINVAL || c == libc::ENOTSUP || c == libc::EISDIR || c == libc::EBADF || c == libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            e.kind(),
+            io::ErrorKind::PermissionDenied
+                | io::ErrorKind::InvalidInput
+                | io::ErrorKind::Unsupported
+        )
     }
 }
 
-/// Flush every file and directory under `dir`, then `dir`.
-fn fsync_tree(dir: &Path) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                fsync_tree(&p);
-            } else {
-                fsync_path(&p);
+/// Flush a file or a directory to disk. A failed flush is an error: the swap that needs it stops before its first
+/// rename. On macOS `sync_all` is `F_FULLFSYNC`, which some file systems refuse (ENOTSUP, ENOTTY): the plain
+/// `fsync` is the fallback there.
+fn fsync_path(p: &Path, dir: bool) -> Result<()> {
+    #[cfg(feature = "test-seams")]
+    if let Ok(g) = FLUSH.lock() {
+        if let Some(h) = *g {
+            if h(p) {
+                return Err(io_err(
+                    &format!("cannot flush '{}'", p.display()),
+                    io::Error::other("EIO (test seam)"),
+                ));
             }
         }
     }
-    fsync_path(dir);
+    let what = format!("cannot flush '{}'", p.display());
+    let f = match fs::File::open(p) {
+        Ok(f) => f,
+        Err(e) if dir && dir_cannot_flush(&e) => return Ok(()),
+        Err(e) => return Err(io_err(&what, e)),
+    };
+    let r = f.sync_all();
+    #[cfg(target_os = "macos")]
+    let r = match r {
+        Err(e) if matches!(e.raw_os_error(), Some(c) if c == libc::ENOTSUP || c == libc::ENOTTY) => {
+            use std::os::fd::AsRawFd;
+            // SAFETY: the descriptor is open for the duration of the call.
+            if unsafe { libc::fsync(f.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+        r => r,
+    };
+    match r {
+        Err(e) if dir && dir_cannot_flush(&e) => Ok(()),
+        Err(e) => Err(io_err(&what, e)),
+        Ok(()) => Ok(()),
+    }
+}
+
+fn fsync_dir(p: &Path) -> Result<()> {
+    fsync_path(p, true)
+}
+
+/// Flush every file and directory under `dir`, then `dir`.
+fn fsync_tree(dir: &Path) -> Result<()> {
+    let rd =
+        fs::read_dir(dir).map_err(|e| io_err(&format!("cannot read '{}'", dir.display()), e))?;
+    for e in rd.flatten() {
+        let p = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            fsync_tree(&p)?;
+        } else {
+            fsync_path(&p, false)?;
+        }
+    }
+    fsync_dir(dir)
+}
+
+/// Remove a file or a directory tree; only "it was not there" is excused. Never used on anything but scratch,
+/// `.old`, journals and staged trees, and an error there is never ignored.
+fn remove_tree(p: &Path) -> Result<()> {
+    match fs::remove_dir_all(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => match fs::symlink_metadata(p) {
+            Ok(m) if !m.is_dir() => remove_file_ok(p),
+            _ => Err(io_err(&format!("cannot remove '{}'", p.display()), e)),
+        },
+    }
+}
+
+fn remove_file_ok(p: &Path) -> Result<()> {
+    match fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(&format!("cannot remove '{}'", p.display()), e)),
+    }
+}
+
+/// A staged tree belongs to a bucket by its name: `.staging/<bucket>.<token>`.
+fn stage_name(name: &str, token: &str) -> String {
+    format!("{name}.{token}")
+}
+
+/// 16 random bytes as hex from the operating system's random source (`ring`, already a dependency: getrandom or
+/// BCryptGenRandom), on every platform; if it fails the swap fails.
+fn os_token() -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut b = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| plain(E_STORE, "the operating system's random source failed"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 pub struct Buckets {
@@ -587,7 +718,7 @@ impl Buckets {
 
     // -------------------------------------------------------- an interrupted swap
 
-    /// A `--batch` swap is: build the new tree in `.staging/<token>`, journal `.swap/<name>.json` = `{"token": "<hex>"}`
+    /// A `--batch` swap is: build the new tree in `.staging/<bucket>.<token>`, journal `.swap/<name>.json` = `{"token": "<hex>"}`
     /// (data only: every path is derived from the bucket name and a token matching `^[a-f0-9]{16,64}$`, never read
     /// from the journal), rename the bucket to `.swap/<name>.old`, rename the staged tree to the bucket, remove the
     /// journal, remove `.old`. Durability, in this order: every staged file and directory is fsynced; the journal is
@@ -599,7 +730,7 @@ impl Buckets {
     /// guaranteed there; recovery below does not depend on the journal for that reason.
     ///
     /// Recovery runs under the lock before anything else touches the bucket, and decides from the directory state
-    /// (J journal, D bucket directory, O `.swap/<name>.old`, S the staged tree named by the journal's token):
+    /// (J journal, D bucket directory, O `.swap/<name>.old`, S the staged tree `.staging/<name>.<token>`):
     ///
     /// ```text
     ///   J  D  O  S   action
@@ -613,6 +744,11 @@ impl Buckets {
     ///   y  -  y  .   the new tree was never placed: put O back as D, remove S and J (rolled back, not finished)
     ///   y  -  -  y   O is gone and D is not there: the complete staged tree becomes D, J is removed
     ///   y  -  -  -   nothing left to restore: remove J
+    ///
+    /// `bucket rm` runs the other way round: it recovers, then removes O, J and every S of the bucket and fsyncs `.swap`
+    /// and `.staging`, failing loudly if it cannot, and only then renames D away, so a crash inside it leaves D (or
+    /// nothing), never an O that the next command would put back: a removed bucket cannot come back with old contents.
+    /// No removal of an O, J or S is ever ignored.
     /// ```
     ///
     /// A journal that is unreadable, empty, garbage or not UTF-8 names no token: the state is decided from D, O and
@@ -672,29 +808,29 @@ impl Buckets {
         } else {
             None
         };
-        let stage = token.map(|t| self.staging_dir().join(t));
+        let stage = token.map(|t| self.staging_dir().join(stage_name(name, &t)));
         let has_dir = lstat_opt(&dir)?.is_some();
         let has_old = lstat_opt(&old)?.is_some();
         if !has_dir && has_old {
             rename_retry(&old, &dir).map_err(|e| io_err("cannot restore the bucket", e))?;
-            fsync_path(&self.root);
-            fsync_path(&self.swap_dir());
+            fsync_dir(&self.root)?;
+            fsync_dir(&self.swap_dir())?;
         } else if let (false, true, Some(stage)) = (has_dir, has_journal, stage.as_ref()) {
             if lstat_opt(stage)?.is_some() {
                 rename_retry(stage, &dir).map_err(|e| io_err("cannot restore the bucket", e))?;
-                fsync_path(&self.root);
-                fsync_path(&self.staging_dir());
+                fsync_dir(&self.root)?;
+                fsync_dir(&self.staging_dir())?;
             }
         }
         if has_journal {
             if has_dir && has_old {
-                let _ = fs::remove_dir_all(&old);
+                remove_tree(&old)?;
             }
             if let Some(stage) = &stage {
-                let _ = fs::remove_dir_all(stage);
+                remove_tree(stage)?;
             }
-            let _ = fs::remove_file(&journal);
-            fsync_path(&self.swap_dir());
+            remove_file_ok(&journal)?;
+            fsync_dir(&self.swap_dir())?;
         }
         Ok(())
     }
@@ -804,7 +940,7 @@ impl Buckets {
             .map_err(|e| io_err("cannot create the buckets directory", e))?;
         self.store.with_lock(|| {
             self.recover_locked(name)?;
-            self.sweep_scratch();
+            self.sweep_scratch()?;
             if lstat_opt(&self.dir_of(name)?)?.is_some() {
                 return Err(plain(E_CONFLICT, format!("bucket '{name}' already exists")));
             }
@@ -831,10 +967,31 @@ impl Buckets {
     /// Delete the scratch files an interrupted write left (older than an hour). The caller holds the lock, and has
     /// recovered the bucket it works on: only `.tmp` and `.staging` are swept, never `.swap`, where a swap in progress
     /// keeps the tree it displaced.
-    fn sweep_scratch(&self) {
+    fn sweep_scratch(&self) -> Result<()> {
+        // Every journaled bucket is recovered first (a staged tree may be the only copy of one that is waiting to roll
+        // forward), and whatever a journal still names is never swept, even when its bucket cannot be recovered now.
+        let mut named: BTreeSet<String> = BTreeSet::new();
+        for j in names_of(&self.swap_dir()).unwrap_or_default() {
+            let Some(n) = j.strip_suffix(".json") else {
+                continue;
+            };
+            if !name_ok(n) {
+                continue;
+            }
+            // Its journal and staged tree stay, and are protected below, if it cannot be recovered now.
+            let _ = self.recover_locked(n);
+            if let Some(t) = self.journal_token(n) {
+                named.insert(stage_name(n, &t));
+            }
+        }
         for d in [self.tmp_dir(), self.staging_dir()] {
             let Ok(rd) = fs::read_dir(&d) else { continue };
             for e in rd.flatten() {
+                if d == self.staging_dir()
+                    && named.contains(&e.file_name().to_string_lossy().into_owned())
+                {
+                    continue;
+                }
                 let old = e
                     .metadata()
                     .and_then(|m| m.modified())
@@ -842,11 +999,22 @@ impl Buckets {
                     .and_then(|t| t.elapsed().ok())
                     .is_some_and(|age| age > Duration::from_secs(3600));
                 if old {
-                    let p = e.path();
-                    let _ = fs::remove_dir_all(&p).or_else(|_| fs::remove_file(&p));
+                    remove_tree(&e.path())?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The token a journal names, if it names one: data, never a path.
+    fn journal_token(&self, name: &str) -> Option<String> {
+        let b = fs::read(self.journal_of(name)).ok()?;
+        serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&b))
+            .ok()?
+            .get("token")?
+            .as_str()
+            .map(str::to_string)
+            .filter(|t| stage_token_ok(t))
     }
 
     pub fn created_of(&self, name: &str) -> String {
@@ -923,12 +1091,28 @@ impl Buckets {
         self.store.with_lock(|| {
             self.recover_locked(name)?;
             let dir = self.real_dir(name)?;
+            // First everything that could bring the bucket back: its displaced tree, its journal and its staged
+            // trees, durably. A crash from here on leaves the bucket (harmless) or nothing, never an `.old` to be
+            // put back.
+            remove_tree(&self.old_of(name))?;
+            remove_file_ok(&self.journal_of(name))?;
+            let prefix = format!("{name}.");
+            for n in names_of(&self.staging_dir()).unwrap_or_default() {
+                if n.strip_prefix(&prefix).is_some_and(stage_token_ok) {
+                    remove_tree(&self.staging_dir().join(&n))?;
+                }
+            }
+            if self.swap_dir().exists() {
+                fsync_dir(&self.swap_dir())?;
+            }
+            crash_point("rm-cleaned")?;
             let gone = self.scratch(&self.tmp_dir())?;
             fs::rename(&dir, &gone)
                 .map_err(|e| io_err(&format!("cannot remove bucket '{name}'"), e))?; // out of sight at once
-            let _ = fs::remove_dir_all(self.old_of(name)); // an explicit removal also takes a leftover `.old`
-            let _ = fs::remove_file(self.meta_file(name));
-            let _ = fs::remove_dir_all(&gone);
+            fsync_dir(&self.root)?;
+            crash_point("rm-displaced")?;
+            remove_file_ok(&self.meta_file(name))?;
+            remove_tree(&gone)?;
             Ok(())
         })
     }
@@ -1014,7 +1198,7 @@ impl Buckets {
                     format!("{shown} is a directory, not a file"),
                 ));
             }
-            read_regular(&file, &st, &shown)
+            read_regular_impl(&file, &st, &shown)
         })
     }
 
@@ -1253,7 +1437,7 @@ impl Buckets {
             }
             result = PutResult::Replaced;
             if st.len() == size && mode_of(&st) == mode && st.nlink() == 1 {
-                if let Ok((have, _)) = read_regular(&dest, &st, &shown) {
+                if let Ok((have, _)) = read_regular_impl(&dest, &st, &shown) {
                     if sha256(&have) == digest {
                         return Ok(PutResult::Unchanged);
                     }
@@ -1281,7 +1465,7 @@ impl Buckets {
     ) -> Result<BucketChangeResult> {
         self.store.with_lock(|| {
             self.recover_locked(name)?;
-            self.sweep_scratch();
+            self.sweep_scratch()?;
             let dir = self.real_dir(name)?;
             let mut dirs: Vec<String> = Vec::new();
             let entries = scan_directory(&dir, name, &[], Some(&mut dirs))?;
@@ -1380,12 +1564,12 @@ impl Buckets {
         changing: &[(String, Node)],
         removes: &[String],
     ) -> Result<()> {
-        let stage = self.scratch(&self.staging_dir())?;
-        let token = stage
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let token = os_token()?;
+        mkdir_all(&self.staging_dir(), 0o700)
+            .map_err(|e| io_err("cannot create the staging directory", e))?;
+        let stage = self.staging_dir().join(stage_name(name, &token));
         mkdir(&stage, 0o755).map_err(|e| io_err("cannot create the staging directory", e))?;
+        let (mut journaled, mut displaced, mut placed) = (false, false, false);
         let r = (|| -> Result<()> {
             let dropped: BTreeSet<&String> = removes.iter().collect();
             let replaced: BTreeSet<&String> = changing.iter().map(|(p, _)| p).collect();
@@ -1414,52 +1598,89 @@ impl Buckets {
                 crate::platform::set_mode(&to, node.mode)
                     .map_err(|e| io_err("cannot stage the tree", e))?;
             }
-            fsync_tree(&stage);
-            fsync_path(&self.staging_dir());
+            fsync_tree(&stage)?;
+            fsync_dir(&self.staging_dir())?;
             let old = self.old_of(name);
             let journal = self.journal_of(name);
             mkdir_all(&self.swap_dir(), 0o700)
                 .map_err(|e| io_err("cannot create the swap directory", e))?;
             // Recovery has run and the bucket directory is there, so a `.old` is the leftover of a finished swap:
             // this successful swap is what removes it (never create, never a sweep).
-            let _ = fs::remove_dir_all(&old);
+            remove_tree(&old)?;
             let jt = self.scratch(&self.tmp_dir())?;
             {
-                let mut jf = fs::File::create(&jt)
+                let mut jf = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&jt)
                     .map_err(|e| io_err("cannot write the swap journal", e))?;
                 jf.write_all(format!("{{\"token\":\"{token}\"}}\n").as_bytes())
                     .and_then(|_| jf.sync_all())
                     .map_err(|e| io_err("cannot write the swap journal", e))?;
             }
             fs::rename(&jt, &journal).map_err(|e| io_err("cannot write the swap journal", e))?;
-            fsync_path(&self.swap_dir());
+            journaled = true;
+            fsync_dir(&self.swap_dir())?;
             crash_point("swap-journal")?;
             if let Err(e) = rename_retry(dir, &old) {
-                let _ = fs::remove_file(&journal);
+                remove_file_ok(&journal)?;
                 return Err(io_err("cannot swap the tree in", e));
             }
-            fsync_path(&self.root);
-            fsync_path(&self.swap_dir());
+            displaced = true;
+            fsync_dir(&self.root)?;
+            fsync_dir(&self.swap_dir())?;
             crash_point("swap-displaced")?;
             if let Err(e) = rename_retry(&stage, dir) {
-                let back = rename_retry(&old, dir); // put the old tree back (the journal stays until it is)
-                if back.is_ok() {
-                    fsync_path(&self.root);
-                    fsync_path(&self.swap_dir());
-                    let _ = fs::remove_file(&journal);
-                }
+                rename_retry(&old, dir).map_err(|e2| {
+                    io_err(
+                        &format!(
+                            "cannot swap the tree in, and cannot put the old tree back from '{}'",
+                            old.display()
+                        ),
+                        e2,
+                    )
+                })?; // the journal stays until it is back
+                fsync_dir(&self.root)?;
+                fsync_dir(&self.swap_dir())?;
+                remove_file_ok(&journal)?;
                 return Err(io_err("cannot swap the tree in", e));
             }
-            fsync_path(&self.root);
-            fsync_path(&self.staging_dir());
+            placed = true;
+            fsync_dir(&self.root)?;
+            fsync_dir(&self.staging_dir())?;
             crash_point("swap-placed")?;
-            let _ = fs::remove_file(&journal);
-            fsync_path(&self.swap_dir());
-            let _ = fs::remove_dir_all(&old);
+            remove_file_ok(&journal)?;
+            fsync_dir(&self.swap_dir())?;
+            remove_tree(&old)?;
             Ok(())
         })();
-        if !r.as_ref().is_err_and(|e| e.detail == SWAP_CRASH) {
-            let _ = fs::remove_dir_all(&stage);
+        // A flush or a rename that failed before the new tree was in place leaves the bucket as it was.
+        let crashed = r.as_ref().is_err_and(|e| e.detail == SWAP_CRASH);
+        let mut r = r;
+        if r.is_err() && !crashed && journaled && !placed {
+            if displaced && lstat_opt(dir)?.is_none() {
+                rename_retry(&self.old_of(name), dir)
+                    .map_err(|e| io_err("cannot put the old tree back", e))?;
+            }
+            remove_file_ok(&self.journal_of(name))?;
+        }
+        if !crashed {
+            match (remove_tree(&stage), r.as_ref().is_ok()) {
+                (Err(c), true) => r = Err(c),
+                (Err(c), false) => {
+                    let p = r.unwrap_err();
+                    r = Err(plain(
+                        p.code,
+                        format!(
+                            "{}; and the staged tree could not be removed: {}",
+                            p.message(),
+                            c.message()
+                        ),
+                    ));
+                }
+                _ => {}
+            }
         }
         r
     }

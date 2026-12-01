@@ -7,6 +7,11 @@ description = "Docker-inspired static artifact builder (Rust port of the TypeScr
 license = "MIT"
 publish = false
 
+[features]
+# Test seams of src/bucket.rs (crash points, flush failures, read hooks and counters). Off in every build that ships:
+# the release profile and the release-binaries workflow do not enable it; the tests get it from the dev-dependency below.
+test-seams = []
+
 [lib]
 name = "sitefile"
 path = "src/lib.rs"
@@ -90,6 +95,10 @@ libc = "0.2"
 # every other target only (#318); Windows uses sha2's portable/intrinsics code.
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 sha2 = { version = "0.10", features = ["asm"] }
+
+[dev-dependencies]
+# Turns on the test seams for `cargo test` (a package may depend on itself in dev-dependencies); no new crate.
+sitefile = { path = ".", features = ["test-seams"] }
 
 [build-dependencies]
 # Compiles the vendored C Brotli encoder (vendor/brotli; see the rationale above).

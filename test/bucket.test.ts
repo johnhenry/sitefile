@@ -806,6 +806,7 @@ test('recovery takes no path from the journal: crafted journals touch nothing ou
     const j = i === 0 ? { stage: `${root}/.staging/..` } : journal; // not path.join: that would fold the `..` away
     await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify(j));
     await fs.writeFile(path.join(root, '.swap', 'other.old'), 'not a tree, but not b\'s either'); // another bucket's entry
+    await fs.mkdir(path.join(root, '.staging', 'other.0123456789abcdef')); // another bucket's staged tree, same token
     const r = await cli(home, ['bucket', 'get', 'b/a.txt']);
     assert.equal(r.stdout, 'mine', `${JSON.stringify(j)}: ${r.stderr}`);
     assert.equal((await cli(home, ['bucket', 'put', 'b/x.txt'], 'x')).code, 0, JSON.stringify(j)); // a writer recovers
@@ -813,6 +814,7 @@ test('recovery takes no path from the journal: crafted journals touch nothing ou
     assert.equal(await fs.readFile(path.join(root, 'other', 'o.txt'), 'utf8'), 'theirs', JSON.stringify(j));
     assert.equal(await fs.readFile(path.join(root, 'b', 'a.txt'), 'utf8'), 'mine', JSON.stringify(j));
     assert.ok(await fs.stat(path.join(root, '.swap', 'other.old')).then(() => true, () => false), `${JSON.stringify(j)}: another bucket's swap entry is untouched`);
+    assert.ok(await fs.stat(path.join(root, '.staging', 'other.0123456789abcdef')).then(() => true, () => false), `${JSON.stringify(j)}: another bucket's staged tree is untouched`);
     assert.equal(await fs.stat(path.join(root, '.swap', 'b.json')).then(() => true, () => false), false, `${JSON.stringify(j)}: the journal is consumed`);
   }
 });
@@ -846,11 +848,11 @@ test('every state of a swap on disk is recovered as the table says, and recoveri
     await fs.mkdir(path.join(root, '.staging'), { recursive: true });
     if (dir) await make(path.join(root, 'b'), 'D');
     if (old) await make(path.join(root, '.swap', 'b.old'), 'O');
-    if (staged) await make(path.join(root, '.staging', token), 'S');
+    if (staged) await make(path.join(root, '.staging', `b.${token}`), 'S');
     if (journal) await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify({ token }));
     const state = async (): Promise<string> => {
       const d = await fs.readFile(path.join(root, 'b', 'f.txt'), 'utf8').catch(() => '-');
-      const parts = [d, await fs.stat(path.join(root, '.swap', 'b.old')).then(() => 'old', () => '-'), await fs.stat(path.join(root, '.swap', 'b.json')).then(() => 'journal', () => '-'), await fs.stat(path.join(root, '.staging', token)).then(() => 'staged', () => '-')];
+      const parts = [d, await fs.stat(path.join(root, '.swap', 'b.old')).then(() => 'old', () => '-'), await fs.stat(path.join(root, '.swap', 'b.json')).then(() => 'journal', () => '-'), await fs.stat(path.join(root, '.staging', `b.${token}`)).then(() => 'staged', () => '-')];
       return parts.join(' ');
     };
     await b.recover('b');
@@ -1232,4 +1234,123 @@ test('a file that vanishes while the bucket is read is looked at again, and a fo
   stop();
   assert.ok(calls >= 3, `the failed reload was retried (${calls} calls)`);
   assert.equal(errors.length, 1);
+});
+
+// ---------------------------------------------------------------- round three: rm, sweep, flush, names, modes, public surface
+
+test('bucket rm cannot resurrect a bucket: whatever step of rm a crash stops at, create afterwards never brings the old tree back', async () => {
+  for (const point of ['rm-cleaned', 'rm-displaced', 'none'] as const) {
+    const home = await newHome();
+    const store = await Store.open(home);
+    const b = Buckets.open(store);
+    await b.create('b');
+    const root = path.join(home, 'buckets');
+    await put(home, 'b/f.txt', 'NEW');
+    // The "no journal, bucket, leftover old" row: a finished swap whose cleanup did not happen.
+    await fs.mkdir(path.join(root, '.swap', 'b.old'), { recursive: true });
+    await fs.writeFile(path.join(root, '.swap', 'b.old', 'f.txt'), 'OLD');
+    // Even a journal and a staged tree of the bucket go with it.
+    await fs.writeFile(path.join(root, '.swap', 'b.json'), JSON.stringify({ token: '0123456789abcdef' }));
+    await fs.mkdir(path.join(root, '.staging', 'b.0123456789abcdef'), { recursive: true });
+    bucketHooks.crash = (p) => {
+      if (p === point) throw new SwapCrash('crash');
+    };
+    try {
+      if (point === 'none') await b.remove('b');
+      else await assert.rejects(b.remove('b'), SwapCrash);
+    } finally {
+      delete bucketHooks.crash;
+    }
+    // Whatever runs next (a listing, a read, create) must not find the old tree.
+    await cli(home, ['bucket', 'ls']);
+    const created = await cli(home, ['bucket', 'create', 'b']);
+    const text = async (): Promise<string[]> => (await fs.readdir(path.join(root, 'b')).catch(() => [])).sort();
+    if (created.code === 0) assert.deepEqual(await text(), [], `${point}: a new bucket is empty`);
+    else {
+      assert.match(created.stderr, /already exists/, point);
+      assert.equal((await cli(home, ['bucket', 'get', 'b/f.txt'])).stdout, 'NEW', `${point}: the intact bucket, not the displaced one`);
+    }
+    for (const f of await fs.readdir(path.join(root, 'b')).catch(() => [])) assert.notEqual(await fs.readFile(path.join(root, 'b', f), 'utf8').catch(() => ''), 'OLD', point);
+  }
+});
+
+test('the sweep never takes another bucket\'s staged tree, even aged: create B recovers A first', async () => {
+  const home = await newHome();
+  const root = path.join(home, 'buckets');
+  await cli(home, ['bucket', 'create', 'seed']);
+  const token = '0123456789abcdef';
+  // Bucket a: "journal, no directory, no old, a staged tree" (roll forward), waiting to be recovered.
+  await fs.mkdir(path.join(root, '.swap'), { recursive: true });
+  await fs.writeFile(path.join(root, '.swap', 'a.json'), JSON.stringify({ token }));
+  await fs.mkdir(path.join(root, '.staging', `a.${token}`), { recursive: true });
+  await fs.writeFile(path.join(root, '.staging', `a.${token}`, 'f.txt'), 'STAGED');
+  // Another bucket's entry with the same token, and an unrelated old one.
+  await fs.mkdir(path.join(root, '.staging', `c.${token}`), { recursive: true });
+  await fs.mkdir(path.join(root, '.staging', 'zombie.ffffffffffffffff'), { recursive: true });
+  const old = new Date(Date.now() - 2 * 3_600_000);
+  for (const n of await fs.readdir(path.join(root, '.staging'))) await fs.utimes(path.join(root, '.staging', n), old, old);
+  assert.equal((await cli(home, ['bucket', 'create', 'bb'])).code, 0);
+  assert.equal((await cli(home, ['bucket', 'get', 'a/f.txt'])).stdout, 'STAGED', 'a rolled forward to its staged tree');
+  assert.equal(await fs.stat(path.join(root, '.staging', `c.${token}`)).then(() => true, () => false), false, 'no journal names c, so its aged staged tree is swept');
+  assert.equal(await fs.stat(path.join(root, '.staging', 'zombie.ffffffffffffffff')).then(() => true, () => false), false, 'an unowned aged staged tree is swept');
+  // A journaled bucket's staged tree is recovered first, and what a journal names is never swept.
+  await fs.mkdir(path.join(root, '.staging', `d.${token}`), { recursive: true });
+  await fs.writeFile(path.join(root, '.staging', `d.${token}`, 'f.txt'), 'D');
+  await fs.writeFile(path.join(root, '.swap', 'd.json'), JSON.stringify({ token }));
+  await fs.utimes(path.join(root, '.staging', `d.${token}`), old, old);
+  assert.equal((await cli(home, ['bucket', 'create', 'ee'])).code, 0);
+  assert.equal((await cli(home, ['bucket', 'get', 'd/f.txt'])).stdout, 'D');
+});
+
+test('a failed flush stops the swap before its first rename and leaves the bucket as it was', async () => {
+  for (const failing of ['staging', 'swap', 'file']) {
+    const home = await newHome();
+    const store = await Store.open(home);
+    const b = Buckets.open(store);
+    await b.create('b');
+    await put(home, 'b/a.txt', 'old');
+    await put(home, 'b/k.txt', 'keep');
+    const before = await diskState(home, 'b');
+    const { makeFile } = await import('../src/tree.js');
+    bucketHooks.flush = (p) => {
+      const hit = failing === 'staging' ? path.basename(p) === '.staging' : failing === 'swap' ? path.basename(p) === '.swap' : p.endsWith(`${path.sep}a.txt`) && p.includes('.staging');
+      if (hit) throw Object.assign(new Error('EIO: i/o error, fsync'), { code: 'EIO' });
+    };
+    try {
+      await assert.rejects(b.apply('b', { writes: [['/a.txt', makeFile(new TextEncoder().encode('new'), 'test')]], deleteOthers: false }, { overwrite: true, batch: true }), /EIO/, failing);
+    } finally {
+      delete bucketHooks.flush;
+    }
+    assert.deepEqual(await diskState(home, 'b'), before, `${failing}: the bucket is as it was`);
+    assert.deepEqual(await fs.readdir(path.join(home, 'buckets', '.swap')).catch(() => []), [], `${failing}: no journal, no displaced tree`);
+    assert.deepEqual((await fs.readdir(path.join(home, 'buckets', '.staging')).catch(() => [])).filter((n) => n.startsWith('b.')), [], `${failing}: no staged tree`);
+    // And with working flushes the same swap goes through.
+    await b.apply('b', { writes: [['/a.txt', makeFile(new TextEncoder().encode('new'), 'test')]], deleteOthers: false }, { overwrite: true, batch: true });
+    assert.equal((await cli(home, ['bucket', 'get', 'b/a.txt'])).stdout, 'new');
+  }
+});
+
+test('the journal is private (0600) and the staged tree is named for its bucket', { skip: process.platform === 'win32' }, async () => {
+  const home = await newHome();
+  await cli(home, ['bucket', 'create', 'b']);
+  await put(home, 'b/a.txt', 'old');
+  const src = await tmpDir();
+  await fs.writeFile(path.join(src, 'a.txt'), 'new');
+  await crashAt(home, 'swap-journal', src);
+  const j = path.join(home, 'buckets', '.swap', 'b.json');
+  assert.equal((await fs.stat(j)).mode & 0o777, 0o600);
+  const token = (JSON.parse(await fs.readFile(j, 'utf8')) as { token: string }).token;
+  assert.match(token, /^[a-f0-9]{32}$/);
+  assert.deepEqual(await fs.readdir(path.join(home, 'buckets', '.staging')), [`b.${token}`]);
+});
+
+test('the test seams are not part of the package: no entry point exports them, and the exports map names no bucket module', async () => {
+  const index = (await import('../src/index.js')) as Record<string, unknown>;
+  const handler = (await import('../src/site-handler.js')) as Record<string, unknown>;
+  for (const name of ['bucketHooks', 'SwapCrash', 'bucketStats', 'readRegular', 'BucketRace', 'Buckets', 'scanDirectory']) {
+    assert.ok(!(name in index), `index exports ${name}`);
+    assert.ok(!(name in handler), `site-handler exports ${name}`);
+  }
+  const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8')) as { exports: Record<string, unknown> };
+  assert.deepEqual(Object.keys(pkg.exports).sort(), ['.', './site-handler']);
 });

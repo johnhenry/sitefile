@@ -962,6 +962,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "sitefile",
  "ureq",
  "wasmtime",
  "webpki-roots 0.26.11",
