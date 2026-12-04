@@ -64,6 +64,8 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
 export interface ComposeService {
   readonly name: string;
+  /** The directory its relative paths are resolved against: the file's, or an included file's project directory. */
+  readonly dir: string;
   /** The service as written. */
   readonly raw: Readonly<Record<string, unknown>>;
   /** `image` as written. */
@@ -105,6 +107,8 @@ export interface ComposeBuild {
 /** What a site service asks for. */
 export interface ComposeSite {
   readonly name: string;
+  /** The directory `folder` and `build.context` are relative to. */
+  readonly dir: string;
   readonly image: string | undefined;
   readonly build: ComposeBuild | undefined;
   /** The folder (or archive file) under `volumes`, as written, relative to the file. */
@@ -156,8 +160,11 @@ function namesOf(raw: unknown): string[] | undefined {
   return raw as string[];
 }
 
-/** Check the shape of a parsed Compose file. */
-export function parseComposeDefinition(value: unknown, label: string, dir: string): ComposeFile {
+/**
+ * Check the shape of a parsed Compose file. `dirs` gives the directory of the services that came from an
+ * included file (`src/compose-include.ts`).
+ */
+export function parseComposeDefinition(value: unknown, label: string, dir: string, dirs?: ReadonlyMap<string, string>): ComposeFile {
   if (!isMapping(value)) fail(label, 'a Compose file must be a mapping with a services key');
   const raw = value['services'];
   if (!isMapping(raw) || Object.keys(raw).length === 0) fail(label, 'services must be a non-empty mapping of name: service');
@@ -179,7 +186,7 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
     const d = s['depends_on'];
     const dependsOn = isMapping(d) ? Object.keys(d) : namesOf(d);
     if (!dependsOn) fail(label, `${where}: depends_on must be a list of service names or a mapping of them`);
-    services.push({ name, raw: s, image: typeof image === 'string' ? image : undefined, site: site === undefined ? undefined : site === 'true', labels, profiles, dependsOn });
+    services.push({ name, dir: dirs?.get(name) ?? dir, raw: s, image: typeof image === 'string' ? image : undefined, site: site === undefined ? undefined : site === 'true', labels, profiles, dependsOn });
   }
   for (const s of services) {
     for (const d of s.dependsOn) {
@@ -190,6 +197,16 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
   if (cycle) fail(label, `depends_on forms a cycle: ${cycle.join(' -> ')}`);
   const ignored = Object.keys(value).filter((k) => !TOP_KEYS.includes(k) && !k.startsWith('x-'));
   return { label, dir, services, ignored, unset: [], composeProfiles: undefined };
+}
+
+/**
+ * A Compose file read for the names of its services only, with nothing checked (`down`): a file that `up`
+ * would refuse, or whose included files are gone, can still be used to stop what it started.
+ */
+export function composeNamesOnly(value: unknown, label: string, dir: string): ComposeFile {
+  const raw = isMapping(value) ? value['services'] : undefined;
+  const services = Object.keys(isMapping(raw) ? raw : {}).map((name): ComposeService => ({ name, dir, raw: {}, image: undefined, site: undefined, labels: new Map(), profiles: [], dependsOn: [] }));
+  return { label, dir, services, ignored: [], unset: [], composeProfiles: undefined };
 }
 
 /** The first dependency cycle, as `a, b, a`, searching services in file order and dependencies as written. */
@@ -423,7 +440,7 @@ export function composeSite(file: ComposeFile, s: ComposeService): ComposeSite {
 
   const build = buildOf(label, where, s.raw['build'], ignored);
   if (folder === undefined && build === undefined && s.image === undefined) fail(label, `${where}: nothing to serve: give it an image, a build or a folder under volumes`);
-  return { name: s.name, image: s.image, build, folder, publish, spa, isolate, reload, ignored };
+  return { name: s.name, dir: s.dir, image: s.image, build, folder, publish, spa, isolate, reload, ignored };
 }
 
 /**

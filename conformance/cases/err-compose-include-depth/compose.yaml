@@ -1,0 +1,4 @@
+include: [./d/d0.yaml]
+services:
+  s:
+    volumes: ["./site:/site:ro"]

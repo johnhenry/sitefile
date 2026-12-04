@@ -1,0 +1,4 @@
+include: [./d2.yaml]
+services:
+  d1:
+    image: a:1

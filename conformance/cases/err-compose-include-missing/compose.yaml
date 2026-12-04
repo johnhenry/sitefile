@@ -1,0 +1,4 @@
+include: [./parts/nope.yaml]
+services:
+  s:
+    volumes: ["./site:/site:ro"]

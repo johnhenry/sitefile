@@ -1,0 +1,4 @@
+include: [./d12.yaml]
+services:
+  d11:
+    image: a:1
