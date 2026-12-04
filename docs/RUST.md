@@ -24,6 +24,7 @@ are maintained: same language, same CLI, same output.
   - the language server;
   - the wasm module disk cache;
   - the embedding hooks of the crate ([Embedding the crate](#embedding-the-crate));
+  - the BuildKit frontend ([Tooling exception: the BuildKit frontend](#tooling-exception-the-buildkit-frontend));
   - other features that only make sense for a long-running or installed
     binary.
 
@@ -178,6 +179,19 @@ for connect-time SSRF checks), wasmtime (WebAssembly plugins), icu_normalizer
 (NFC for paths, see "Unicode paths"). JavaScript
 plugins run in the same Node `--permission` sandbox as the TypeScript version,
 with the same runner, so `node` must be on PATH for them.
+
+## Tooling exception: the BuildKit frontend
+
+`frontend/` (documented in [DOCKER.md](DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend))
+is a container image that lets `docker build` build a recipe. It is packaging around the Rust binary, not a third
+implementation: it never reads a recipe. A small Go program (`frontend/main.go`) speaks BuildKit's gateway protocol
+and runs the unmodified `sitefile` binary for the plan and for the build, so the language and the output bytes are
+the binary's, which conformance checks against the TypeScript reference. Go is used because BuildKit's client
+library is Go; it is confined to that directory, is built only inside `frontend/Dockerfile`, and is not part of the
+npm package, the crate or the release binaries. The one thing it needed from the CLI, `exportAs` in
+`validate --json`, is in both implementations with conformance cases (`validate-export-as`,
+`validate-export-as-key`). Its tests are `frontend/main_test.go` (run by the image build) and
+`test/frontend.test.ts`.
 
 ## Wasm module cache
 

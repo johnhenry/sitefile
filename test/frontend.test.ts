@@ -189,6 +189,21 @@ test('engine: docker build of examples/hello through the BuildKit frontend gives
   assert.equal(b2.code, 0, b2.stderr);
   assert.equal((await readLayout(again)).images[0]!.manifestDigest, got.manifestDigest);
 
+  // SOURCE_DATE_EPOCH is the time of the files and of the image, as in the CLI.
+  const epoch = '1700000000';
+  const cliDated = path.join(out, 'cli-dated');
+  const c2 = await runCli(home, ['build', hello, '--format', 'oci', '-o', cliDated, '--no-lockfile', '--platform', 'linux/amd64'], repoRoot, { SOURCE_DATE_EPOCH: epoch });
+  assert.equal(c2.code, 0, c2.stderr);
+  const wantDated = (await readLayout(cliDated)).images[0]!;
+  const dated = path.join(out, 'dated');
+  const b4 = await build(path.join(hello, 'Sitefile'), hello, ['--platform', 'linux/amd64', '--build-arg', 'SITEFILE_FRONTEND_NAME=hello', '--build-arg', `SOURCE_DATE_EPOCH=${epoch}`, '--output', `type=oci,dest=${dated},tar=false`]);
+  assert.equal(b4.code, 0, b4.stderr);
+  const gotDated = (await readLayout(dated)).images[0]!;
+  assert.equal(gotDated.config.created, '2023-11-14T22:13:20Z');
+  assert.ok(gotDated.layers[0]!.entries.every((e) => e.mtime === Number(epoch)));
+  assert.deepEqual(gotDated.layers[0]!.entries, wantDated.layers[0]!.entries);
+  assert.deepEqual({ ...gotDated.config, rootfs: undefined }, { ...wantDated.config, rootfs: undefined });
+
   // Two platforms: one index, the site layer shared.
   const multi = path.join(out, 'multi');
   const b3 = await build(path.join(hello, 'Sitefile'), hello, ['--platform', 'linux/amd64,linux/arm64', '--output', `type=oci,dest=${multi},tar=false`]);
@@ -213,6 +228,31 @@ test('engine: SITEFILE_FRONTEND_OUTPUT=export gives the bytes the CLI writes (th
   assert.equal(b.code, 0, b.stderr);
   assert.deepEqual(await fs.readdir(dest), ['site.oci.tar']);
   assert.ok((await fs.readFile(path.join(dest, 'site.oci.tar'))).equals(await fs.readFile(cli)), 'the OCI archive is byte for byte the CLI\'s');
+
+  // --platform and --label are the CLI's.
+  const cli2 = path.join(out, 'cli2.oci.tar');
+  const flags = ['--platform', 'linux/arm64', '--label', 'org.example.team=web'];
+  assert.equal((await runCli(home, ['build', hello, '--format', 'oci', '-o', cli2, '--no-lockfile', ...flags])).code, 0);
+  const dest2 = path.join(out, 'export2');
+  const b2 = await build(path.join(hello, 'Sitefile'), hello, [
+    ...flags, '--build-arg', 'SITEFILE_FRONTEND_OUTPUT=export', '--build-arg', 'SITEFILE_FRONTEND_FORMAT=oci', '--build-arg', 'SITEFILE_FRONTEND_NAME=hello',
+    '--output', `type=local,dest=${dest2}`,
+  ]);
+  assert.equal(b2.code, 0, b2.stderr);
+  assert.ok((await fs.readFile(path.join(dest2, 'site.oci.tar'))).equals(await fs.readFile(cli2)));
+  assert.ok(!(await fs.readFile(cli2)).equals(await fs.readFile(cli)));
+
+  // --target is --target.
+  const multistage = path.join(repoRoot, 'examples', 'multistage');
+  const stage = path.join(out, 'stage');
+  const t = await build(path.join(multistage, 'Sitefile'), multistage, ['--target', 'assets', '--build-arg', 'SITEFILE_FRONTEND_OUTPUT=export', '--output', `type=local,dest=${stage}`]);
+  assert.equal(t.code, 0, t.stderr);
+  assert.deepEqual(await fs.readdir(stage), ['static']);
+
+  // A remote context is refused by name.
+  const remote = await build(path.join(hello, 'Sitefile'), 'https://example.com/site.git', []);
+  assert.notEqual(remote.code, 0);
+  assert.match(remote.stderr, /the sitefile frontend builds a local directory; a remote context \(https:\/\/example\.com\/site\.git\) is not supported/);
 
   // The recipe's own format when none is named: a directory export is the output directory itself.
   const dir = path.join(out, 'dir');
