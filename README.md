@@ -430,7 +430,9 @@ docker build -f Stockerfile -t mysite .
 ```
 
 The image BuildKit writes holds the same files as the CLI's but not the same layer bytes or image ID; the
-frontend's export mode gives the CLI's bytes. See [docs/DOCKER.md](docs/DOCKER.md).
+frontend's export mode gives the CLI's bytes. Pulling the frontend without a login needs its `ghcr.io` package to
+be public; until it is, build the frontend image from a checkout. See
+[docs/DOCKER.md](docs/DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend).
 
 ## Export formats
 

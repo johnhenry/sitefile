@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- Docs: an audit of the documentation against the code (PR #PRNUM). No behaviour changes. Corrected: docs/CLI.md
+  had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
+  the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said
+  there was no Windows build and named Node 22; `up --help` (and two error messages, johnhenry/sitefile#367)
+  named a command `sitefile rm` that does not exist; `serve --help` listed `--spa` twice, once with an outdated
+  description; the usage line of `down` left out `--env-file`. Added: README sections for Compose files, the
+  site handler and Docker, and the list of what `src/index.ts` exports; in docs/CLI.md the decisions about
+  Compose files that were only in pull requests, that `createSiteHandler`'s `isolate` is not a boolean
+  (johnhenry/sitefile#366) and what a file's `digest` must be; in docs/DOCKER.md that the frontend image exists
+  from 0.0.10 on and needs its `ghcr.io` package to be public; in docs/RUST.md the `--env-file` difference for
+  `down`, the bucket and Compose modules, and the Compose cases and fixtures. docs/MILESTONES.md and
+  docs/TASKS.md say where things stand.
+
 ## 0.0.10 (2026-12-04)
 
 - **A BuildKit frontend: `docker build` builds a recipe with only Docker installed** (part of

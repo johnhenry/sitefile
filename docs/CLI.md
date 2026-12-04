@@ -2128,7 +2128,8 @@ Left for a container engine: db (image postgres:16)
 ```
 
 To try it: `docs:1` has to be in the local store first (`sitefile build ./docs -t docs:1`, with a recipe in
-`./docs`), `./app` holds a recipe and `./notes` is a folder of files. `sitefile ps -f compose.yaml` shows what
+`./docs`; without the image, `docs` has no label and is left for a container engine like `db`), `./app` holds a
+recipe and `./notes` is a folder of files. `sitefile ps -f compose.yaml` shows what
 `up` would do without starting anything, and `sitefile down -f compose.yaml` stops the three servers.
 `docker compose -f compose.yaml config` accepts the same file.
 
