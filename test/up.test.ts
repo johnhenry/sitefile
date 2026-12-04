@@ -185,6 +185,64 @@ test('up refuses a name it did not start, and starts nothing when an entry is ba
   assert.equal(r.code, 2);
 });
 
+test('up, down, ps: a file that cannot be read is named by its kind, and "exists but cannot be read" is not "not found" (johnhenry/sitefile#368)', async (t) => {
+  const h = await home();
+  const run = async (args: string[], cwd: string): Promise<[number, string]> => {
+    const r = await runCli(h, args, cwd);
+    assert.equal(r.stdout, '', args.join(' '));
+    return [r.code, r.stderr];
+  };
+  const compose = 'services:\n  web:\n    image: nginx\n    volumes: ["./docs:/usr/share/nginx/html:ro"]\n';
+  const empty = await tmpDir('sitefile-up-');
+  // Not found: the kind comes from the name, since there is no content to say.
+  for (const cmd of ['up', 'ps', 'down']) {
+    assert.deepEqual(await run([cmd, '-f', 'compose.yaml'], empty), [1, "error[E_NOT_FOUND]: cannot read Compose file 'compose.yaml'\n"], cmd);
+    assert.deepEqual(await run([cmd, '-f', 'docker-compose.override.yml'], empty), [1, "error[E_NOT_FOUND]: cannot read Compose file 'docker-compose.override.yml'\n"], cmd);
+    assert.deepEqual(await run([cmd, '-f', 'sitefile.servers.yaml'], empty), [1, "error[E_NOT_FOUND]: cannot read servers file 'sitefile.servers.yaml'\n"], cmd);
+    assert.deepEqual(await run([cmd, '-f', 'prod.yaml'], empty), [1, "error[E_NOT_FOUND]: cannot read servers or Compose file 'prod.yaml'\n"], cmd);
+  }
+  assert.deepEqual(await run(['up', '-f', 'compose.toml'], empty), [2, "error: Compose file 'compose.toml': unknown format (use a .yaml, .yml or .json file)\nRun 'sitefile --help' for usage.\n"]);
+
+  // A directory of that name: it exists, so it is not "no servers file", with and without -f.
+  const dirs = await tmpDir('sitefile-up-');
+  await fs.mkdir(path.join(dirs, 'compose.yaml'));
+  for (const cmd of ['up', 'ps', 'down']) {
+    for (const args of [[cmd], [cmd, '-f', 'compose.yaml']]) {
+      assert.deepEqual(await run(args, dirs), [1, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': it is a directory, not a file\n"], args.join(' '));
+    }
+  }
+  // An earlier name that cannot be read is the error: a later name is never used in its place.
+  await fs.mkdir(path.join(dirs, 'sitefile.servers.yaml'));
+  await fs.rmdir(path.join(dirs, 'compose.yaml'));
+  await fs.writeFile(path.join(dirs, 'compose.yaml'), compose);
+  assert.deepEqual(await run(['ps'], dirs), [1, "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': it is a directory, not a file\n"]);
+  // An included file that is a directory.
+  const inc = await project('');
+  await fs.rm(path.join(inc, 'sitefile.servers.yaml'));
+  await fs.writeFile(path.join(inc, 'compose.yaml'), `include:\n  - part.yaml\n${compose}`);
+  await fs.mkdir(path.join(inc, 'part.yaml'));
+  assert.deepEqual(await run(['ps'], inc), [1, "error[E_UNSUPPORTED_FILE]: compose.yaml: include 'part.yaml' cannot be read: it is a directory, not a file\n"]);
+  await fs.rmdir(path.join(inc, 'part.yaml'));
+  assert.deepEqual(await run(['ps'], inc), [1, "error[E_NOT_FOUND]: compose.yaml: include 'part.yaml' cannot be read\n"]);
+
+  // No permission: modes keep nobody out on Windows, and nothing keeps root out.
+  if (process.platform === 'win32' || process.getuid?.() === 0) return t.diagnostic('file modes do not apply here: the permission cases ran in conformance only');
+  const denied = await project('servers:\n  docs:\n    source: ./docs\n');
+  await fs.chmod(path.join(denied, 'sitefile.servers.yaml'), 0o000);
+  await fs.writeFile(path.join(denied, 'compose.yaml'), compose, { mode: 0o000 });
+  await fs.writeFile(path.join(denied, 'part.yaml'), 'services: {}\n', { mode: 0o000 });
+  await fs.writeFile(path.join(denied, 'with-include.yaml'), `include:\n  - part.yaml\n${compose}`);
+  for (const cmd of ['up', 'ps', 'down']) {
+    assert.deepEqual(await run([cmd], denied), [1, "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': permission denied\n"], cmd);
+    assert.deepEqual(await run([cmd, '-f', 'compose.yaml'], denied), [1, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': permission denied\n"], cmd);
+  }
+  assert.deepEqual(await run(['ps', '-f', 'with-include.yaml'], denied), [1, "error[E_UNSUPPORTED_FILE]: with-include.yaml: include 'part.yaml' cannot be read: permission denied\n"]);
+  // The bare command with only an unreadable compose.yaml: the issue's "reported as not found at all".
+  await fs.rm(path.join(denied, 'sitefile.servers.yaml'));
+  assert.deepEqual(await run(['up'], denied), [1, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': permission denied\n"]);
+  assert.deepEqual(JSON.parse((await runCli(h, ['servers', '-a', '--json'])).stdout), []);
+});
+
 test('-f: sources are relative to the file; JSON files; images and archive files by name', async () => {
   const h = await home();
   const dir = await project('');

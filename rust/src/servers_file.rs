@@ -15,7 +15,7 @@ use crate::compose_file::{
     compose_names_only, is_compose_definition, parse_compose_definition_in, ComposeFile,
     COMPOSE_FILES,
 };
-use crate::compose_include::{load_compose_document, IncludeOptions};
+use crate::compose_include::{load_compose_document, read_failure, IncludeOptions};
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::values::js_string_of;
 use crate::yaml::parse_yaml;
@@ -66,15 +66,38 @@ fn is_name(n: &str) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
+/// What to call a file that could not be read (johnhenry/sitefile#368). Which of the two it is comes
+/// from its content, which there is none of, so the name decides: `sitefile.servers.*` is a servers
+/// file, `compose.*` and `docker-compose.*` are a Compose file, and any other name could be either.
+pub fn project_file_kind(file: &str) -> &'static str {
+    let base = Path::new(file)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if base.starts_with("sitefile.servers.") {
+        "servers file"
+    } else if base.starts_with("compose.") || base.starts_with("docker-compose.") {
+        "Compose file"
+    } else {
+        "servers or Compose file"
+    }
+}
+
 /// `file` when given, else the first of [`SERVERS_FILES`] in the current directory, else the first
 /// of the Compose file names (`compose.yaml`, `compose.yml`, `docker-compose.yaml`,
-/// `docker-compose.yml`; issue #344).
+/// `docker-compose.yml`; issue #344). A name that exists is the file even when it cannot be read (no
+/// permission, a directory): reading it says so, and a later name is never used in its place.
 pub fn find_servers_file(file: Option<&str>) -> Result<String> {
+    use std::io::ErrorKind;
     if let Some(f) = file {
         return Ok(f.to_string());
     }
     for name in SERVERS_FILES.iter().chain(COMPOSE_FILES.iter()) {
-        if std::fs::read(name).is_ok() {
+        let there = match std::fs::symlink_metadata(name) {
+            Ok(_) => true,
+            Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+        };
+        if there {
             return Ok(name.to_string());
         }
     }
@@ -168,8 +191,12 @@ pub fn parse_servers_definition(value: &Value, label: &str, dir: &Path) -> Resul
     })
 }
 
-/// Read a servers file or a Compose file (.yaml, .yml or .json) as data.
+/// Read a servers file or a Compose file (.yaml, .yml or .json) as data. A file that cannot be read is
+/// named by what its name says it is ([`project_file_kind`]): `E_NOT_FOUND` when it does not exist,
+/// `E_UNSUPPORTED_FILE` with the reason when it does (a directory, no permission). Bytes that are not
+/// UTF-8 are read as U+FFFD, as the TypeScript reader does.
 pub fn read_definition(file: &str) -> Result<Value> {
+    let kind = project_file_kind(file);
     let base = Path::new(file)
         .file_name()
         .map(|s| s.to_string_lossy().to_lowercase())
@@ -178,12 +205,17 @@ pub fn read_definition(file: &str) -> Result<Value> {
     if !json && !base.ends_with(".yaml") && !base.ends_with(".yml") {
         return Err(SitefileError::plain(
             E_USAGE,
-            format!("servers file '{file}': unknown format (use a .yaml, .yml or .json file)"),
+            format!("{kind} '{file}': unknown format (use a .yaml, .yml or .json file)"),
         ));
     }
-    let text = std::fs::read_to_string(file).map_err(|_| {
-        SitefileError::plain(E_NOT_FOUND, format!("cannot read servers file '{file}'"))
+    let bytes = std::fs::read(file).map_err(|_| match read_failure(Path::new(file)) {
+        None => SitefileError::plain(E_NOT_FOUND, format!("cannot read {kind} '{file}'")),
+        Some(why) => SitefileError::plain(
+            E_UNSUPPORTED_FILE,
+            format!("cannot read {kind} '{file}': {why}"),
+        ),
     })?;
+    let text = String::from_utf8_lossy(&bytes);
     if json {
         serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(&text))
             .map_err(|e| SitefileError::plain(E_DATA, format!("{file} is not valid JSON: {e}")))

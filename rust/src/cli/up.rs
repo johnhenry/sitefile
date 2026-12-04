@@ -112,9 +112,13 @@ fn open(v: &Parsed, interpolate: bool) -> Result<(ProjectFile, String)> {
             }
         }
     }
+    let kind = match &file {
+        ProjectFile::Servers(_) => "servers",
+        ProjectFile::Compose(_) => "Compose",
+    };
     let real = crate::platform::canonicalize(&name)
         .map_err(|_| {
-            SitefileError::plain(E_NOT_FOUND, format!("cannot read servers file '{name}'"))
+            SitefileError::plain(E_NOT_FOUND, format!("cannot read {kind} file '{name}'"))
         })?
         .display()
         .to_string();

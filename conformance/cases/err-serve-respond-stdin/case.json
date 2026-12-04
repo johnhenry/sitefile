@@ -1,11 +1,54 @@
 {
+  "continue": true,
   "steps": [
-    ["serve", "--respond-stdin", "-d", "${CTX}/site"],
-    ["serve", "--respond-stdin", "--watch", "${CTX}/site"],
-    ["serve", "--respond-stdin", "-p", "127.0.0.1:47199", "${CTX}/site"],
-    ["serve", "--respond-stdin", "--tls-cert", "x.pem", "--tls-key", "x.key", "${CTX}/site"],
-    ["serve", "--respond-stdin", "--tls-key", "x.key", "${CTX}/site"],
-    ["serve", "--respond-stdin", "--auth", "u:p", "${CTX}/site"],
-    ["serve", "--respond-stdin", "--auth-file", "users.htpasswd", "${CTX}/site"]
+    [
+      "serve",
+      "--respond-stdin",
+      "-d",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--watch",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "-p",
+      "127.0.0.1:47199",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--tls-cert",
+      "x.pem",
+      "--tls-key",
+      "x.key",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--tls-key",
+      "x.key",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--auth",
+      "u:p",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--auth-file",
+      "users.htpasswd",
+      "${CTX}/site"
+    ]
   ]
 }

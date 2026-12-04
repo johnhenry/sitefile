@@ -2044,6 +2044,15 @@ and when there is none, the first of `compose.yaml`, `compose.yml`, `docker-comp
 `docker-compose.yml` ([a Compose file](#a-compose-file)). Which of the two a file is comes from its content
 (a `services` key and no `servers` key is a Compose file), not from its name.
 
+A file that cannot be read has no content to say which it is, so the message goes by the name:
+`sitefile.servers.*` is a servers file, `compose.*` and `docker-compose.*` are a Compose file, and any other name is
+"servers or Compose file". A file that does not exist is `error[E_NOT_FOUND]: cannot read Compose file
+'compose.yaml'`. One that exists and cannot be read is `E_UNSUPPORTED_FILE` with the reason: `cannot read Compose
+file 'compose.yaml': permission denied`, or `: it is a directory, not a file`. That holds for `up`, `ps` and `down`,
+with and without `-f`: without `-f`, a name that exists is the file even when it cannot be read, and a later name is
+never used in its place (`no servers file: … not found` means that none of the names exists). An included or extended
+file follows the same rule (`compose.yaml: include 'part.yaml' cannot be read: permission denied`).
+
 ```yaml
 servers:
   docs:                       # the server's name (as serve -d --name)

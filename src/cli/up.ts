@@ -78,7 +78,10 @@ async function open(v: Record<string, unknown>, interpolate = true): Promise<{ f
   if (file.kind === 'servers' && envFiles.length > 0) usage(`--env-file needs a Compose file; '${file.file.label}' is a servers file`);
   // One line for each variable that is not set and has no default, before anything is made of the values.
   if (file.kind === 'compose') for (const unset of file.file.unset) warn(`${file.file.label}: the variable ${unset} is not set: an empty string is used`);
-  return { file, project: await fs.realpath(name) };
+  const project = await fs.realpath(name).catch((e: unknown) => {
+    throw new SitefileError('E_NOT_FOUND', `cannot read ${file.kind === 'compose' ? 'Compose' : 'servers'} file '${name}'`, undefined, { cause: e });
+  });
+  return { file, project };
 }
 
 /**

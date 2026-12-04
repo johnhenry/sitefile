@@ -1,0 +1,23 @@
+{
+  "continue": true,
+  "steps": [
+    { "args": ["up"], "cwd": "${CTX}/bare" },
+    { "args": ["ps"], "cwd": "${CTX}/bare" },
+    { "args": ["down"], "cwd": "${CTX}/bare" },
+    ["up", "-f", "${CTX}/bare/compose.yaml"],
+    ["ps", "-f", "${CTX}/bare/compose.yaml"],
+    ["down", "-f", "${CTX}/bare/compose.yaml"],
+    { "args": ["ps"], "cwd": "${CTX}/named" },
+    ["ps", "-f", "${CTX}/inc/compose.yaml"]
+  ],
+  "expectError": [
+    [0, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': it is a directory, not a file"],
+    [1, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': it is a directory, not a file"],
+    [2, "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': it is a directory, not a file"],
+    [3, "error[E_UNSUPPORTED_FILE]: cannot read Compose file '${TMP}/ctx/bare/compose.yaml': it is a directory, not a file"],
+    [4, "error[E_UNSUPPORTED_FILE]: cannot read Compose file '${TMP}/ctx/bare/compose.yaml': it is a directory, not a file"],
+    [5, "error[E_UNSUPPORTED_FILE]: cannot read Compose file '${TMP}/ctx/bare/compose.yaml': it is a directory, not a file"],
+    [6, "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': it is a directory, not a file"],
+    [7, "error[E_UNSUPPORTED_FILE]: ${TMP}/ctx/inc/compose.yaml: include 'part.yaml' cannot be read: it is a directory, not a file"]
+  ]
+}

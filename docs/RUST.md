@@ -341,7 +341,8 @@ paths").
   with `include_str!`.
   Bucket cases (`ok-bucket`, `err-bucket-*`; docs/CLI.md, "Buckets") are step cases (`steps` without `network`, run by
   `conformance/network.mjs`): each step may feed the command's stdin (`stdin`), `scrub` rewrites what legitimately
-  differs (a `Last-Modified` time), `expect` pins a step's exact stdout and `expectError` its exact error line (for a
+  differs (a `Last-Modified` time), a step's `cwd` is the directory it runs in, `continue` runs the steps after one that
+  failed, `chmod` gives files of the context copy a mode Git does not keep, `expect` pins a step's exact stdout and `expectError` its exact error line (for a
   message that names a command or a kind of file, which both implementations could get wrong in the same way). `ok-bucket` fills a bucket, snapshots it,
   restores it, answers requests from the bucket and from a prefix of it with the site handler alone
   (`serve bucket:… --respond-stdin`, headers sorted), and requires that `build` of a recipe that copies the same files

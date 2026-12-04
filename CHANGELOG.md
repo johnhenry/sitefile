@@ -22,6 +22,21 @@
   documentation names was run with `--help` in both; the one more that does not exist, `sitefile login` in
   docs/LANGUAGE.md, now names `$SITEFILE_REGISTRY_AUTH` and `docker login`. Conformance step cases can pin an
   error line (`expectError`), since a message both implementations get wrong in the same way compares equal.
+- **`up`, `down`, `ps`: the message names the kind of file, and an unreadable file is not "not found"**
+  (johnhenry/sitefile#368, PR #372). `sitefile up -f compose.yaml` on a file that is not there said `cannot read servers
+  file 'compose.yaml'`; the kind now comes from the name, since a file that cannot be read has no content to say:
+  `cannot read Compose file 'compose.yaml'` (`compose.*`, `docker-compose.*`), `cannot read servers file
+  'sitefile.servers.yaml'` (unchanged), and `cannot read servers or Compose file 'prod.yaml'` for any other name;
+  the `unknown format` usage error names the kind the same way. A file that exists and cannot be read was
+  `E_NOT_FOUND` too, and without `-f` an unreadable `compose.yaml` was skipped, so `up` said `no servers file: …
+  not found`. It is now `E_UNSUPPORTED_FILE` with the reason, with and without `-f`: `cannot read Compose file
+  'compose.yaml': permission denied`, or `: it is a directory, not a file`. Without `-f` a name that exists is the
+  file, and a later name is never used in its place. An `include` or `extends` file that exists and cannot be
+  read is `E_UNSUPPORTED_FILE` as well (`compose.yaml: include 'part.yaml' cannot be read: permission denied`).
+  Both implementations; the Rust reader also takes bytes that are not UTF-8 as U+FFFD, as the TypeScript one
+  does, instead of failing. Conformance step cases gained `cwd`, `continue` and `chmod` for these
+  (`err-project-file-missing`, `-directory`, `-denied`); `err-serve-respond-stdin` now runs all seven of its steps
+  (only the first ran: a case stopped at its first failing step).
 - Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said

@@ -1,10 +1,18 @@
 // Network conformance cases: case directories whose case.json has "network": true.
 //
 // case.json fields for a network case:
-//   steps    list of CLI invocations, each an argv array or { args, env, stdin }
-//            (`stdin` is the text fed to the command's standard input). Every
-//            implementation runs them in order and stops at the first failure.
+//   steps    list of CLI invocations, each an argv array or { args, env, stdin, cwd }
+//            (`stdin` is the text fed to the command's standard input; `cwd` is the
+//            directory the command runs in, for what a command finds in the current
+//            directory: default the repository root). Every implementation runs them in
+//            order and stops at the first failure, unless `continue` is set.
 //            Step exit codes and `error[CODE]: …` lines must match.
+//   continue true: a failed step does not end the case, so one case can hold several refusals
+//            (`outputs` are still compared only when every step succeeded)
+//   chmod    { "path in the context": "000", … }: modes given to files of each implementation's
+//            context copy before the steps (Git keeps no such mode), for files that exist and
+//            cannot be read. Such a case is skipped where modes do not keep a file from being
+//            read (Windows, or running as root).
 //   expect   [[step index, text], …]: that step's stdout must be exactly this text in both
 //            implementations (needs "stdout": true)
 //   expectError  [[step index, text], …]: that step's `error…` line (scrubbed) must be exactly this text in
@@ -82,12 +90,17 @@ const readOrNull = (p) => fs.readFile(p, 'utf8').catch((e) => (e.code === 'ENOEN
  */
 export async function runNetworkCase(c, ctx) {
   const r = {};
+  if (c.chmod && (process.platform === 'win32' || process.getuid?.() === 0)) {
+    const none = { code: 0, error: '', ms: 0, steps: [] };
+    return { name: c.name, compare: 'network', pass: true, ts: none, rust: none, detail: ['skipped: file modes do not keep a file from being read here'] };
+  }
   const codeOf = (line) => /^error\[([A-Z_]+)\]/.exec(line)?.[1] ?? line;
   for (const [impl, cmd] of ctx.impls) {
     const base = path.join(ctx.tmp, impl, c.name.replace(/[/:]/g, '_'));
     const vars = { ...ctx.servers.vars, CTX: path.join(base, 'ctx'), OUT: path.join(base, 'out'), TMP: base, IMPL: impl };
     await fs.mkdir(vars.OUT, { recursive: true });
     await copyContext(c.context, vars.CTX, vars);
+    for (const [rel, mode] of Object.entries(c.chmod ?? {})) await fs.chmod(path.join(vars.CTX, rel), parseInt(mode, 8));
     const env = {
       ...ctx.servers.env,
       SITEFILE_HOME: path.join(base, 'home'),
@@ -100,10 +113,10 @@ export async function runNetworkCase(c, ctx) {
     let ms = 0;
     let spawnError;
     for (const step of c.steps ?? []) {
-      const { args, env: stepEnv = {}, stdin } = Array.isArray(step) ? { args: step } : step;
+      const { args, env: stepEnv = {}, stdin, cwd } = Array.isArray(step) ? { args: step } : step;
       const argv = args.map((a) => substitute(a, vars));
       const e = { ...env, ...Object.fromEntries(Object.entries(stepEnv).map(([k, v]) => [k, substitute(v, vars)])) };
-      const res = await ctx.run(cmd, argv, e, undefined, stdin === undefined ? undefined : substitute(stdin, vars));
+      const res = await ctx.run(cmd, argv, e, cwd === undefined ? undefined : substitute(cwd, vars), stdin === undefined ? undefined : substitute(stdin, vars));
       ms += res.ms;
       spawnError ??= res.spawnError;
       // Paths to this implementation's scratch directory (absolute, or relative to
@@ -121,7 +134,7 @@ export async function runNetworkCase(c, ctx) {
       const line = scrub(ctx.errorLine(res.stderr));
       const said = c.stderr ? scrub(res.stderr.split('\n').filter((l) => l.startsWith('warning') || l.startsWith('note')).join('\n')) : undefined;
       steps.push({ command: argv[0], code: res.code, error: c.errors === 'code' ? codeOf(line) : line, ...(c.stdout ? { stdout: scrub(res.stdout) } : {}), ...(c.stderr ? { stderr: said } : {}) });
-      if (res.code !== 0) break;
+      if (res.code !== 0 && !c.continue) break;
     }
     const last = steps[steps.length - 1] ?? { code: 0, error: '' };
     const out = { code: last.code, error: last.error, ms, spawnError, steps };

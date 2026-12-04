@@ -1213,3 +1213,142 @@ fn serve_respond_stdin_takes_a_json_array_of_request_objects_and_nothing_else() 
         );
     }
 }
+
+/// johnhenry/sitefile#368: `up`, `down` and `ps` name the kind of file they could not read (a Compose
+/// file is not a "servers file"), and a file that exists but cannot be read (a directory, no
+/// permission) is `E_UNSUPPORTED_FILE` with the reason, not "not found", with and without `-f`.
+#[test]
+fn up_down_ps_name_the_file_they_cannot_read_and_why() {
+    let work = Tmp::new();
+    let run = |dir: &Path, args: &[&str]| -> (i32, String) {
+        let o = Command::new(BIN)
+            .args(args)
+            .current_dir(dir)
+            .env("SITEFILE_HOME", work.path().join(".home"))
+            .output()
+            .expect("run sitefile");
+        assert_eq!(String::from_utf8_lossy(&o.stdout), "", "{args:?}");
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stderr).into(),
+        )
+    };
+    let compose =
+        "services:\n  web:\n    image: nginx\n    volumes: [\"./docs:/usr/share/nginx/html:ro\"]\n";
+    let fails = |dir: &Path, args: &[&str], line: &str| {
+        assert_eq!(run(dir, args), (1, format!("{line}\n")), "{args:?}");
+    };
+
+    let empty = work.path().join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    for cmd in ["up", "ps", "down"] {
+        for (file, kind) in [
+            ("compose.yaml", "Compose file"),
+            ("docker-compose.override.yml", "Compose file"),
+            ("sitefile.servers.yaml", "servers file"),
+            ("prod.yaml", "servers or Compose file"),
+        ] {
+            fails(
+                &empty,
+                &[cmd, "-f", file],
+                &format!("error[E_NOT_FOUND]: cannot read {kind} '{file}'"),
+            );
+        }
+        fails(
+            &empty,
+            &[cmd],
+            "error[E_NOT_FOUND]: no servers file: sitefile.servers.yaml, sitefile.servers.yml, sitefile.servers.json (or compose.yaml, compose.yml, docker-compose.yaml, docker-compose.yml) not found in the current directory (or pass -f)",
+        );
+    }
+    assert_eq!(
+        run(&empty, &["up", "-f", "compose.toml"]),
+        (2, "error: Compose file 'compose.toml': unknown format (use a .yaml, .yml or .json file)\nRun 'sitefile --help' for usage.\n".to_string())
+    );
+
+    // A directory of that name exists: never "no servers file", and a later name is not used instead.
+    let dirs = work.path().join("dirs");
+    fs::create_dir_all(dirs.join("compose.yaml")).unwrap();
+    for cmd in ["up", "ps", "down"] {
+        for args in [vec![cmd], vec![cmd, "-f", "compose.yaml"]] {
+            fails(
+                &dirs,
+                &args,
+                "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': it is a directory, not a file",
+            );
+        }
+    }
+    fs::create_dir_all(dirs.join("sitefile.servers.yaml")).unwrap();
+    fs::remove_dir(dirs.join("compose.yaml")).unwrap();
+    fs::write(dirs.join("compose.yaml"), compose).unwrap();
+    fails(
+        &dirs,
+        &["ps"],
+        "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': it is a directory, not a file",
+    );
+    let inc = work.path().join("inc");
+    fs::create_dir_all(inc.join("docs")).unwrap();
+    fs::create_dir_all(inc.join("part.yaml")).unwrap();
+    fs::write(inc.join("docs/index.html"), "docs\n").unwrap();
+    fs::write(
+        inc.join("compose.yaml"),
+        format!("include:\n  - part.yaml\n{compose}"),
+    )
+    .unwrap();
+    fails(
+        &inc,
+        &["ps"],
+        "error[E_UNSUPPORTED_FILE]: compose.yaml: include 'part.yaml' cannot be read: it is a directory, not a file",
+    );
+    fs::remove_dir(inc.join("part.yaml")).unwrap();
+    fails(
+        &inc,
+        &["ps"],
+        "error[E_NOT_FOUND]: compose.yaml: include 'part.yaml' cannot be read",
+    );
+
+    // No permission (file modes keep nobody out on Windows, and nothing keeps root out).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let denied = work.path().join("denied");
+        fs::create_dir_all(denied.join("docs")).unwrap();
+        fs::write(denied.join("docs/index.html"), "docs\n").unwrap();
+        let lock = |name: &str, text: &str| {
+            fs::write(denied.join(name), text).unwrap();
+            fs::set_permissions(denied.join(name), fs::Permissions::from_mode(0o000)).unwrap();
+        };
+        lock("compose.yaml", compose);
+        if fs::read(denied.join("compose.yaml")).is_ok() {
+            return; // root
+        }
+        lock("part.yaml", "services: {}\n");
+        fs::write(
+            denied.join("with-include.yaml"),
+            format!("include:\n  - part.yaml\n{compose}"),
+        )
+        .unwrap();
+        for cmd in ["up", "ps", "down"] {
+            for args in [vec![cmd], vec![cmd, "-f", "compose.yaml"]] {
+                fails(
+                    &denied,
+                    &args,
+                    "error[E_UNSUPPORTED_FILE]: cannot read Compose file 'compose.yaml': permission denied",
+                );
+            }
+        }
+        fails(
+            &denied,
+            &["ps", "-f", "with-include.yaml"],
+            "error[E_UNSUPPORTED_FILE]: with-include.yaml: include 'part.yaml' cannot be read: permission denied",
+        );
+        lock(
+            "sitefile.servers.yaml",
+            "servers:\n  docs:\n    source: ./docs\n",
+        );
+        fails(
+            &denied,
+            &["up"],
+            "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': permission denied",
+        );
+    }
+}
