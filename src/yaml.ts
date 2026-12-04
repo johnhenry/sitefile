@@ -18,12 +18,27 @@ import { SitefileError } from './errors.js';
  * - Comments, blank lines, an optional leading `---` and a trailing `...`.
  * - Keys are plain or quoted scalars and are always strings. Duplicate keys
  *   are an error. A `__proto__` key is stored as ordinary own data.
+ * - Anchors and aliases (issue #359): `&name` before a value (a scalar, a flow
+ *   collection, a block scalar, or a block on the lines below) names it, and
+ *   `*name` is a copy of the value the name had last. A name runs to the next
+ *   space or flow indicator (`,[]{}`). An alias must come after its anchor, so
+ *   a value cannot contain itself.
+ * - Merge keys: a plain `<<` key whose value is a mapping or a list of mappings
+ *   (usually aliases) adds their keys to the mapping it is in. A key written in
+ *   the mapping wins wherever it is; among several sources the first wins. The
+ *   merged keys take the place of the `<<` key. Merging is shallow. A quoted
+ *   `"<<"` is an ordinary key.
  * - An empty document is `null`.
  *
- * Not supported (E_DATA at the offending line and column): anchors and aliases
- * (`&` `*`), tags (`!`), multiple documents, complex keys (`? `), merge keys
- * (`<<`), multi-line flow collections, multi-line plain or quoted scalars,
- * block scalar indentation indicators, tabs for indentation.
+ * Aliases are bounded: the values all aliases of a document stand for may hold
+ * at most {@link MAX_ALIAS_NODES} nodes together (a scalar, a mapping and a
+ * sequence are one node each, plus what they hold), and an alias may not nest
+ * deeper than the 64 levels. Both are E_DATA at the alias.
+ *
+ * Not supported (E_DATA at the offending line and column): tags (`!`), an
+ * anchor or alias on a mapping key, multiple documents, complex keys (`? `),
+ * multi-line flow collections, multi-line plain or quoted scalars, block
+ * scalar indentation indicators, tabs for indentation.
  *
  * `firstLine` is the 1-based file line of the first line of `text`, so errors
  * point at the right place when the YAML is embedded in another file.
@@ -33,6 +48,8 @@ export function parseYaml(text: string, file: string, firstLine = 1): unknown {
 }
 
 const MAX_DEPTH = 64;
+/** How many nodes the aliases of one document may stand for in total. */
+export const MAX_ALIAS_NODES = 100_000;
 const INT_RE = /^-?\d+$/;
 const DECIMAL_RE = /^-?\d+\.\d+$/;
 
@@ -53,6 +70,8 @@ interface KeyInfo {
   key: string;
   /** Index in `line.text` just after the colon. */
   valueIdx: number;
+  /** A plain `<<`: a merge key. */
+  merge: boolean;
 }
 
 /**
@@ -119,9 +138,76 @@ function isItem(text: string): boolean {
   return /^-(?:[ \t]|$)/.test(text);
 }
 
+const isMapping = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** How many nodes a value holds: itself and everything in it. */
+function countNodes(v: unknown): number {
+  if (Array.isArray(v)) return v.reduce((n: number, x) => n + countNodes(x), 1);
+  if (isMapping(v)) return Object.values(v).reduce((n: number, x) => n + countNodes(x), 1);
+  return 1;
+}
+
+/** How many levels of collections a value has: 0 for a scalar. */
+function heightOf(v: unknown): number {
+  if (Array.isArray(v)) return 1 + v.reduce((h: number, x) => Math.max(h, heightOf(x)), 0);
+  if (isMapping(v)) return 1 + Object.values(v).reduce((h: number, x) => Math.max(h, heightOf(x)), 0);
+  return 0;
+}
+
+function copyOf(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(copyOf);
+  // fromEntries defines own data properties, so a `__proto__` key stays data.
+  if (isMapping(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, copyOf(x)]));
+  return v;
+}
+
+/** The anchors of one document, and how much its aliases have expanded to. */
+class Anchors {
+  private readonly known = new Map<string, { readonly value: unknown; readonly nodes: number; readonly height: number }>();
+  private expanded = 0;
+
+  define(name: string, value: unknown): void {
+    this.known.set(name, { value, nodes: countNodes(value), height: heightOf(value) });
+  }
+
+  /** A copy of what `name` stands for, for an alias inside `depth` collections. */
+  resolve(name: string, depth: number, fail: Fail, col: number): unknown {
+    const a = this.known.get(name);
+    if (!a) return fail(`unknown anchor '${name}' (an alias *name needs &name before it; quote a value that starts with '*')`, col);
+    if (depth + a.height > MAX_DEPTH) return fail(`nesting is deeper than ${MAX_DEPTH} levels`, col);
+    this.expanded += a.nodes;
+    if (this.expanded > MAX_ALIAS_NODES) return fail(`aliases expand to more than ${MAX_ALIAS_NODES} nodes`, col);
+    return copyOf(a.value);
+  }
+}
+
+/** The name of the `&name` or `*name` at t[i], and the index after it: it runs to whitespace or a flow indicator. */
+function propertyName(t: string, i: number): [string, number] {
+  let j = i + 1;
+  while (j < t.length && !' \t,[]{}'.includes(t[j] as string)) j++;
+  return [t.slice(i + 1, j), j];
+}
+
+/**
+ * The entries of a mapping with the keys of its `<<` value added where the `<<` key was (`at` entries before
+ * it): a key the mapping has is kept, and among several sources the first that has a key gives it.
+ */
+function withMerge(map: Map<string, unknown>, at: number, from: unknown, bad: () => never): Map<string, unknown> {
+  const merged = new Map<string, unknown>();
+  for (const source of Array.isArray(from) ? from : [from]) {
+    if (!isMapping(source)) return bad();
+    for (const [k, v] of Object.entries(source)) if (!map.has(k) && !merged.has(k)) merged.set(k, v);
+  }
+  const entries = [...map];
+  return new Map([...entries.slice(0, at), ...merged, ...entries.slice(at)]);
+}
+
+const MERGE_SHAPE = 'a merge key (<<) takes a mapping or a list of mappings';
+
 class Parser {
   pos = 0;
   depth = 0;
+  readonly anchors = new Anchors();
 
   constructor(
     readonly lines: Line[],
@@ -185,7 +271,15 @@ class Parser {
         line.indent = n + 1 + spaces;
         line.text = rest;
         line.parent = n;
-        out.push(this.nodeAt(line));
+        const anchor = this.anchorAlone(line, 0);
+        if (anchor === undefined) out.push(this.nodeAt(line));
+        else {
+          // `- &name` and the item on the lines below.
+          this.pos++;
+          const value = this.parseNode(n + 1);
+          this.anchors.define(anchor, value);
+          out.push(value);
+        }
       }
     }
     this.depth--;
@@ -195,7 +289,8 @@ class Parser {
   private parseMap(n: number): unknown {
     const first = this.lines[this.pos] as Line;
     this.enter(first);
-    const map = new Map<string, unknown>();
+    let map = new Map<string, unknown>();
+    let merge: { readonly at: number; readonly from: unknown; readonly line: Line; readonly column: number } | undefined;
     for (;;) {
       const line = this.peek();
       if (!line || line.indent < n) break;
@@ -203,51 +298,60 @@ class Parser {
       if (isItem(line.text)) this.failAt(line, 'list item without a preceding key', line.indent + 1);
       const k = this.tryKey(line);
       if (!k) this.failAt(line, "expected 'key: value'", line.indent + 1);
-      const { key, valueIdx } = k as KeyInfo;
-      if (map.has(key)) this.failAt(line, `duplicate key '${key}'`, line.indent + 1);
+      const { key, valueIdx, merge: isMerge } = k as KeyInfo;
+      const column = line.indent + 1;
+      if (isMerge ? merge !== undefined : map.has(key)) this.failAt(line, `duplicate key '${key}'`, column);
       const rest = line.text.slice(valueIdx);
       const trimmed = rest.trim();
-      let value: unknown;
-      if (trimmed === '' || trimmed.startsWith('#')) {
+      // The value on the lines below: a deeper block, or a list at the key's own indentation.
+      const below = (): unknown => {
         this.pos++;
         const next = this.peek();
-        if (next && next.indent > n) value = this.nodeAt(next);
-        else if (next && next.indent === n && isItem(next.text)) value = this.parseSeq(n);
-        else value = null;
-      } else {
-        value = this.inlineValue(line, valueIdx, n);
+        if (next && next.indent > n) return this.nodeAt(next);
+        if (next && next.indent === n && isItem(next.text)) return this.parseSeq(n);
+        return null;
+      };
+      let value: unknown;
+      if (trimmed === '' || trimmed.startsWith('#')) value = below();
+      else {
+        const anchor = this.anchorAlone(line, valueIdx);
+        if (anchor === undefined) value = this.inlineValue(line, valueIdx, n);
+        else {
+          // `key: &name` and the value on the lines below.
+          value = below();
+          this.anchors.define(anchor, value);
+        }
       }
-      map.set(key, value);
+      if (isMerge) merge = { at: map.size, from: value, line, column };
+      else map.set(key, value);
     }
     this.depth--;
+    if (merge) {
+      const m = merge;
+      map = withMerge(map, m.at, m.from, () => this.failAt(m.line, MERGE_SHAPE, m.column));
+    }
     // fromEntries defines own data properties, so a `__proto__` key is safe.
     return Object.fromEntries(map);
   }
 
+  /**
+   * The name when `line.text` from `idx` is `&name` and nothing else (but a comment): the anchored node is
+   * on the lines below.
+   */
+  private anchorAlone(line: Line, idx: number): string | undefined {
+    const t = line.text.slice(idx);
+    const lead = t.length - t.trimStart().length;
+    if (t[lead] !== '&') return undefined;
+    const [name, end] = propertyName(t, lead);
+    const after = t.slice(end).trim();
+    if (after !== '' && !after.startsWith('#')) return undefined;
+    if (name === '') this.failAt(line, 'an anchor needs a name', line.indent + idx + lead + 1);
+    return name;
+  }
+
   /** If `line` is `key: ...`, return the key; throws for unsupported forms. */
   tryKey(line: Line): KeyInfo | null {
-    const t = line.text;
-    const col = line.indent + 1;
-    const fail = this.fail(line);
-    if (t[0] === '?' && (t.length === 1 || /\s/.test(t[1] as string))) fail('complex keys are not supported', col);
-    const c0 = t[0];
-    if (c0 === '"' || c0 === "'") {
-      const [key, end] = parseQuoted(t, col, fail);
-      let i = end;
-      while (t[i] === ' ' || t[i] === '\t') i++;
-      if (t[i] === ':' && (i + 1 >= t.length || t[i + 1] === ' ' || t[i + 1] === '\t')) return { key, valueIdx: i + 1 };
-      return null;
-    }
-    if (c0 === '[' || c0 === '{') return null;
-    const ci = commentIndex(t);
-    const head = ci === -1 ? t : t.slice(0, ci);
-    const m = /:(?:[ \t]|$)/.exec(head);
-    if (!m) return null;
-    const key = head.slice(0, m.index).trim();
-    if (key === '') fail('empty key', col);
-    if (/^[&*!]/.test(key)) fail('anchors, aliases and tags are not supported', col);
-    if (key === '<<') fail('merge keys are not supported', col);
-    return { key, valueIdx: m.index + 1 };
+    return keyOf(line.text, line.indent + 1, this.fail(line));
   }
 
   /**
@@ -264,7 +368,7 @@ class Parser {
 
     if (first === '|' || first === '>') return this.blockScalar(line, s, col, parentIndent);
     if (first === '[' || first === '{') {
-      const [v, end] = parseFlow(s, 0, col, fail, this.depth + 1);
+      const [v, end] = parseFlow(s, 0, col, fail, this.depth + 1, this.anchors);
       assertTrailing(s.slice(end), col + end, fail);
       this.pos++;
       return v;
@@ -275,7 +379,33 @@ class Parser {
       this.pos++;
       return v;
     }
-    if (first === '&' || first === '*' || first === '!') fail('anchors, aliases and tags are not supported', col);
+    if (first === '&') {
+      const [name, end] = propertyName(s, 0);
+      if (name === '') fail('an anchor needs a name', col);
+      const body = s.slice(end).trimStart();
+      let value: unknown;
+      if (body === '' || body.startsWith('#')) {
+        // An anchor on a line of its own: the node is below, indented at least as much.
+        this.pos++;
+        value = this.parseNode(line.indent);
+      } else {
+        const at = col + s.length - body.length;
+        if (body.startsWith('*')) fail('an alias cannot have an anchor', at);
+        if (body.startsWith('&')) fail('a value takes one anchor', at);
+        value = this.inlineValue(line, idx + lead + end, parentIndent);
+      }
+      this.anchors.define(name, value);
+      return value;
+    }
+    if (first === '*') {
+      const [name, end] = propertyName(s, 0);
+      if (name === '') fail('an alias needs a name', col);
+      assertTrailing(s.slice(end), col + end, fail);
+      const value = this.anchors.resolve(name, this.depth, fail, col);
+      this.pos++;
+      return value;
+    }
+    if (first === '!') fail('tags are not supported', col);
     if (/^-(?:[ \t]|$)/.test(s)) fail('a list item is not allowed here', col);
     if (/^\?(?:[ \t]|$)/.test(s)) fail('complex keys are not supported', col);
     const plain = stripComment(s).trim();
@@ -325,6 +455,36 @@ class Parser {
     const suffix = chomp === '-' ? '' : chomp === '+' ? '\n'.repeat(trailing + 1) : '\n';
     return text + suffix;
   }
+}
+
+/** If `t` (at column `col`) is `key: ...`, the key; throws for unsupported forms. */
+function keyOf(t: string, col: number, fail: Fail): KeyInfo | null {
+  if (t[0] === '?' && (t.length === 1 || /\s/.test(t[1] as string))) fail('complex keys are not supported', col);
+  const c0 = t[0];
+  if (c0 === '"' || c0 === "'") {
+    const [key, end] = parseQuoted(t, col, fail);
+    let i = end;
+    while (t[i] === ' ' || t[i] === '\t') i++;
+    if (t[i] === ':' && (i + 1 >= t.length || t[i + 1] === ' ' || t[i + 1] === '\t')) return { key, valueIdx: i + 1, merge: false };
+    return null;
+  }
+  if (c0 === '[' || c0 === '{') return null;
+  if (c0 === '&' || c0 === '*') {
+    // An anchor or alias and then a value is not a key line. One on a key (`&a key: value` anchors the key) is not supported.
+    let i = propertyName(t, 0)[1];
+    while (t[i] === ' ' || t[i] === '\t') i++;
+    const rest = t.slice(i);
+    if (c0 === '*' ? /^:(?:[ \t]|$)/.test(rest) : keyOf(rest, col + i, fail) !== null) fail('an anchor or alias on a mapping key is not supported', col);
+    return null;
+  }
+  const ci = commentIndex(t);
+  const head = ci === -1 ? t : t.slice(0, ci);
+  const m = /:(?:[ \t]|$)/.exec(head);
+  if (!m) return null;
+  const key = head.slice(0, m.index).trim();
+  if (key === '') fail('empty key', col);
+  if (key.startsWith('!')) fail('tags are not supported', col);
+  return { key, valueIdx: m.index + 1, merge: key === '<<' };
 }
 
 function fold(lines: string[]): string {
@@ -408,15 +568,15 @@ const WS = (c: string | undefined): boolean => c === ' ' || c === '\t';
  * Parse a flow collection or value starting at t[start]. `col` is the column
  * of t[0]. Returns the value and the index just after it.
  */
-function parseFlow(t: string, start: number, col: number, fail: Fail, depth: number): [unknown, number] {
+function parseFlow(t: string, start: number, col: number, fail: Fail, depth: number, anchors: Anchors): [unknown, number] {
   if (depth > MAX_DEPTH) return fail(`nesting is deeper than ${MAX_DEPTH} levels`, col + start);
   const c = t[start];
-  if (c === '[') return parseFlowSeq(t, start, col, fail, depth);
-  if (c === '{') return parseFlowMap(t, start, col, fail, depth);
+  if (c === '[') return parseFlowSeq(t, start, col, fail, depth, anchors);
+  if (c === '{') return parseFlowMap(t, start, col, fail, depth, anchors);
   return fail('expected a flow collection', col + start);
 }
 
-function parseFlowSeq(t: string, start: number, col: number, fail: Fail, depth: number): [unknown, number] {
+function parseFlowSeq(t: string, start: number, col: number, fail: Fail, depth: number, anchors: Anchors): [unknown, number] {
   const open = col + start;
   const items: unknown[] = [];
   let i = start + 1;
@@ -428,7 +588,7 @@ function parseFlowSeq(t: string, start: number, col: number, fail: Fail, depth: 
       break;
     }
     if (t[i] === ',') return fail('empty list item', col + i);
-    const [v, ni] = parseFlowValue(t, i, col, fail, depth, open, "unterminated list: missing ']'", false);
+    const [v, ni] = parseFlowValue(t, i, col, fail, depth, open, "unterminated list: missing ']'", false, anchors);
     items.push(v);
     i = ni;
     while (WS(t[i])) i++;
@@ -439,10 +599,11 @@ function parseFlowSeq(t: string, start: number, col: number, fail: Fail, depth: 
   return [items, i];
 }
 
-function parseFlowMap(t: string, start: number, col: number, fail: Fail, depth: number): [unknown, number] {
+function parseFlowMap(t: string, start: number, col: number, fail: Fail, depth: number, anchors: Anchors): [unknown, number] {
   const open = col + start;
   const unterminated = "unterminated map: missing '}'";
-  const map = new Map<string, unknown>();
+  let map = new Map<string, unknown>();
+  let merge: { readonly at: number; readonly from: unknown; readonly column: number } | undefined;
   let i = start + 1;
   for (;;) {
     while (WS(t[i])) i++;
@@ -456,6 +617,7 @@ function parseFlowMap(t: string, start: number, col: number, fail: Fail, depth: 
     // key
     const keyCol = col + i;
     let key: string;
+    let isMerge = false;
     if (t[i] === '"' || t[i] === "'") {
       const [k, len] = parseQuoted(t.slice(i), col + i, fail);
       key = k;
@@ -473,26 +635,33 @@ function parseFlowMap(t: string, start: number, col: number, fail: Fail, depth: 
       if (t[j] !== ':') return fail("expected ':' after key", keyCol);
       key = t.slice(i, j).trim();
       if (key === '') return fail('empty key', keyCol);
-      if (/^[&*!\[{]/.test(key)) return fail('anchors, aliases, tags and complex keys are not supported', keyCol);
-      if (key === '<<') return fail('merge keys are not supported', keyCol);
+      if (/^[&*]/.test(key)) return fail('an anchor or alias on a mapping key is not supported', keyCol);
+      if (key.startsWith('!')) return fail('tags are not supported', keyCol);
+      if (/^[\[{]/.test(key)) return fail('complex keys are not supported', keyCol);
+      isMerge = key === '<<';
       i = j + 1;
     }
-    if (map.has(key)) return fail(`duplicate key '${key}'`, keyCol);
+    if (isMerge ? merge !== undefined : map.has(key)) return fail(`duplicate key '${key}'`, keyCol);
 
     // value
     while (WS(t[i])) i++;
     let value: unknown = null;
     if (i >= t.length) return fail(unterminated, open);
     if (t[i] !== ',' && t[i] !== '}') {
-      const [v, ni] = parseFlowValue(t, i, col, fail, depth, open, unterminated, true);
+      const [v, ni] = parseFlowValue(t, i, col, fail, depth, open, unterminated, true, anchors);
       value = v;
       i = ni;
     }
-    map.set(key, value);
+    if (isMerge) merge = { at: map.size, from: value, column: keyCol };
+    else map.set(key, value);
     while (WS(t[i])) i++;
     if (t[i] === ',') i++;
     else if (i >= t.length) return fail(unterminated, open);
     else if (t[i] !== '}') return fail("expected ',' or '}'", col + i);
+  }
+  if (merge) {
+    const m = merge;
+    map = withMerge(map, m.at, m.from, () => fail(MERGE_SHAPE, m.column));
   }
   return [Object.fromEntries(map), i];
 }
@@ -506,9 +675,28 @@ function parseFlowValue(
   open: number,
   unterminated: string,
   inMap: boolean,
+  anchors: Anchors,
 ): [unknown, number] {
   const c = t[i] as string;
-  if (c === '[' || c === '{') return parseFlow(t, i, col, fail, depth + 1);
+  if (c === '[' || c === '{') return parseFlow(t, i, col, fail, depth + 1, anchors);
+  if (c === '&' || c === '*') {
+    const [name, end] = propertyName(t, i);
+    if (name === '') return fail(c === '&' ? 'an anchor needs a name' : 'an alias needs a name', col + i);
+    let j = end;
+    while (WS(t[j])) j++;
+    if (j >= t.length) return fail(unterminated, open);
+    const closes = t[j] === ',' || t[j] === ']' || t[j] === '}';
+    if (c === '*') {
+      if (!closes) return fail('unexpected text after an alias', col + j);
+      return [anchors.resolve(name, depth, fail, col + i), end];
+    }
+    if (t[j] === '*') return fail('an alias cannot have an anchor', col + j);
+    if (t[j] === '&') return fail('a value takes one anchor', col + j);
+    // `&name` before `,`, `]` or `}` anchors an empty value.
+    const [value, next]: [unknown, number] = closes ? [null, end] : parseFlowValue(t, j, col, fail, depth, open, unterminated, inMap, anchors);
+    anchors.define(name, value);
+    return [value, next];
+  }
   if (c === '"' || c === "'") {
     const [v, len] = parseQuoted(t.slice(i), col + i, fail);
     return [v, i + len];
@@ -517,7 +705,7 @@ function parseFlowValue(
   while (j < t.length && t[j] !== ',' && t[j] !== ']' && t[j] !== '}') j++;
   if (j >= t.length) return fail(unterminated, open);
   const raw = t.slice(i, j).trim();
-  if (/^[&*!]/.test(raw)) return fail('anchors, aliases and tags are not supported', col + i);
+  if (raw.startsWith('!')) return fail('tags are not supported', col + i);
   if (/:(?:\s|$)/.test(raw) || /^[|>]/.test(raw)) {
     return fail(inMap ? 'nested maps on one line are not supported' : 'unsupported list item', col + i);
   }

@@ -1,0 +1,13 @@
+{
+  "steps": [
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--export",
+      "compose",
+      "docs"
+    ]
+  ],
+  "stderr": true
+}

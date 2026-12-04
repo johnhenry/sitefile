@@ -228,7 +228,7 @@ sitefile bucket create|ls|rm <name> | put|get|rm <name>/<path> | snapshot <name>
 sitefile serve --watch [-p [host:]port] [--spa] [context]   # build in memory, serve, live reload
 sitefile servers [-a] | server stop|rm [-f]|restart|logs [-f] <name>
 sitefile up | down | ps [-f sitefile.servers.yaml]   # several servers from one file, like docker compose
-sitefile up -f compose.yaml                         # or from a Compose file: sites come up, the rest is left for a container engine
+sitefile up -f compose.yaml [service…]              # or from a Compose file (anchors, ${VAR}, .env): sites come up, the rest is left for a container engine
 ```
 
 `--target <stage>` (like `docker build --target`) stops after a named stage and exports that stage's whole

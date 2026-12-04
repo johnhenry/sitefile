@@ -579,8 +579,13 @@ line and column.
 - `AS yaml`: a safe YAML subset: nested block mappings and sequences
   (including lists of mappings), flow `[…]` / `{…}`, block scalars `|` / `>`
   with chomping, comments, and the same scalars as frontmatter (dates stay
-  strings). Not supported: anchors/aliases, tags, multiple documents, complex
-  keys, merge keys. An empty document is `null`.
+  strings). Anchors and aliases (`&name`, `*name`: an alias is a copy of the
+  anchored value and must come after it) and merge keys (`<<: *name` or
+  `<<: [*a, *b]`: the keys of those mappings, unless the mapping writes them
+  itself; shallow) are read, here and in frontmatter. What the aliases of one
+  file stand for is limited to 100,000 nodes and 64 levels (`E_DATA`). Not
+  supported: tags (`!!str`), an anchor or alias on a key, multiple documents,
+  complex keys. An empty document is `null`.
 - `AS csv`: RFC 4180 (quoted fields, `""` escapes, embedded commas and
   newlines, CRLF, BOM). The header row gives the keys; every row is an object
   of **strings**; a row with the wrong number of fields is an error.

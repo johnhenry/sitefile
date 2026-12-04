@@ -1,0 +1,5 @@
+x-ports: &ports ["8080:80"]
+services:
+  docs:
+    <<: *ports
+    volumes: ["./docs:/site:ro"]

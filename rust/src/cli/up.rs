@@ -1,13 +1,13 @@
 //! `sitefile up`, `down` and `ps` (port of `src/cli/up.ts`, issue #223).
 
 use super::args::{flag, string, string_s, strings, OptSpec, Parsed};
-use super::common::{err, out, pretty_json, require_args, table, usage, Command};
+use super::common::{err, out, pretty_json, table, usage, Command};
 use super::servers::grace_of;
 use crate::compose_file::{
-    compose_build_context, compose_build_names_file, compose_describe, compose_folder_only,
-    compose_from_servers, compose_has_build, compose_has_volumes, compose_order, compose_site,
-    profile_selected, ComposeFile, ComposeService, ComposeSite, ExportedServer,
-    COMPOSE_FOLDER_IMAGE,
+    compose_build_context, compose_build_names_file, compose_closure, compose_describe,
+    compose_folder_only, compose_from_servers, compose_has_build, compose_has_volumes,
+    compose_order, compose_site, profile_selected, ComposeFile, ComposeService, ComposeSite,
+    ExportedServer, COMPOSE_FOLDER_IMAGE,
 };
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::server::format_url;
@@ -77,8 +77,8 @@ struct Plan {
     compose: Option<ComposeFile>,
     rows: Vec<Entry>,
     sites: Vec<Site>,
-    /// Compose services left for a container engine: `db (image postgres:16)`.
-    skipped: Vec<String>,
+    /// Compose services left for a container engine: the name, and `db (image postgres:16)`.
+    skipped: Vec<(String, String)>,
     /// Compose keys that are not read, each once, in file order.
     ignored: Vec<String>,
     /// Compose site services that serve a folder and name no image or build, which a container
@@ -87,9 +87,31 @@ struct Plan {
 }
 
 /// The servers file or Compose file and its real path (the `project` its servers are recorded with).
-fn open(v: &Parsed) -> Result<(ProjectFile, String)> {
+/// `interpolate` false: a Compose file's values are taken as written (`down` reads only names, which
+/// are never interpolated, so a variable that is missing cannot keep it from stopping servers).
+fn open(v: &Parsed, interpolate: bool) -> Result<(ProjectFile, String)> {
     let name = find_servers_file(v.str("file"))?;
-    let file = load_project_file(&name)?;
+    let env_files = v.strs("env-file");
+    let file = load_project_file(&name, &env_files, interpolate)?;
+    match &file {
+        ProjectFile::Servers(f) if !env_files.is_empty() => {
+            return usage(format!(
+                "--env-file needs a Compose file; '{}' is a servers file",
+                f.label
+            ));
+        }
+        ProjectFile::Servers(_) => {}
+        // One line for each variable that is not set and has no default, before anything is made
+        // of the values.
+        ProjectFile::Compose(f) => {
+            for unset in &f.unset {
+                err(&format!(
+                    "warning: {}: the variable {unset} is not set: an empty string is used\n",
+                    f.label
+                ));
+            }
+        }
+    }
     let real = crate::platform::canonicalize(&name)
         .map_err(|_| {
             SitefileError::plain(E_NOT_FOUND, format!("cannot read servers file '{name}'"))
@@ -97,6 +119,44 @@ fn open(v: &Parsed) -> Result<(ProjectFile, String)> {
         .display()
         .to_string();
     Ok((file, real))
+}
+
+/// The names given on the command line, checked: one that is neither in the file nor (for `down`
+/// and `ps`) a server the file started is `E_NOT_FOUND` listing the known ones.
+fn names_given(pos: &[String], label: &str, what: &str, known: &[String]) -> Result<Vec<String>> {
+    let unknown: Vec<&str> = pos
+        .iter()
+        .filter(|n| !known.contains(n))
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Err(SitefileError::plain(
+            E_NOT_FOUND,
+            format!(
+                "{label}: no such {what}: {} ({what}s: {})",
+                unknown.join(", "),
+                known.join(", ")
+            ),
+        ));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for n in pos {
+        if !out.contains(n) {
+            out.push(n.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// `names` and then `more`, each once.
+fn union(names: Vec<String>, more: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out = names;
+    for n in more {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
 }
 
 /// Every name of the file, in file order.
@@ -348,7 +408,10 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
                     .unwrap_or_default(),
                 site: false,
             });
-            skipped.push(format!("{} ({})", s.name, compose_describe(s)));
+            skipped.push((
+                s.name.clone(),
+                format!("{} ({})", s.name, compose_describe(s)),
+            ));
             continue;
         }
         let site = compose_site(file, s)?;
@@ -414,10 +477,15 @@ fn note_folder_only(plan: &Plan) {
     }
 }
 
-/// `--profile` values and `COMPOSE_PROFILES` (comma-separated).
-fn active_profiles(v: &Parsed) -> Vec<String> {
+/// `--profile` values and `COMPOSE_PROFILES` (comma-separated; from the environment, else the
+/// Compose file's env file).
+fn active_profiles(v: &Parsed, read: &ProjectFile) -> Vec<String> {
     let mut out = v.strs("profile");
-    if let Ok(env) = std::env::var("COMPOSE_PROFILES") {
+    let from = match read {
+        ProjectFile::Compose(f) => f.compose_profiles.clone(),
+        ProjectFile::Servers(_) => None,
+    };
+    if let Some(env) = from.or_else(|| std::env::var("COMPOSE_PROFILES").ok()) {
         out.extend(
             env.split(',')
                 .map(str::trim)
@@ -445,8 +513,11 @@ fn parse_publish_for(
 
 const FILE_FLAG: &str =
     "-f, --file <path>   servers file or Compose file (default: sitefile.servers.yaml, .yml or .json, else compose.yaml, here)";
+const ENV_FILE_FLAG: &str =
+    "--env-file <path>   variables for a Compose file, instead of .env beside it (repeatable; the environment wins)";
 const UP_FLAGS: &[&str] = &[
     FILE_FLAG,
+    ENV_FILE_FLAG,
     "--profile <name>    also start Compose services with this profile (repeatable; * for all; also COMPOSE_PROFILES)",
     "--strict            a Compose service that is not a site is an error",
     "--export compose    print the servers file as a Compose file and start nothing",
@@ -454,24 +525,30 @@ const UP_FLAGS: &[&str] = &[
 ];
 const DOWN_FLAGS: &[&str] = &[
     FILE_FLAG,
+    "--env-file <path>   accepted as for up; down reads only names, so it is not read",
     "--time <secs>       grace period before SIGKILL (default 5)",
 ];
-const PS_FLAGS: &[&str] = &[FILE_FLAG, "--json              machine-readable output"];
+const PS_FLAGS: &[&str] = &[
+    FILE_FLAG,
+    ENV_FILE_FLAG,
+    "--json              machine-readable output",
+];
 const UP_OPTS: &[OptSpec] = &[
     string_s("file", 'f'),
+    strings("env-file"),
     string("time"),
     strings("profile"),
     flag("strict"),
     string("export"),
 ];
-const DOWN_OPTS: &[OptSpec] = &[string_s("file", 'f'), string("time")];
-const PS_OPTS: &[OptSpec] = &[string_s("file", 'f'), flag("json")];
+const DOWN_OPTS: &[OptSpec] = &[string_s("file", 'f'), strings("env-file"), string("time")];
+const PS_OPTS: &[OptSpec] = &[string_s("file", 'f'), strings("env-file"), flag("json")];
 
 pub const UP: Command = Command {
     name: "up",
     summary: "start the servers of a servers file or Compose file (detached; idempotent)",
-    usage: "up [-f file] [--profile name] [--strict] [--export compose] [--time secs]",
-    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.",
+    usage: "up [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]",
+    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file.\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
     flags: UP_FLAGS,
     options: UP_OPTS,
     run: run_up,
@@ -480,8 +557,8 @@ pub const UP: Command = Command {
 pub const DOWN: Command = Command {
     name: "down",
     summary: "stop and remove the servers a servers file or Compose file started",
-    usage: "down [-f file] [--time secs]",
-    description: "Stop (SIGTERM, then SIGKILL after --time seconds) and remove every server that \"sitefile up\" started from the\nservers file or Compose file, also ones no longer listed in it (and whatever their profile). Servers started\notherwise are not touched.",
+    usage: "down [-f file] [--time secs] [name…]",
+    description: "Stop (SIGTERM, then SIGKILL after --time seconds) and remove every server that \"sitefile up\" started from the\nservers file or Compose file, also ones no longer listed in it (and whatever their profile). Servers started\notherwise are not touched. With names, only those servers. A Compose file is read for its names only: its\nvariables are not looked up.",
     flags: DOWN_FLAGS,
     options: DOWN_OPTS,
     run: run_down,
@@ -490,8 +567,8 @@ pub const DOWN: Command = Command {
 pub const PS: Command = Command {
     name: "ps",
     summary: "list the servers of a servers file or Compose file",
-    usage: "ps [-f file] [--json]",
-    description: "List the servers of the servers file in file order: running, exited, or not created (never started by \"sitefile up\"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine.",
+    usage: "ps [-f file] [--env-file path] [--json] [name…]",
+    description: "List the servers of the servers file in file order: running, exited, or not created (never started by \"sitefile up\"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine. With names, only those rows.",
     flags: PS_FLAGS,
     options: PS_OPTS,
     run: run_ps,
@@ -513,14 +590,19 @@ fn same_config(cur: &ServerState, w: &DetachedServe) -> bool {
 }
 
 fn run_up(v: &Parsed) -> Result<i32> {
-    require_args(&v.positionals, 0, 0, "no arguments")?;
     let grace = grace_of(v)?;
     let format = v.str("export");
     if let Some(f) = format.filter(|f| *f != "compose") {
         return usage(format!("--export expects compose, got '{f}'"));
     }
-    let (read, project) = open(v)?;
+    let (read, project) = open(v, true)?;
     if format.is_some() {
+        if !v.positionals.is_empty() {
+            return usage(format!(
+                "--export compose takes no names: unexpected arguments: {}",
+                v.positionals.join(" ")
+            ));
+        }
         let ProjectFile::Servers(file) = &read else {
             return usage(format!(
                 "--export compose: '{}' is already a Compose file",
@@ -549,7 +631,7 @@ fn run_up(v: &Parsed) -> Result<i32> {
         out(&compose_from_servers(&servers));
         return Ok(0);
     }
-    let profiles = active_profiles(v);
+    let profiles = active_profiles(v, &read);
     if matches!(read, ProjectFile::Servers(_)) && !v.strs("profile").is_empty() {
         return usage(format!(
             "--profile needs a Compose file; '{}' is a servers file",
@@ -558,31 +640,52 @@ fn run_up(v: &Parsed) -> Result<i32> {
     }
     let store = Store::open_default()?;
     let file = plan_of(&store, &read)?;
-    if v.flag("strict") && !file.skipped.is_empty() {
+    let known: Vec<String> = file.rows.iter().map(|r| r.name.clone()).collect();
+    let given = names_given(&v.positionals, &file.label, file.what, &known)?;
+    // With names: those entries and, in a Compose file, what they depend on. A named service is
+    // started whatever its profile; one it depends on only when its profile is active.
+    let wanted_names: Option<Vec<String>> = if given.is_empty() {
+        None
+    } else {
+        Some(match &file.compose {
+            Some(compose) => compose_closure(compose, &given),
+            None => given.clone(),
+        })
+    };
+    let wanted_name = |name: &String| wanted_names.as_ref().is_none_or(|w| w.contains(name));
+    let skipped: Vec<&str> = file
+        .skipped
+        .iter()
+        .filter(|(name, _)| wanted_name(name))
+        .map(|(_, shown)| shown.as_str())
+        .collect();
+    if v.flag("strict") && !skipped.is_empty() {
         return Err(SitefileError::plain(
             E_DATA,
             format!(
                 "{}: --strict: not a site: {}",
                 file.label,
-                file.skipped.join(", ")
+                skipped.join(", ")
             ),
         ));
     }
     warn_ignored(&file);
-    let selected: Vec<&Site> = match &file.compose {
-        Some(compose) => file
-            .sites
-            .iter()
-            .filter(|s| {
-                compose
+    let in_profile = |s: &Site| match &file.compose {
+        None => true,
+        Some(compose) => {
+            given.contains(&s.name)
+                || compose
                     .services
                     .iter()
                     .find(|x| x.name == s.name)
                     .is_some_and(|x| profile_selected(x, &profiles))
-            })
-            .collect(),
-        None => file.sites.iter().collect(),
+        }
     };
+    let selected: Vec<&Site> = file
+        .sites
+        .iter()
+        .filter(|s| wanted_name(&s.name) && in_profile(s))
+        .collect();
     let names: Vec<String> = selected.iter().map(|s| s.name.clone()).collect();
     let order = match &file.compose {
         Some(compose) => compose_order(compose, &names),
@@ -701,10 +804,10 @@ fn run_up(v: &Parsed) -> Result<i32> {
             failed = true;
         }
     }
-    if !file.skipped.is_empty() {
+    if !skipped.is_empty() {
         out(&format!(
             "Left for a container engine: {}\n",
-            file.skipped.join(", ")
+            skipped.join(", ")
         ));
     }
     for s in &all {
@@ -743,13 +846,22 @@ fn of_project<'a>(all: &'a [ServerState], names: &[String], project: &str) -> Ve
 }
 
 fn run_down(v: &Parsed) -> Result<i32> {
-    require_args(&v.positionals, 0, 0, "no arguments")?;
     let grace = grace_of(v)?;
-    let (file, project) = open(v)?;
+    let (file, project) = open(v, false)?;
     let reg = ServerRegistry::open(None)?;
     let all = reg.all()?;
+    let mine = of_project(&all, &names_of(&file), &project);
+    let what = match &file {
+        ProjectFile::Servers(_) => "server",
+        ProjectFile::Compose(_) => "service",
+    };
+    let known = union(names_of(&file), mine.iter().map(|s| s.name.clone()));
+    let given = names_given(&v.positionals, label_of(&file), what, &known)?;
     let mut failed = false;
-    for s in of_project(&all, &names_of(&file), &project) {
+    for s in mine {
+        if !given.is_empty() && !given.contains(&s.name) {
+            continue;
+        }
         let r = stop_server(&reg, s, grace).and_then(|_| reg.remove(&s.id));
         match r {
             Ok(()) => out(&format!("Removed {} ({})\n", s.name, s.id)),
@@ -772,15 +884,24 @@ struct Row {
 }
 
 fn run_ps(v: &Parsed) -> Result<i32> {
-    require_args(&v.positionals, 0, 0, "no arguments")?;
-    let (read, project) = open(v)?;
+    let (read, project) = open(v, true)?;
     let store = Store::open_default()?;
     let file = plan_of(&store, &read)?;
     warn_ignored(&file);
     let reg = ServerRegistry::open(Some(store))?;
     let all = reg.all()?;
+    let unlisted: Vec<&ServerState> = of_project(&all, &names_of(&read), &project)
+        .into_iter()
+        .filter(|rec| !file.rows.iter().any(|s| s.name == rec.name))
+        .collect();
+    let known = union(
+        file.rows.iter().map(|r| r.name.clone()).collect(),
+        unlisted.iter().map(|r| r.name.clone()),
+    );
+    let given = names_given(&v.positionals, &file.label, file.what, &known)?;
+    let shown = |name: &String| given.is_empty() || given.contains(name);
     let mut rows: Vec<Row> = Vec::new();
-    for s in &file.rows {
+    for s in file.rows.iter().filter(|r| shown(&r.name)) {
         match all
             .iter()
             .find(|x| x.name == s.name && x.project.as_deref() == Some(project.as_str()))
@@ -810,10 +931,7 @@ fn run_ps(v: &Parsed) -> Result<i32> {
             }
         }
     }
-    for rec in of_project(&all, &names_of(&read), &project) {
-        if file.rows.iter().any(|s| s.name == rec.name) {
-            continue;
-        }
+    for rec in unlisted.into_iter().filter(|r| shown(&r.name)) {
         let view = reg.view(rec);
         rows.push(Row {
             name: rec.name.clone(),

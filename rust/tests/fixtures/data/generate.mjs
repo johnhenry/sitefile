@@ -6,7 +6,7 @@
 //
 // Each fixture is {input, ok: <JSON text of the value>} or
 // {input, error: {code, detail, line, column}}. Checked by the Rust tests
-// `yaml::tests::differential_fixtures`, `csv::tests::differential_fixtures`,
+// `yaml::tests::differential_fixtures` (yaml.json and yaml-anchors.json), `csv::tests::differential_fixtures`,
 // `frontmatter::tests::differential_fixtures` and
 // `render::tests::differential_fixtures`.
 import { writeFileSync } from 'node:fs';
@@ -197,3 +197,62 @@ write('csv.json', csv);
 write('csv-raw.json', csvRaw);
 write('template.json', tpl);
 console.log(`yaml ${yaml.length}, frontmatter ${fm.length}, csv ${csv.length + csvRaw.length}, template ${tpl.length}`);
+
+// ------------------------------------------------- YAML anchors, aliases, merge keys (issue #359)
+// Generated last, so the fixtures above keep their inputs.
+const aKeys = ['a', 'b', 'c', 'x-base', '<<', '<<', '"<<"', '&k a', '*a', '1', 'é'];
+const aVals = [
+  '', ' 1', ' x', ' &a 1', ' &a', ' &b', ' *a', ' *b', ' *c', ' &a [1, 2]', ' &b [1, *a]', ' &c {k: v, j: [1]}', ' {<<: *c, x: 1}', ' {<<: [*c, *b], k: mine}',
+  ' [*a, *b]', ' [*a, &c x, *c]', ' &a |', ' &b >-', ' & x', ' *', ' &a *a', ' &a &b 1', ' !t 1', ' {*a: 1}', ' {&k a: 1}', ' [&c , *c]', ' &a "q" # c',
+  ' *a # c', ' *a x', ' [*a x]', ' &a # c', ' &é 😀', ' *é', ' {<<: 1}', ' [<<]', ' &a {<<: *a}', ' "*a"', ' x &a *a',
+];
+const aLine = () => {
+  const ind = pick(['', '', '', '  ', '  ', '    ']);
+  const r = rand();
+  if (r < 0.2) return ind + '-' + pick(aVals);
+  if (r < 0.26) return ind + pick(['&a', '&b', '*a', '# c', '  text', 'k: v']);
+  return ind + pick(aKeys) + ':' + pick(aVals);
+};
+// Documents that mostly parse: anchors are defined before they are used, and merge keys take mappings.
+const aDoc = () => {
+  const lines = [];
+  const any = [];
+  const maps = [];
+  const alias = (from) => (from.length > 0 ? '*' + pick(from) : pick(['0', '{z: 1}']));
+  const n = 2 + Math.floor(rand() * 5);
+  for (let i = 0; i < n; i++) {
+    const name = pick(['a', 'b', 'c', 'd']) + pick(['', '', '-1']);
+    const k = pick(['k', 'x-k', '2', 'é']) + i;
+    const r = rand();
+    if (r < 0.15) {
+      lines.push(`${k}: &${name} ${pick(['1', 'x y', '"q"', '[1, 2]', '~', '|-'])}`);
+      if (lines[lines.length - 1].endsWith('|-')) lines.push('  text');
+      any.push(name);
+    } else if (r < 0.3) {
+      lines.push(`${k}: &${name} {p: ${alias(any)}, q: [${alias(any)}, 2]}`);
+      any.push(name);
+      maps.push(name);
+    } else if (r < 0.45) {
+      lines.push(`${k}: &${name}${pick(['', ' # c'])}`, `  p: ${alias(any)}`, `  ${pick(['q', 'p2', '10'])}:`, `    - ${alias(any)}`, `    - &${name}i ${pick(['1', 'i'])}`);
+      any.push(name, `${name}i`);
+      maps.push(name);
+    } else if (r < 0.55) {
+      lines.push(`${k}: &${name}`, `- ${alias(any)}`, `- &${name}j`, `  j: ${alias(any)}`);
+      any.push(name, `${name}j`);
+      maps.push(`${name}j`);
+    } else if (r < 0.75) {
+      lines.push(`${k}:`, `  ${pick(['p', 'own', '3'])}: mine`, `  <<: ${pick([alias(maps), `[${alias(maps)}, ${alias(maps)}]`, `{p: merged, m: ${alias(any)}}`])}`, `  ${pick(['q', 'z', '1'])}: ${alias(any)}`);
+    } else if (r < 0.85) {
+      lines.push(`${k}: {${pick(['own: 1, ', ''])}<<: ${pick([alias(maps), `[${alias(maps)}, ${alias(maps)}]`])}${pick([', q: 9', ''])}}`);
+    } else if (r < 0.95) {
+      lines.push(`${k}: ${pick([alias(any), `[${alias(any)}, ${alias(any)}]`, `{v: ${alias(any)}}`])}`);
+    } else lines.push(`${k}: ${pick(['*nope', '&a *a', '&', '{<<: 1}', '*a b'])}`);
+  }
+  return lines.join('\n') + '\n';
+};
+const yamlAnchors = [
+  ...collect(() => Array.from({ length: 1 + Math.floor(rand() * 8) }, aLine).join('\n') + pick(['', '\n']), (t) => parseYaml(t, 'f.yml')),
+  ...collect(aDoc, (t) => parseYaml(t, 'f.yml')),
+];
+write('yaml-anchors.json', yamlAnchors);
+console.log(`yaml anchors ${yamlAnchors.length} (${yamlAnchors.filter((c) => c.ok !== undefined).length} parse)`);

@@ -1,0 +1,70 @@
+{
+  "steps": [
+    [
+      "ps",
+      "-f",
+      "${CTX}/sitefile.servers.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "app",
+      "again"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--json"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--json",
+      "docs",
+      "app"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "again"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/sitefile.servers.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--export",
+      "compose"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "web"
+    ]
+  ],
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\([0-9a-f]{12}\\)",
+      "(ID)"
+    ],
+    [
+      "\\b[0-9a-f]{12}\\b",
+      "ID"
+    ],
+    [
+      "127\\.0\\.0\\.1:\\d+",
+      "127.0.0.1:PORT"
+    ]
+  ]
+}

@@ -130,7 +130,7 @@ test('AS tree on a .wbn unpacks it into files', async () => {
 });
 
 test('data import errors', async () => {
-  await rejects({ 'a.yaml': 'a: &x 1\nb: *x\n', Sitefile: 'FROM scratch\nIMPORT a FROM ./a.yaml AS yaml\nEXPORT /' }, 'E_DATA');
+  await rejects({ 'a.yaml': 'a: !!str 1\nb: *x\n', Sitefile: 'FROM scratch\nIMPORT a FROM ./a.yaml AS yaml\nEXPORT /' }, 'E_DATA');
   await rejects({ 'a.csv': 'x,y\n1\n', Sitefile: 'FROM scratch\nIMPORT a FROM ./a.csv AS csv\nEXPORT /' }, 'E_DATA');
   await rejects({ 'a.wbn': 'not a bundle at all', Sitefile: 'FROM scratch\nIMPORT a FROM ./a.wbn AS wbn\nEXPORT /' }, 'E_ARCHIVE');
   await rejects(

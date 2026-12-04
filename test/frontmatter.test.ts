@@ -127,8 +127,14 @@ test('indentation and nested maps on one line', () => {
 });
 
 test('anchors and tags', () => {
-  fails('---\na: &x 1\n---\n', 2, 4, /anchors/);
-  fails('---\na: *x\n---\n', 2, 4, /anchors/);
+  // Anchors, aliases and merge keys are read (issue #359); an alias with no anchor and a tag are errors.
+  fails('---\na: *x\n---\n', 2, 4, /unknown anchor 'x'/);
+  fails('---\na: !!str 1\n---\n', 2, 4, /tags are not supported/);
+  assert.deepEqual(fm('---\ndefaults: &d\n  layout: post\n  tags: [a]\npage:\n  <<: *d\n  title: Hi\nalso: *d\n---\nbody').data, {
+    defaults: { layout: 'post', tags: ['a'] },
+    page: { layout: 'post', tags: ['a'], title: 'Hi' },
+    also: { layout: 'post', tags: ['a'] },
+  });
 });
 
 test('invalid lines', () => {

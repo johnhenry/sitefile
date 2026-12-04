@@ -1,8 +1,10 @@
-// sitefile up / down / ps on a Compose file (issue #344).
+// sitefile up / down / ps on a Compose file (issues #344, #358, #359).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { composeFromServers, composeOrder, composeSite, isComposeDefinition, parseComposeDefinition, profileSelected, type ComposeSite } from '../src/compose-file.js';
 import { isSitefileError } from '../src/errors.js';
@@ -452,4 +454,204 @@ test('the servers file wins over compose.yaml; --export compose writes one that 
   assert.equal(await (await fetch(urlOf(r.stdout, 'docs'))).text(), 'docs page');
   assert.equal(await (await fetch(urlOf(r.stdout, 'app'))).text(), 'app page');
   assert.equal((await runCli(h, ['down', '-f', 'exported.yaml'], dir)).code, 0);
+});
+
+/** GET `url` as a page navigation, which the SPA fallback answers (fetch() always sends `sec-fetch-mode: cors`). */
+function navigate(url: string): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    http
+      .get(url, { headers: { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+      })
+      .on('error', reject);
+  });
+}
+
+/** A port nothing listens on right now. */
+async function freePort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const { port } = server.address() as net.AddressInfo;
+  await new Promise((ok) => server.close(ok));
+  return port;
+}
+
+test('a Compose file with an x- block, an anchor, a merge key and ${PORT:-default} comes up; .env, --env-file and the environment (issue #359)', async () => {
+  const h = await home();
+  const [byDefault, fromDotenv, fromFile, fromEnv] = [await freePort(), await freePort(), await freePort(), await freePort()];
+  const dir = await project(
+    [
+      'x-site: &site',
+      '  image: nginx:alpine',
+      '  labels: &labels',
+      '    dev.sitefile.site: "true"',
+      '    com.example.team: web',
+      'services:',
+      '  docs:',
+      '    <<: *site',
+      '    volumes: ["./docs:/usr/share/nginx/html:ro"]',
+      `    ports: ["\${SF_T_PORT:-${byDefault}}:80"]`,
+      '  app:',
+      '    <<: *site',
+      '    volumes: ["./app:/usr/share/nginx/html:ro"]',
+      '    labels:',
+      '      <<: *labels',
+      '      dev.sitefile.serve.spa: "${SF_T_SPA:-false}"',
+      '  db:',
+      '    image: postgres:${SF_T_PG}',
+      '    environment:',
+      '      POSTGRES_PASSWORD: $$literal',
+      '',
+    ].join('\n'),
+  );
+  const unset = 'warning: compose.yaml: the variable SF_T_PG is not set: an empty string is used\n';
+  // The default of ${SF_T_PORT:-…}; the anchor and merge keys give both services their image and labels.
+  let r = await runCli(h, ['up'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  assert.equal(r.stderr, unset);
+  assert.match(r.stdout, new RegExp(`^Started docs \\([0-9a-f]{12}\\) serving \\S+/docs at http://127\\.0\\.0\\.1:${byDefault}/\\nStarted app [^\\n]+\\nLeft for a container engine: db \\(image postgres:\\)\\n$`));
+  assert.equal(await (await fetch(urlOf(r.stdout, 'docs'))).text(), 'docs page');
+  assert.equal((await navigate(urlOf(r.stdout, 'app') + 'no/such/page')).status, 404);
+  // .env beside the file: the port changes, so docs is replaced; SPA turns on, so app is too.
+  await fs.writeFile(path.join(dir, '.env'), `SF_T_PORT=${fromDotenv}\nSF_T_SPA="true" # as serve --spa\nSF_T_PG=16\n`);
+  r = await runCli(h, ['up'], dir);
+  assert.equal(r.stderr, '');
+  assert.match(r.stdout, new RegExp(`^Recreated docs [^\\n]+:${fromDotenv}/\\nRecreated app [^\\n]+\\nLeft for a container engine: db \\(image postgres:16\\)\\n$`));
+  assert.equal((await navigate(urlOf(r.stdout, 'app') + 'no/such/page')).text, 'app page');
+  // --env-file names another file, and .env is then not read.
+  await fs.writeFile(path.join(dir, 'other.env'), `SF_T_PORT=${fromFile}\nSF_T_PG=17\n`);
+  r = await runCli(h, ['up', '--env-file', 'other.env'], dir);
+  assert.equal(r.stderr, '');
+  assert.match(r.stdout, new RegExp(`^Recreated docs [^\\n]+:${fromFile}/\\nRecreated app [^\\n]+\\nLeft for a container engine: db \\(image postgres:17\\)\\n$`));
+  assert.equal((await navigate(urlOf(r.stdout, 'app') + 'no/such/page')).status, 404);
+  // The environment wins over both.
+  r = await runCli(h, ['up'], dir, { SF_T_PORT: String(fromEnv) });
+  assert.match(r.stdout, new RegExp(`^Recreated docs [^\\n]+:${fromEnv}/\\nRecreated app `));
+  r = await runCli(h, ['ps', '--json'], dir, { SF_T_PORT: String(fromEnv) });
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.status]), [['docs', 'running'], ['app', 'running'], ['db', 'left for a container engine']]);
+  // down reads names only: a variable that is required and missing does not keep it from stopping the servers.
+  await fs.appendFile(path.join(dir, 'compose.yaml'), '  late:\n    image: ${SF_T_REQUIRED:?set SF_T_REQUIRED}\n');
+  r = await runCli(h, ['up'], dir);
+  assert.equal(r.code, 1);
+  assert.equal(r.stderr, "error[E_DATA]: compose.yaml: services.late.image: required variable 'SF_T_REQUIRED' is missing a value: set SF_T_REQUIRED\n");
+  r = await runCli(h, ['ps'], dir);
+  assert.equal(r.code, 1);
+  r = await runCli(h, ['down'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^Removed docs \([0-9a-f]{12}\)\nRemoved app \([0-9a-f]{12}\)\n$/);
+});
+
+test('a Compose file: interpolation and YAML errors name the file and the place; --env-file needs a Compose file', async () => {
+  const h = await home();
+  const dir = await project('');
+  const bomb = ['x-a: &a [1,1,1,1,1,1,1,1,1,1]', ...['b', 'c', 'd', 'e', 'f', 'g'].map((n, i) => `x-${n}: &${n} [${Array.from({ length: 10 }, () => `*${'abcdef'[i]}`).join(',')}]`), 'services:\n  docs:\n    volumes: ["./docs:/site"]\n'].join('\n');
+  for (const [yaml, args, code, err] of [
+    ['services:\n  docs:\n    image: "cost 5$"\n', [], 1, /^error\[E_DATA\]: compose\.yaml: services\.docs\.image: invalid interpolation in 'cost 5\$' \(write \$\$ for a literal \$\)\n$/],
+    ['services:\n  docs:\n    volumes:\n      - "${SF_T_NOPE?where the site is}:/site"\n', [], 1, /^error\[E_DATA\]: compose\.yaml: services\.docs\.volumes\[0\]: required variable 'SF_T_NOPE' is missing a value: where the site is\n$/],
+    ['services:\n  docs:\n    volumes: ["./docs:/site"]\n', ['--env-file', 'bad.env'], 1, /^error\[E_DATA\]: bad\.env:2: expected NAME=value\n$/],
+    ['services:\n  docs:\n    <<: *nope\n', [], 1, /^error\[E_DATA\]: compose\.yaml:3:9: unknown anchor 'nope' \(/],
+    ['services:\n  docs: !!map\n    image: a:1\n', [], 1, /^error\[E_DATA\]: compose\.yaml:2:9: tags are not supported\n$/],
+    [bomb, [], 1, /^error\[E_DATA\]: compose\.yaml:5:\d+: aliases expand to more than 100000 nodes\n$/],
+  ] as const) {
+    await fs.writeFile(path.join(dir, 'compose.yaml'), yaml);
+    await fs.writeFile(path.join(dir, 'bad.env'), 'A=1\nnot a variable\n');
+    const r = await runCli(h, ['up', ...args], dir);
+    assert.equal(r.code, code, yaml + r.stderr);
+    assert.match(r.stderr, err);
+    assert.equal(r.stdout, '');
+  }
+  // A servers file is not interpolated, and has no use for an env file.
+  await fs.writeFile(path.join(dir, 'sitefile.servers.yaml'), 'servers:\n  docs:\n    source: ./docs\n    publish: "${SF_T_PORT:-0}"\n');
+  let r = await runCli(h, ['up', '-f', 'sitefile.servers.yaml'], dir);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /^error\[E_DATA\]: sitefile\.servers\.yaml: server 'docs': publish: /);
+  r = await runCli(h, ['up', '-f', 'sitefile.servers.yaml', '--env-file', 'bad.env'], dir);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /^error: --env-file needs a Compose file; 'sitefile\.servers\.yaml' is a servers file\n/);
+  assert.equal((await runCli(h, ['servers', '-a', '--json'])).stdout.trim(), '[]');
+});
+
+test('names on the command line: up starts them and what they depend on, down and ps take them too (issue #359)', async () => {
+  const h = await home();
+  const ctx = await makeSite();
+  const dir = await project(
+    [
+      'services:',
+      '  docs:',
+      '    volumes: ["./docs:/site"]',
+      '  app:',
+      '    volumes: ["./app:/site"]',
+      '    depends_on: [api]',
+      '  api:', // not a site, but what it depends on is
+      '    image: example/api:1',
+      '    depends_on: [built, hidden]',
+      '  built:',
+      `    build: ${ctx}`,
+      '  hidden:',
+      '    volumes: ["./docs:/site"]',
+      '    profiles: [extra]',
+      '  other:',
+      '    volumes: ["./docs:/site"]',
+      '',
+    ].join('\n'),
+  );
+  // app needs api, which is left, and through it built; hidden is in a profile that is not active; docs and other are not asked for.
+  let r = await runCli(h, ['up', 'app'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^Started built [^\n]+\nStarted app [^\n]+\nLeft for a container engine: api \(image example\/api:1\)\n$/);
+  // A named service is started whatever its profile; several names; one that is running is left alone.
+  r = await runCli(h, ['up', 'hidden', 'app', 'hidden'], dir);
+  assert.match(r.stdout, /^built [^\n]+ is up to date [^\n]+\nStarted hidden [^\n]+\napp [^\n]+ is up to date [^\n]+\nLeft for a container engine: api \(image example\/api:1\)\n$/);
+  // A service that is not a site: one line, nothing started (hidden is not named now, and its profile is not active);
+  // an error with --strict, which looks at what was asked for only.
+  r = await runCli(h, ['up', 'api'], dir);
+  assert.match(r.stdout, /^built [^\n]+ is up to date [^\n]+\nLeft for a container engine: api \(image example\/api:1\)\n$/);
+  r = await runCli(h, ['up', '--strict', 'app'], dir);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /error\[E_DATA\]: compose\.yaml: --strict: not a site: api \(image example\/api:1\)\n$/);
+  r = await runCli(h, ['up', '--strict', 'docs'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^Started docs [^\n]+\n$/);
+  // A name that is not in the file: an error listing the ones that are, and nothing is touched.
+  for (const command of ['up', 'down', 'ps']) {
+    r = await runCli(h, [command, 'app', 'nope', 'web'], dir);
+    assert.equal(r.code, 1, command);
+    assert.match(r.stderr, /error\[E_NOT_FOUND\]: compose\.yaml: no such service: nope, web \(services: docs, app, api, built, hidden, other\)\n$/);
+    assert.equal(r.stdout, '');
+  }
+  // ps: the rows asked for, in file order.
+  r = await runCli(h, ['ps', '--json', 'other', 'api', 'app'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.status]), [['app', 'running'], ['api', 'left for a container engine'], ['other', 'not created']]);
+  // down: only the servers named; the rest keep running.
+  r = await runCli(h, ['down', 'app', 'other'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  assert.match(r.stdout, /^Removed app \([0-9a-f]{12}\)\n$/);
+  r = await runCli(h, ['ps', '--json'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).filter((x) => x.status === 'running').map((x) => x.name), ['docs', 'built', 'hidden']);
+  // A server the file started and no longer lists can still be named, by down and ps.
+  await fs.writeFile(path.join(dir, 'compose.yaml'), 'services:\n  docs:\n    volumes: ["./docs:/site"]\n');
+  r = await runCli(h, ['ps', '--json', 'hidden'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.listed]), [['hidden', false]]);
+  r = await runCli(h, ['down', 'hidden', 'built'], dir);
+  assert.match(r.stdout, /^Removed built \([0-9a-f]{12}\)\nRemoved hidden \([0-9a-f]{12}\)\n$/);
+  r = await runCli(h, ['up', 'hidden'], dir);
+  assert.equal(r.code, 1);
+  assert.match(r.stderr, /no such service: hidden \(services: docs\)\n$/);
+  assert.equal((await runCli(h, ['down'], dir)).code, 0);
+  // --export compose takes no names.
+  await fs.writeFile(path.join(dir, 'sitefile.servers.yaml'), 'servers:\n  docs:\n    source: ./docs\n  app:\n    source: ./app\n');
+  r = await runCli(h, ['up', '--export', 'compose', 'docs'], dir);
+  assert.equal(r.code, 2);
+  assert.match(r.stderr, /^error: --export compose takes no names: unexpected arguments: docs\n/);
+  // A servers file takes names too.
+  r = await runCli(h, ['up', 'app'], dir);
+  assert.match(r.stdout, /^Started app [^\n]+\n$/);
+  r = await runCli(h, ['ps', '--json', 'app'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.status]), [['app', 'running']]);
+  r = await runCli(h, ['up', 'web'], dir);
+  assert.match(r.stderr, /^error\[E_NOT_FOUND\]: sitefile\.servers\.yaml: no such server: web \(servers: docs, app\)\n$/);
+  r = await runCli(h, ['down', 'app'], dir);
+  assert.match(r.stdout, /^Removed app \([0-9a-f]{12}\)\n$/);
 });
