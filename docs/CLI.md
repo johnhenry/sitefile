@@ -13,6 +13,12 @@ sitefile graph    [context] [--json | --dot] [--target stage]
 sitefile why <path> [context] [--json] [--target stage]
 ```
 
+`validate --json` prints the plan: `file`, `vars`, `imports`, `stages`, `export` (the exported path), `exportAs` and,
+with `--target`, `target`. `exportAs` is how the EXPORT is written: `{"format": "oci", "base":
+"docker.io/library/nginx:alpine", "root": "/usr/share/nginx/html"}`, with `base` (the `BASE` clause), `root` (`AT`)
+and `key` (the secret id of `AS swbn KEY`) only when the recipe gives them. The BuildKit frontend reads it
+([DOCKER.md](DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend)).
+
 `build` accepts these image-related options on top of the ones in the README:
 
 | Option | Meaning |

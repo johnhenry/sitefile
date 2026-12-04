@@ -1,0 +1,5 @@
+# sitefile=1
+# validate --json reports how the EXPORT is written: format, BASE and AT (read by the BuildKit frontend).
+ARG REG = "docker.io/library"
+COPY ./a.txt /a.txt
+EXPORT / AS oci BASE ${REG}/nginx:alpine@sha256:0000000000000000000000000000000000000000000000000000000000000000 AT /usr/share/nginx/html
