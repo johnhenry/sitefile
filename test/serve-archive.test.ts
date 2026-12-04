@@ -1,4 +1,4 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -103,21 +103,11 @@ test('OCI archives check every blob they read', async () => {
   }
 });
 
-const homes: string[] = [];
-after(async () => {
-  for (const h of homes) {
-    const r = await runCli(h, ['servers', '-a', '--json']);
-    try {
-      for (const s of JSON.parse(r.stdout) as Array<{ id: string }>) await runCli(h, ['server', 'rm', '-f', s.id]);
-    } catch {
-      /* nothing to clean */
-    }
-  }
-});
+// Detached servers a test leaves running are stopped when the file ends, before its temporary directories are
+// removed: test/helpers/cli.ts (stopLeftServers).
 
 test('serve -d site.zip: a bare file name, the path as SITE, an archive record, and restart re-reads it', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const dir = await tmpDir('sitefile-serve-');
   await fs.writeFile(path.join(dir, 'site.zip'), writeZip(treeOf({ '/index.html': 'one' })));
   let r = await runCli(home, ['serve', '-d', '--name', 'zipped', 'site.zip'], dir);
@@ -142,7 +132,6 @@ test('serve -d site.zip: a bare file name, the path as SITE, an archive record, 
 
 test('serve -d ./x.oci.tar serves what build -o x.oci.tar wrote; a non-archive file is E_TYPE and leaves no record', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const ctx = await makeSite();
   const out = path.join(await tmpDir('sitefile-serve-'), 'x.oci.tar');
   assert.equal((await runCli(home, ['build', ctx, '-o', out])).code, 0);

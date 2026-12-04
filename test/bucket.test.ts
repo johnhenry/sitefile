@@ -1,4 +1,4 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -23,22 +23,12 @@ function cli(home: string, args: string[], stdin?: string | Buffer, cwd = repoRo
   });
 }
 
-const homes: string[] = [];
 async function newHome(): Promise<string> {
   const h = path.join(await tmpDir('sitefile-bucket-'), 'home');
-  homes.push(h);
   return h;
 }
-after(async () => {
-  for (const h of homes) {
-    const r = await cli(h, ['servers', '-a', '--json']);
-    try {
-      for (const s of JSON.parse(r.stdout) as Array<{ id: string }>) await cli(h, ['server', 'rm', '-f', s.id]);
-    } catch {
-      /* nothing to clean */
-    }
-  }
-});
+// Detached servers a test leaves running are stopped when the file ends, before its temporary directories are
+// removed: test/helpers/cli.ts (stopLeftServers).
 
 async function code(p: Promise<unknown>): Promise<{ code: string; message: string }> {
   try {

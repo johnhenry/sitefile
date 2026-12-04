@@ -1,4 +1,4 @@
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
@@ -667,18 +667,8 @@ test('listen reports a port in use as E_SERVER', async () => {
 
 // ------------------------------------------------------------------ detached lifecycle (real processes)
 
-const homes: string[] = [];
-after(async () => {
-  // never leave servers behind, even when an assertion failed
-  for (const h of homes) {
-    const r = await runCli(h, ['servers', '-a', '--json']);
-    try {
-      for (const s of JSON.parse(r.stdout) as Array<{ id: string }>) await runCli(h, ['server', 'rm', '-f', s.id]);
-    } catch {
-      /* nothing to clean */
-    }
-  }
-});
+// Detached servers a test leaves running are stopped when the file ends, before its temporary directories are
+// removed: test/helpers/cli.ts (stopLeftServers).
 
 async function poll<T>(fn: () => Promise<T | undefined>, ms = 8000): Promise<T> {
   for (const end = Date.now() + ms; ; ) {
@@ -691,7 +681,6 @@ async function poll<T>(fn: () => Promise<T | undefined>, ms = 8000): Promise<T> 
 
 test('serve -d --base prints one Started line with the base', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const dir = await tmpDir();
   await fs.writeFile(path.join(dir, 'index.html'), 'x');
   const r = await runCli(home, ['serve', '-d', '--name', 'based', '--base', '/repo/', dir + '/']);
@@ -703,7 +692,6 @@ test('serve -d --base prints one Started line with the base', async () => {
 
 test('serve -d / servers / server logs|stop|restart|rm lifecycle with a real port', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const ctx = await makeSite();
   assert.equal((await runCli(home, ['build', ctx, '-t', 'life'])).code, 0);
   let r = await runCli(home, ['serve', '-d', '--name', 'web', '--spa', 'life']);
@@ -773,7 +761,6 @@ test('serve -d / servers / server logs|stop|restart|rm lifecycle with a real por
 
 test('serve -d on a directory, auto names, rm -f of a running server, stale entries show as exited', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const dir = await tmpDir('sitefile-serve-');
   await fs.writeFile(path.join(dir, 'index.html'), 'dir site');
   await fs.writeFile(path.join(dir, '.secret'), 'hidden');
@@ -802,7 +789,6 @@ test('serve -d on a directory, auto names, rm -f of a running server, stale entr
 
 test('serve -d refuses a directory with a symlink that escapes it', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const dir = await tmpDir('sitefile-serve-');
   await fs.writeFile(path.join(dir, 'index.html'), 'x');
   await fs.symlink('/etc/passwd', path.join(dir, 'leak'));
@@ -814,7 +800,6 @@ test('serve -d refuses a directory with a symlink that escapes it', async () => 
 
 test('run: bad -p values, unknown images, registries, port in use, foreground --name', async () => {
   const home = await tmpDir();
-  homes.push(home);
   const ctx = await makeSite();
   assert.equal((await runCli(home, ['build', ctx, '-t', 'p'])).code, 0);
   for (const bad of ['99999', 'a:b:c', 'example.com:80', '8080:']) assert.equal((await runCli(home, ['serve', '-d', '-p', bad, 'p'])).code, 2, bad);

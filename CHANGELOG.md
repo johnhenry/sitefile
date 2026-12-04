@@ -37,6 +37,18 @@
   does, instead of failing. Conformance step cases gained `cwd`, `continue` and `chmod` for these
   (`err-project-file-missing`, `-directory`, `-denied`); `err-serve-respond-stdin` now runs all seven of its steps
   (only the first ran: a case stopped at its first failing step).
+- **`npm test` and `npm run conformance` leave no server running** (johnhenry/sitefile#369, PR #372). A green `npm test`
+  left ten detached `serve-worker` processes behind (from `test/bucket.test.ts`, `test/up.test.ts` and
+  `test/serve-archive.test.ts`), each listening on a loopback port, one set per run. The test files had `after`
+  hooks that stop their servers, but hooks run in the order they are registered, and the shared helper's hook, which
+  removes the temporary directories, is registered first: the stores were gone before the servers in them were
+  asked for. `test/helpers/cli.ts` now stops every server of every store a test file used before it removes
+  anything, and the five hooks that ran too late are gone. `npm run conformance` left the servers of its `up` and
+  `serve -d` step cases running in the same way (both implementations' workers); a step case now stops and
+  removes its servers when it ends. Guard: both runs note the `serve-worker` processes of the checkout before they
+  start and fail when a new one is still there at the end, naming it and stopping it
+  (`test/helpers/leak-guard.ts`, loaded once per `npm test` with `--test-global-setup`; `ps`, so not on Windows).
+  `cargo test` was checked and leaves none. No product code changes.
 - Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said

@@ -52,7 +52,8 @@
 //
 // Each implementation gets its own context copy, SITEFILE_HOME, HOME and
 // DOCKER_CONFIG under its scratch directory, so lockfiles, image stores and
-// credentials never interfere with each other or with the user's.
+// credentials never interfere with each other or with the user's. Detached servers
+// the steps started (`serve -d`, `up`) are stopped and removed when the case ends.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -83,6 +84,19 @@ async function copyContext(from, to, vars) {
 }
 
 const readOrNull = (p) => fs.readFile(p, 'utf8').catch((e) => (e.code === 'ENOENT' ? null : Promise.reject(e)));
+
+/** Stop and remove every detached server recorded in `env.SITEFILE_HOME` (nothing is run when it has no record). */
+async function stopServers(ctx, cmd, env) {
+  const records = await fs.readdir(path.join(env.SITEFILE_HOME, 'servers')).catch(() => []);
+  if (!records.some((n) => n.endsWith('.json'))) return;
+  let ids = [];
+  try {
+    ids = JSON.parse((await ctx.run(cmd, ['servers', '-a', '--json'], env)).stdout).map((s) => s.id);
+  } catch {
+    /* no list: nothing this can stop (the run's final check reports a worker that is left) */
+  }
+  if (ids.length > 0) await ctx.run(cmd, ['server', 'rm', '-f', ...ids], env);
+}
 
 /**
  * Run one network case with both implementations.
@@ -136,6 +150,9 @@ export async function runNetworkCase(c, ctx) {
       steps.push({ command: argv[0], code: res.code, error: c.errors === 'code' ? codeOf(line) : line, ...(c.stdout ? { stdout: scrub(res.stdout) } : {}), ...(c.stderr ? { stderr: said } : {}) });
       if (res.code !== 0 && !c.continue) break;
     }
+    // A step may start detached servers (`serve -d`, `up`), and a case may end on a refusal with some still
+    // running: stop and remove every server of this implementation's store, whatever the steps did.
+    await stopServers(ctx, cmd, env);
     const last = steps[steps.length - 1] ?? { code: 0, error: '' };
     const out = { code: last.code, error: last.error, ms, spawnError, steps };
     if (steps.every((s) => s.code === 0)) {

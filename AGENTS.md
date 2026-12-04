@@ -50,6 +50,15 @@ CI (`.github/workflows/ci.yml`) runs these in this order; match it locally.
   preloaded into every test process and gives it its own `SITEFILE_HOME`;
   builds evict cache entries, so a shared home deletes the user's cache.
   Spawned CLIs inherit it — keep `--import` in the test script.
+- **Tests must stop the detached servers they start** (`serve -d`, `up`).
+  Run the CLI through `test/helpers/cli.ts` (`runCli`): when the test file
+  ends it stops every server of the stores the file used, before it removes
+  their temporary directories (an `after` hook of the test file itself runs
+  too late for that: the store is already gone). `npm test` then checks for
+  `serve-worker` processes of the checkout that the run started and fails
+  when one is left (`test/helpers/leak-guard.ts`, loaded with
+  `--test-global-setup`; keep it in the test script). `npm run conformance`
+  stops the servers of each step case and makes the same check.
 - **No new runtime dependencies** without a written rationale (npm side:
   there are none; Rust side: see the comment block in `rust/Cargo.toml`).
   The family integrates with sitefile through file formats (`.wbn`, trees,
