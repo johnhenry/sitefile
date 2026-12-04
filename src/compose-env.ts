@@ -183,8 +183,10 @@ export function parseEnvFile(text: string, file: string, lookup: Lookup, state: 
       if (i >= raw.length || !onlyComment(raw.slice(i + 1))) fail('expected a closing quote and nothing after it but a comment');
       value = interpolateText(quoted, both, state, fail);
     } else {
-      const comment = /[ \t]#/.exec(raw);
-      value = interpolateText(comment ? trimBlanks(raw.slice(0, comment.index)) : raw, both, state, fail);
+      // A comment needs a blank before its `#`, which may be the one after the `=`.
+      const rest = line.slice(eq + 1);
+      const comment = /[ \t]#/.exec(rest);
+      value = interpolateText(trimBlanks(comment ? rest.slice(0, comment.index) : rest), both, state, fail);
     }
     vars.set(name, value);
   }

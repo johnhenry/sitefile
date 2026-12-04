@@ -265,6 +265,17 @@ pub fn parse_env_file(
     env: &mut Environment,
     state: &mut InterpolationState,
 ) -> Result<()> {
+    parse_env_file_ordered(text, file, env, state, &mut Vec::new())
+}
+
+/// [`parse_env_file`], also noting in `order` each name the first time it is set.
+fn parse_env_file_ordered(
+    text: &str,
+    file: &str,
+    env: &mut Environment,
+    state: &mut InterpolationState,
+    order: &mut Vec<String>,
+) -> Result<()> {
     const QUOTE: &str = "expected a closing quote and nothing after it but a comment";
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for (n, line) in text.split('\n').enumerate() {
@@ -331,15 +342,20 @@ pub fn parse_env_file(
                 _ => return Err(fail(QUOTE)),
             }
         } else {
-            let b = raw.as_bytes();
+            // A comment needs a blank before its `#`, which may be the one after the `=`.
+            let rest = &line[eq + 1..];
+            let b = rest.as_bytes();
             let comment = (0..b.len().saturating_sub(1))
                 .find(|&p| (b[p] == b' ' || b[p] == b'\t') && b[p + 1] == b'#');
-            let plain = match comment {
-                Some(p) => trim_blanks(&raw[..p]),
-                None => raw,
-            };
+            let plain = trim_blanks(match comment {
+                Some(p) => &rest[..p],
+                None => rest,
+            });
             interpolate_text(plain, env, state).map_err(|d| fail(&d))?
         };
+        if !order.iter().any(|n| n == name) {
+            order.push(name.to_string());
+        }
         env.vars.insert(name.to_string(), value);
     }
     Ok(())
@@ -368,4 +384,117 @@ pub fn compose_environment(
         parse_env_file(&text, file, &mut env, state)?;
     }
     Ok(env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// rust/tests/fixtures/compose/env.json: what src/compose-env.ts makes of each input
+    /// (generate-env.mjs next to it; test/compose-env.test.ts checks the same file).
+    #[test]
+    fn differential_fixtures() {
+        let fx: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/compose/env.json")).unwrap();
+        let process: Vec<(&str, &str)> = fx["env"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str().unwrap()))
+            .collect();
+        let texts = fx["texts"].as_array().unwrap();
+        let files = fx["files"].as_array().unwrap();
+        assert!(texts.len() > 1000 && files.len() > 500);
+        for c in texts {
+            let text = c["text"].as_str().unwrap();
+            let mut state = InterpolationState::default();
+            let got = match interpolate_text(text, &Environment::of(&process), &mut state) {
+                Ok(out) => json!({ "text": text, "out": out, "unset": state.unset }),
+                Err(error) => json!({ "text": text, "error": error }),
+            };
+            assert_eq!(&got, c, "{text:?}");
+        }
+        for c in files {
+            let text = c["text"].as_str().unwrap();
+            let mut state = InterpolationState::default();
+            let mut env = Environment::of(&process);
+            // The order the variables were first set in, as a JavaScript Map keeps it.
+            let mut order: Vec<String> = Vec::new();
+            let got = match parse_env_file_ordered(text, "f.env", &mut env, &mut state, &mut order)
+            {
+                Ok(()) => {
+                    let vars: Vec<Value> = order.iter().map(|k| json!([k, env.vars[k]])).collect();
+                    json!({ "text": text, "vars": vars, "unset": state.unset })
+                }
+                Err(e) => {
+                    assert_eq!(e.code, E_DATA);
+                    json!({ "text": text, "error": e.detail })
+                }
+            };
+            assert_eq!(&got, c, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn values_are_interpolated_with_their_path_and_keys_are_not() {
+        let env = Environment::of(&[("PORT", "8081"), ("TAG", "1")]);
+        let mut state = InterpolationState::default();
+        let value = json!({
+            "services": { "$docs": { "image": "docs:${TAG}", "ports": ["${PORT:-8080}:80", 80], "labels": { "a": "$NOPE", "b": true, "c": null } } }
+        });
+        assert_eq!(
+            interpolate_value(&value, &env, &mut state, "").unwrap(),
+            json!({
+                "services": { "$docs": { "image": "docs:1", "ports": ["8081:80", 80], "labels": { "a": "", "b": true, "c": null } } }
+            })
+        );
+        assert_eq!(state.unset, ["NOPE"]);
+        let bad = json!({ "services": { "docs": { "ports": ["80:80", "${PORT:?set PORT}"] } } });
+        assert_eq!(
+            interpolate_value(&bad, &Environment::of(&[]), &mut state, "").unwrap_err(),
+            (
+                "services.docs.ports[1]".to_string(),
+                "required variable 'PORT' is missing a value: set PORT".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn the_environment_wins_over_env_files_and_a_later_file_over_an_earlier_one() {
+        let dir = std::env::temp_dir().join(format!("sitefile-compose-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "A=default\n").unwrap();
+        std::fs::write(dir.join("one.env"), "A=one\nB=one\nC=${A}\n").unwrap();
+        std::fs::write(dir.join("two.env"), "B=two\nD=${B}-${C}\n").unwrap();
+        let mut state = InterpolationState::default();
+        let env = compose_environment(&dir, ".env", &[], &mut state).unwrap();
+        assert_eq!(env.vars.get("A").map(String::as_str), Some("default"));
+        let files = [
+            dir.join("one.env").display().to_string(),
+            dir.join("two.env").display().to_string(),
+        ];
+        let env = compose_environment(&dir, ".env", &files, &mut state).unwrap();
+        let get = |k: &str| env.vars.get(k).cloned().unwrap_or_default();
+        assert_eq!(
+            (get("A"), get("B"), get("C"), get("D")),
+            ("one".into(), "two".into(), "one".into(), "two-one".into())
+        );
+        let missing = [dir.join("missing.env").display().to_string()];
+        let e = compose_environment(&dir, ".env", &missing, &mut state).unwrap_err();
+        assert_eq!(e.code, E_NOT_FOUND);
+        assert!(e.detail.starts_with("cannot read env file '"));
+        // No default file: nothing is read.
+        std::fs::remove_file(dir.join(".env")).unwrap();
+        assert!(compose_environment(&dir, ".env", &[], &mut state)
+            .unwrap()
+            .vars
+            .is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The process environment comes first.
+        let mut env = Environment::of(&[("A", "process")]);
+        parse_env_file("A=file\nB=${A}\n", "f.env", &mut env, &mut state).unwrap();
+        assert_eq!(env.get("A").as_deref(), Some("process"));
+        assert_eq!(env.get("B").as_deref(), Some("process"));
+    }
 }
