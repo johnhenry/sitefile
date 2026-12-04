@@ -585,8 +585,7 @@ fn parse_flow_seq(
         if t[i] == u(b',') {
             return Err(fail.at("empty list item", col + i));
         }
-        let (v, ni) =
-            parse_flow_value(t, i, col, fail, depth, open, unterminated, false, anchors)?;
+        let (v, ni) = parse_flow_value(t, i, col, fail, depth, open, unterminated, false, anchors)?;
         items.push(v);
         i = ni;
         while ws(t.get(i)) {
@@ -1450,13 +1449,13 @@ mod tests {
 
     #[test]
     fn unsupported_features() {
-        fails("a: &x 1\n", 1, 4, "anchors");
-        fails("a: *x\n", 1, 4, "anchors");
-        fails("a: !!str 1\n", 1, 4, "tags");
-        fails("&x a: 1\n", 1, 1, "anchors");
-        fails("a: [&x 1]\n", 1, 5, "anchors");
-        fails("<<: {a: 1}\n", 1, 1, "merge");
-        fails("a: {<<: 1}\n", 1, 5, "merge");
+        // Tags stay refused; anchors, aliases and merge keys are read (issue #359; tests below).
+        fails("a: !!str 1\n", 1, 4, "tags are not supported");
+        fails("a: !custom {x: 1}\n", 1, 4, "tags are not supported");
+        fails("!!map a: 1\n", 1, 1, "tags are not supported");
+        fails("a: [!!int 1]\n", 1, 5, "tags are not supported");
+        fails("a: {!t k: 1}\n", 1, 5, "tags are not supported");
+        fails("a: &x !!str 1\n", 1, 7, "tags are not supported");
         fails("? a\n: b\n", 1, 1, "complex");
         fails("a: 1\n---\nb: 2\n", 2, 1, "multiple documents");
         fails("---\na: 1\n---\nb: 2\n", 3, 1, "multiple documents");
@@ -1528,12 +1527,232 @@ mod tests {
     #[test]
     fn columns_inside_sequences_of_mappings() {
         fails("- a: 1\n  b: \"open\n", 2, 6, "unterminated quoted");
-        fails("x:\n  - a: &z 1\n", 2, 8, "anchors");
+        fails("x:\n  - a: *z\n", 2, 8, "unknown anchor 'z'");
     }
 
     #[test]
     fn differential_fixtures() {
         crate::render::fixtures::check("yaml.json", |t| parse_yaml(t, "f.yml"));
+        crate::render::fixtures::check("yaml-anchors.json", |t| parse_yaml(t, "f.yml"));
+    }
+
+    #[test]
+    fn anchors_and_aliases() {
+        assert_eq!(
+            y("a: &x 1\nb: *x\nc: [*x, *x]\n"),
+            json!({ "a": 1, "b": 1, "c": [1, 1] })
+        );
+        assert_eq!(
+            y("a: &x \"q\" # c\nb: *x # c\n"),
+            json!({ "a": "q", "b": "q" })
+        );
+        assert_eq!(
+            y("a: &x |\n  text\nb: *x\n"),
+            json!({ "a": "text\n", "b": "text\n" })
+        );
+        // The anchored node on the lines below: a mapping, a list at the key's indentation, nothing.
+        assert_eq!(
+            y("base: &b\n  k: 1\n  l: [2]\ncopy: *b\n"),
+            json!({ "base": { "k": 1, "l": [2] }, "copy": { "k": 1, "l": [2] } })
+        );
+        assert_eq!(
+            y("base: &b # c\n- 1\n- 2\ncopy: *b\n"),
+            json!({ "base": [1, 2], "copy": [1, 2] })
+        );
+        assert_eq!(
+            y("base: &b\ncopy: *b\n"),
+            json!({ "base": null, "copy": null })
+        );
+        assert_eq!(
+            y("- &a x\n- &b\n  k: 1\n- &c\n  - 1\n- *a\n- *b\n- *c\n"),
+            json!(["x", { "k": 1 }, [1], "x", { "k": 1 }, [1]])
+        );
+        assert_eq!(
+            y("a: [&x 1, *x, &y {k: *x}, *y, &n , *n]\n"),
+            json!({ "a": [1, 1, { "k": 1 }, { "k": 1 }, null, null] })
+        );
+        assert_eq!(
+            y("a: {p: &x [1], q: *x, r: &e }\nb: *e\n"),
+            json!({ "a": { "p": [1], "q": [1], "r": null }, "b": null })
+        );
+        // An anchor on a line of its own, also at the top of the document.
+        assert_eq!(
+            y("&top\na: &x\n  k: 1\nb: *x\n"),
+            json!({ "a": { "k": 1 }, "b": { "k": 1 } })
+        );
+        assert_eq!(
+            y("a:\n  &x\n  k: 1\nb: *x\nc: 2\n"),
+            json!({ "a": { "k": 1 }, "b": { "k": 1 }, "c": 2 })
+        );
+        assert_eq!(y("&x [1, 2]\n"), json!([1, 2]));
+        assert_eq!(y("a: &x-1.b/c 1\nb: *x-1.b/c\n"), json!({ "a": 1, "b": 1 }));
+        assert_eq!(
+            y("a: &x 1\nb: *x\nc: &x 2\nd: *x\n"),
+            json!({ "a": 1, "b": 1, "c": 2, "d": 2 })
+        );
+        assert_eq!(
+            y("a: x &y *z\nb: \"*x\"\nc: '&x'\nd: |\n  *x &y\n"),
+            json!({ "a": "x &y *z", "b": "*x", "c": "&x", "d": "*x &y\n" })
+        );
+    }
+
+    #[test]
+    fn merge_keys() {
+        assert_eq!(
+            y("x-base: &base\n  image: a:1\n  labels:\n    k: v\nsvc:\n  <<: *base\n  ports: [80]\n"),
+            json!({ "x-base": { "image": "a:1", "labels": { "k": "v" } }, "svc": { "image": "a:1", "labels": { "k": "v" }, "ports": [80] } })
+        );
+        // A key written in the mapping wins, before or after the merge key; the merged keys take
+        // the place of `<<`.
+        let m = y("b: &b {p: 1, q: 2, r: 3}\nm:\n  q: mine\n  <<: *b\n  r: mine\n  z: 0\n");
+        assert_eq!(m["m"], json!({ "q": "mine", "p": 1, "r": "mine", "z": 0 }));
+        assert_eq!(
+            m["m"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["q", "p", "r", "z"]
+        );
+        // A list of mappings: the first that has a key gives it.
+        let v = y("a: &a {k: a, only-a: 1}\nb: &b {k: b, only-b: 2}\nm:\n  <<: [*a, *b]\nn: {<<: [*b, *a], k: n}\n");
+        assert_eq!(v["m"], json!({ "k": "a", "only-a": 1, "only-b": 2 }));
+        assert_eq!(v["n"], json!({ "k": "n", "only-b": 2, "only-a": 1 }));
+        assert_eq!(
+            v["n"].as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["only-b", "only-a", "k"]
+        );
+        assert_eq!(
+            y("m:\n  <<:\n    - {a: 1}\n    - {a: 2, b: 2}\n  c: 3\n"),
+            json!({ "m": { "a": 1, "b": 2, "c": 3 } })
+        );
+        assert_eq!(
+            y("m: {<<: {a: 1}, b: 2}\n"),
+            json!({ "m": { "a": 1, "b": 2 } })
+        );
+        // Shallow: a nested mapping is replaced, not merged.
+        assert_eq!(
+            y("b: &b {labels: {x: 1, y: 2}}\nm:\n  <<: *b\n  labels: {z: 3}\n")["m"],
+            json!({ "labels": { "z": 3 } })
+        );
+        assert_eq!(y("\"<<\": 1\n"), json!({ "<<": 1 }));
+        fails(
+            "<<: 1\n",
+            1,
+            1,
+            "a merge key (<<) takes a mapping or a list of mappings",
+        );
+        fails("a:\n  <<: [1]\n", 2, 3, "merge key");
+        fails("a:\n  <<:\n", 2, 3, "merge key");
+        fails("a: {k: 1, <<: x}\n", 1, 11, "merge key");
+        fails(
+            "a:\n  <<: {a: 1}\n  <<: {b: 2}\n",
+            3,
+            3,
+            "duplicate key '<<'",
+        );
+        fails("a: {<<: {a: 1}, <<: {b: 2}}\n", 1, 17, "duplicate key '<<'");
+    }
+
+    #[test]
+    fn anchor_and_alias_errors() {
+        let e = parse_yaml("a: *x\n", "d").unwrap_err();
+        assert_eq!(
+            e.detail,
+            "unknown anchor 'x' (an alias *name needs &name before it; quote a value that starts with '*')"
+        );
+        fails("a: [*x]\n", 1, 5, "unknown anchor 'x'");
+        // An alias must come after its anchor: a value cannot contain itself.
+        fails("a: &x [*x]\n", 1, 8, "unknown anchor 'x'");
+        fails("a: &x\n  b: *x\n", 2, 6, "unknown anchor 'x'");
+        fails("a: & 1\n", 1, 4, "an anchor needs a name");
+        fails("a: &\n", 1, 4, "an anchor needs a name");
+        fails("- &\n", 1, 3, "an anchor needs a name");
+        fails("a: *\n", 1, 4, "an alias needs a name");
+        fails("a: [&, 1]\n", 1, 5, "an anchor needs a name");
+        fails("a: [* ]\n", 1, 5, "an alias needs a name");
+        fails(
+            "a: &x 1\nb: *x y\n",
+            2,
+            7,
+            "unexpected text after value: 'y'",
+        );
+        fails(
+            "a: &x 1\nb: [*x y]\n",
+            2,
+            8,
+            "unexpected text after an alias",
+        );
+        fails(
+            "a: &x 1\nb: &y *x\n",
+            2,
+            7,
+            "an alias cannot have an anchor",
+        );
+        fails("a: &x &y 1\n", 1, 7, "a value takes one anchor");
+        fails("a: [&x &y 1]\n", 1, 8, "a value takes one anchor");
+        fails("a: [&x *x]\n", 1, 8, "an alias cannot have an anchor");
+        let on_key = "an anchor or alias on a mapping key is not supported";
+        fails("&x a: 1\n", 1, 1, on_key);
+        fails("a: &x 1\n*x : 2\n", 2, 1, on_key);
+        fails("- &x a: 1\n", 1, 3, on_key);
+        fails("a: {&x k: 1}\n", 1, 5, on_key);
+        fails("a: {*x : 1}\n", 1, 5, on_key);
+    }
+
+    #[test]
+    fn aliases_are_bounded() {
+        // The classic billion laughs: each level is ten copies of the level below.
+        let mut laughs = vec![format!("a: &a [{}]", vec!["\"lol\""; 10].join(","))];
+        for (prev, name) in [
+            ("a", "b"),
+            ("b", "c"),
+            ("c", "d"),
+            ("d", "e"),
+            ("e", "f"),
+            ("f", "g"),
+            ("g", "h"),
+            ("h", "i"),
+        ] {
+            laughs.push(format!(
+                "{name}: &{name} [{}]",
+                vec![format!("*{prev}"); 10].join(",")
+            ));
+        }
+        let started = std::time::Instant::now();
+        // The aliases of b, c and d stand for 110 + 1,110 + 11,110 nodes; each *d adds 11,111, so
+        // the eighth one on line 5 passes 100,000.
+        let text = laughs.join("\n") + "\n";
+        fails(
+            &text,
+            5,
+            8 + 7 * 3,
+            "aliases expand to more than 100000 nodes",
+        );
+        assert!(started.elapsed().as_secs() < 5);
+        // The same through block style.
+        let mut merged = vec!["l0: &l0 {k0: v}".to_string()];
+        for i in 1..40 {
+            merged.push(format!("l{i}: &l{i}"));
+            merged.push(format!("  a: *l{}", i - 1));
+            merged.push(format!("  b: *l{}", i - 1));
+        }
+        let e = parse_yaml(&(merged.join("\n") + "\n"), "d").unwrap_err();
+        assert_eq!(
+            (e.code, e.detail.as_str()),
+            (E_DATA, "aliases expand to more than 100000 nodes")
+        );
+        // Under the limit: 9,000 aliases of a small list.
+        let many = format!("a: &a [1, 2]\nb: [{}]\n", vec!["*a"; 9000].join(", "));
+        assert_eq!(y(&many)["b"].as_array().unwrap().len(), 9000);
+        // Depth: an alias may not put a value deeper than the 64 levels.
+        let mut nest = vec!["l0: &l0 [x]".to_string()];
+        for i in 1..70 {
+            nest.push(format!("l{i}: &l{i} [*l{}]", i - 1));
+        }
+        assert!(parse_yaml(&(nest[..63].join("\n") + "\n"), "d").is_ok());
+        fails(
+            &(nest.join("\n") + "\n"),
+            64,
+            12,
+            "nesting is deeper than 64 levels",
+        );
     }
 
     #[test]
