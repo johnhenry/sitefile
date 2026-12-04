@@ -51,6 +51,75 @@ test('base and rewriteBase: a value the handler cannot normalize throws when the
   assert.doesNotThrow(() => createSiteHandler(t, { base: () => undefined, rewriteBase: () => undefined }));
 });
 
+test("isolate: true is 'require-corp', false is off, and any other value throws when the handler is created (johnhenry/sitefile#366)", async () => {
+  const t = treeOf({ '/index.html': 'home' });
+  const coep = async (isolate: unknown): Promise<[number, string | null, string | null]> => {
+    const r = await get(createSiteHandler(t, { isolate } as never), at('/'));
+    return [r.status, r.headers.get('cross-origin-embedder-policy'), r.headers.get('cross-origin-opener-policy')];
+  };
+  // the type takes the boolean: `--isolate` alone means require-corp (src/cli/servers.ts, isolateOf)
+  const typed: Parameters<typeof createSiteHandler>[1] = { isolate: true };
+  assert.deepEqual(await coep(typed!.isolate), [200, 'require-corp', 'same-origin']);
+  assert.deepEqual(await coep('require-corp'), [200, 'require-corp', 'same-origin']);
+  assert.deepEqual(await coep('credentialless'), [200, 'credentialless', 'same-origin']);
+  for (const off of [false, undefined, null]) assert.deepEqual(await coep(off), [200, null, null], String(off));
+  const refused: [unknown, string][] = [['bogus', "'bogus'"], ['', "''"], ['true', "'true'"], ['Require-Corp', "'Require-Corp'"], [1, '1'], [0, '0'], [{}, 'an object'], [[], 'an array'], [() => 'require-corp', 'a function'], ['require-corp\r\nx-evil: 1', "'require-corp\r\nx-evil: 1'"]];
+  for (const [isolate, shown] of refused) {
+    const expected = { name: 'SitefileError', code: 'E_USAGE', detail: `isolate expects true, false, 'require-corp' or 'credentialless', got ${shown}` };
+    assert.throws(() => createSiteHandler(t, { isolate } as never), expected, shown);
+    assert.throws(() => createSiteResponder(t, { isolate } as never), expected, `responder: ${shown}`);
+  }
+});
+
+test('serverId, cache and mime: a value that would reach a header as it is throws when the handler is created (johnhenry/sitefile#366)', async () => {
+  const t = treeOf({ '/index.html': 'home', '/a.css': 'a{}' });
+  const usage = (detail: string | RegExp) => (e: unknown): boolean => {
+    const err = e as { code?: string; detail?: string };
+    assert.equal(err.code, 'E_USAGE');
+    if (typeof detail === 'string') assert.equal(err.detail, detail);
+    else assert.match(err.detail ?? '', detail);
+    return true;
+  };
+  for (const serverId of ['a\nb', 'a\r\nx-evil: 1', 'caf\u00e9', '\u2603', ' padded ', {}]) {
+    assert.throws(() => createSiteHandler(t, { serverId } as never), usage('serverId expects printable ASCII characters (it is sent as the x-sitefile-server header)'), JSON.stringify(serverId));
+  }
+  assert.equal((await get(createSiteHandler(t, { serverId: '0123456789ab' }), at('/'))).headers.get('x-sitefile-server'), '0123456789ab');
+  assert.equal((await get(createSiteHandler(t, { serverId: '' }), at('/'))).headers.get('x-sitefile-server'), null);
+
+  for (const [cache, detail] of [
+    [{ maxAge: 'abc' }, "cache.maxAge expects a whole number of seconds (0 or more), got 'abc'"],
+    [{ maxAge: -1 }, 'cache.maxAge expects a whole number of seconds (0 or more), got -1'],
+    [{ maxAge: 1.5 }, 'cache.maxAge expects a whole number of seconds (0 or more), got 1.5'],
+    [{ maxAge: NaN }, 'cache.maxAge expects a whole number of seconds (0 or more), got NaN'],
+    [{ maxAgeHtml: '60\r\nx-evil: 1' }, "cache.maxAgeHtml expects a whole number of seconds (0 or more), got '60\r\nx-evil: 1'"],
+    [{ maxAgeHtml: Infinity }, 'cache.maxAgeHtml expects a whole number of seconds (0 or more), got Infinity'],
+    ['1h', "cache expects an object ({ maxAge, immutable, maxAgeHtml }), got '1h'"],
+  ] as const) {
+    assert.throws(() => createSiteHandler(t, { cache } as never), usage(detail), detail);
+  }
+  const cached = createSiteHandler(t, { cache: { maxAge: 0, maxAgeHtml: 60, immutable: true } });
+  assert.equal((await get(cached, at('/'))).headers.get('cache-control'), 'public, max-age=60');
+  assert.equal((await get(cached, at('/a.css'))).headers.get('cache-control'), 'public, max-age=0, immutable');
+
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 'text/css\r\nx-evil: 1']]) }), usage("mime expects a content type such as text/plain for 'css', got 'text/css\r\nx-evil: 1'"));
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 'css']]) }), usage("mime expects a content type such as text/plain for 'css', got 'css'"));
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 5]]) } as never), usage("mime expects a content type such as text/plain for 'css', got 5"));
+  assert.throws(() => createSiteHandler(t, { mime: { css: 'text/css' } } as never), usage('mime expects a Map of extension to content type, got an object'));
+  const typed = createSiteHandler(t, { mime: new Map([['css', 'text/x-css; charset=utf-8']]) });
+  assert.equal((await get(typed, at('/a.css'))).headers.get('content-type'), 'text/x-css; charset=utf-8');
+
+  // base and rewriteBase that are not strings are the same usage error, not a TypeError
+  assert.throws(() => createSiteHandler(t, { base: 5 } as never), usage('base expects a path such as /repo/, got 5'));
+  assert.throws(() => createSiteHandler(t, { rewriteBase: {} } as never), usage('rewriteBase expects the production URL such as https://example.com/, got an object'));
+
+  // lastModified is read per request: a value that is not a time is no time, never "Invalid Date"
+  for (const bad of [NaN, Infinity, 'yesterday', 1e300]) {
+    const r = await get(createSiteHandler(t, { lastModified: () => bad as number }), at('/'));
+    assert.deepEqual([r.status, r.headers.get('last-modified')], [200, null], String(bad));
+  }
+  assert.equal((await get(createSiteHandler(t, { lastModified: () => 1_700_000_000 }), at('/'))).headers.get('last-modified'), 'Tue, 14 Nov 2023 22:13:20 GMT');
+});
+
 test('base given as a function: checked once at construction; a later value it cannot normalize answers 500, never the whole site', async () => {
   const t = treeOf({ '/index.html': 'home' });
   let value: string | undefined = 'repo';

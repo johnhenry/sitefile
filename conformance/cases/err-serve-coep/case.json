@@ -1,0 +1,7 @@
+{
+  "steps": [
+    ["serve", "--respond-stdin", "--isolate", "--coep", "bogus", "${CTX}/site"],
+    ["serve", "--respond-stdin", "--isolate", "--coep", "true", "${CTX}/site"],
+    ["serve", "--respond-stdin", "--coep", "require-corp", "${CTX}/site"]
+  ]
+}

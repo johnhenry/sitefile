@@ -351,6 +351,17 @@ test('--cors: Access-Control-Allow-Origin and OPTIONS preflights (johnhenry/site
   assert.equal(preflightHeaders(''), undefined);
 });
 
+test("createSiteServer: isolate true is 'require-corp', and a value that is not a policy throws before anything listens (johnhenry/sitefile#366)", async () => {
+  assert.throws(() => createSiteServer(tree, { isolate: 'bogus' } as never), { code: 'E_USAGE', detail: "isolate expects true, false, 'require-corp' or 'credentialless', got 'bogus'" });
+  const s = createSiteServer(tree, { isolate: true });
+  const { port } = await listen(s, '127.0.0.1', 0);
+  try {
+    assert.equal((await req(port, '/app.js')).headers['cross-origin-embedder-policy'], 'require-corp');
+  } finally {
+    await closeServer(s);
+  }
+});
+
 test('--isolate: COOP, COEP and CORP on every response (johnhenry/sitefile#197)', async () => {
   for (const coep of ['require-corp', 'credentialless'] as const) {
     const s = createSiteServer(tree, { isolate: coep });

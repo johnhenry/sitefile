@@ -19,6 +19,7 @@ import {
   FORBIDDEN_HOST_PAGE,
   FORBIDDEN_PAGE,
   hostAllowed,
+  MIME_VALUE,
   originForm,
   RELOAD_PATH,
   RELOAD_SCRIPT,
@@ -664,9 +665,6 @@ export function parseThrottle(value: string): Throttle | undefined {
   if (!m || Number(m[1]) === 0) return undefined;
   return { bytesPerSecond: Number(m[1]) * 125, latencyMs: Number(m[2] ?? 0) };
 }
-
-/** A content type `--mime` accepts: `type/subtype`, then optional parameters, printable ASCII. */
-const MIME_VALUE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*( *;[\x20-\x7e]*)?$/;
 
 /** `--mime ext=type` (a leading `.` is dropped; the extension is lowercased), else undefined. */
 export function parseMimeFlag(value: string): [string, string] | undefined {

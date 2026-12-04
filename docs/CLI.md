@@ -1924,8 +1924,8 @@ already normalized.
 | `base`, `hideBase` | `--base`, `--random-route`. The handler normalizes `base` itself (`repo`, `/repo`, `/repo/` and a URL's path are the same) and **throws** when it cannot: it never serves the whole site at `/` for a prefix it did not understand. A function is read per request and checked once at construction; a later value it cannot normalize answers `500`. |
 | `rewriteBase` | `--rewrite-base`: normalized like the flag, and **throws** for anything but an http(s) URL with a host. |
 | `allowedHosts` | Host names the `Host` header may carry (`localhost`, `*.localhost` and IP addresses always; others by name, `.example.com` for the name and its subdomains, `*` for all). **Unset, the `Host` header is not read at all**: the origin that `rewriteBase` writes into HTML, CSS and XML is the request URL's (scheme included). Set, the header is checked (any other host gets the `403` page the CLI gives) and is then the host written; the scheme is still the URL's. |
-| `profile`, `country`, `cors`, `cache`, `compress`, `mime`, `noindex`, `devNotFound`, `serverId`, `lastModified` | `--host-profile` and `--html-handling` (a `RoutingProfile`), `--country`, `--cors`, `--max-age` and friends, `--compress`, `--mime`, `X-Robots-Tag`, near-miss 404 pages, `x-sitefile-server`, `Last-Modified` |
-| `isolate` | `--isolate`, but **not a boolean**: the value is the `Cross-Origin-Embedder-Policy` to send, `'require-corp'` (what `--isolate` alone means) or `'credentialless'` (`--coep credentialless`). The type allows nothing else and the value is not checked at run time: from plain JavaScript, `isolate: true` is written into the header as it is and the answer is a `500` (johnhenry/sitefile#366). |
+| `profile`, `country`, `cors`, `cache`, `compress`, `mime`, `noindex`, `devNotFound`, `serverId`, `lastModified` | `--host-profile` and `--html-handling` (a `RoutingProfile`), `--country`, `--cors`, `--max-age` and friends, `--compress`, `--mime`, `X-Robots-Tag`, near-miss 404 pages, `x-sitefile-server`, `Last-Modified`. The three whose value is sent in a header are checked when the handler is created and **throw** like `base`: an age in `cache` that is not a whole number of seconds (0 or more), a `mime` entry that is not a content type (`type/subtype`, optional parameters, printable ASCII; `mime` is a `Map`), a `serverId` that is not printable ASCII. A `lastModified` that returns something that is not a time sends no `Last-Modified`. |
+| `isolate` | `--isolate`. The value is the `Cross-Origin-Embedder-Policy` to send: `'require-corp'` or `'credentialless'` (`--coep credentialless`). `true` is `'require-corp'`, which is what `--isolate` alone means on the command line; `false`, `null` and leaving it out are off. Any other value **throws** when the handler is created (`isolate expects true, false, 'require-corp' or 'credentialless', got 'bogus'`), like `base`: it is never written into the header as it is. |
 | `content` | file bytes read on demand, for a zip served in place |
 | `proxy` | proxy rules, below. Without it every proxy rule is a `502`. |
 
@@ -2006,8 +2006,10 @@ rules parsed once) is the same function with no I/O. `handle_request` and `respo
 (the `Host` allow-list and authentication), then the live-reload endpoints (`/__sitefile/reload` and `reload.js`, which are the
 adapter's in both implementations), then `respond_site_operator` (the command-line server's flavour: a failed proxy
 request's `502` body names the cause, an upstream redirect and `set-cookie` are passed on, and the `Host` header is the
-origin written). `check_options` refuses a `base` or `rewrite_base` that cannot be normalized (`listen` and `serve
---respond-stdin` call it; a handler used without it answers `500`). Its proxy policy is the `FetchPolicy` of
+origin written). `check_options` refuses a `base` or `rewrite_base` that cannot be normalized, an `isolate` that is not `require-corp` or
+`credentialless` (the option is an `Option<String>` there, with no boolean form), a `server_id` that is not printable ASCII and a
+`mime` entry that is not a content type (`listen` and `serve --respond-stdin` call it; a handler used without it answers `500`
+and never sends the value). Its proxy policy is the `FetchPolicy` of
 `ServeProxy`, which resolves names (the default allows only public https addresses and no host). `Response::body`
 is a `Body`: owned bytes, or `Body::Shared`, a window `start..end` onto the tree's bytes that a whole file and a byte
 range both are, so nothing is copied. The conformance runner (`conformance/servers.mjs`) sends every `serve` case's

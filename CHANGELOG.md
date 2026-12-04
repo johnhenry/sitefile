@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **`createSiteHandler` checks `isolate`** (johnhenry/sitefile#366, PR #372): `isolate: true` answered every request with
+  `500` and `cross-origin-embedder-policy: true`, and any other string was sent as the policy, which a browser
+  ignores, so the page was silently not isolated. `true` now means `'require-corp'` (what `--isolate` alone means),
+  `false`, `null` and leaving it out are off, and anything else throws `E_USAGE` when the handler (or
+  `createSiteServer`) is created, like `base` and `rewriteBase`: `isolate expects true, false, 'require-corp' or
+  'credentialless', got 'bogus'`. The same goes for the other options whose value is sent in a header: a `cache`
+  age that is not a whole number of seconds, a `mime` entry that is not a content type, a `serverId` that is not
+  printable ASCII (each was a `500`, a rejected promise or a header a browser ignores); a `base` that is not a string
+  is that usage error instead of a `TypeError`, and a `lastModified` that is not a time sends no `Last-Modified`
+  instead of `Invalid Date`. Rust: `server::check_options` (so `listen` and `serve --respond-stdin`) refuses an
+  `isolate` that is not `require-corp` or `credentialless`, a `server_id` that is not printable ASCII and a `mime`
+  entry that is not a content type, and a handler used without it answers `500` and never writes the value (a
+  line break in one used to start another header). The command line could not pass any of these: `--coep`,
+  `--mime` and the Compose label were checked already.
 - Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said
