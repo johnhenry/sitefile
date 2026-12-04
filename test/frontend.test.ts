@@ -206,8 +206,10 @@ test('engine: docker build of examples/hello through the BuildKit frontend gives
 
   // Two platforms: one index, the site layer shared.
   const multi = path.join(out, 'multi');
-  const b3 = await build(path.join(hello, 'Sitefile'), hello, ['--platform', 'linux/amd64,linux/arm64', '--output', `type=oci,dest=${multi},tar=false`]);
+  const b3 = await build(path.join(hello, 'Sitefile'), hello, ['--no-cache', '--platform', 'linux/amd64,linux/arm64', '--output', `type=oci,dest=${multi},tar=false`]);
   assert.equal(b3.code, 0, b3.stderr);
+  // The build step ran once, on the builder's own platform, not once per platform of the image.
+  assert.equal(b3.stderr.match(/Exported 2 files/g)?.length, 1, b3.stderr);
   const m = await readLayout(multi);
   assert.deepEqual(m.images.map((i) => i.config.architecture).sort(), ['amd64', 'arm64']);
   assert.equal(m.images[0]!.layers[0]!.digest, m.images[1]!.layers[0]!.digest);

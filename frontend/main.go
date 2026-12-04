@@ -385,7 +385,10 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 	src := local(contextName, "the build context")
 	// The recipe and the lockfile next to it (the CLI looks for Sitefile.lock there).
 	recipe := local(recipeName, "the recipe "+o.filename, llb.FollowPaths([]string{o.filename, "Sitefile.lock"}))
-	tools := llb.Image(image, llb.WithCustomName("[sitefile] the frontend image "+image))
+	// The steps run this program's own image on the platform this program runs on, whatever
+	// platform the build is for: the site's files do not depend on it.
+	native := platforms.Normalize(platforms.DefaultSpec())
+	tools := llb.Image(image, llb.Platform(native), llb.WithCustomName("[sitefile] the frontend image "+image))
 
 	// run is one step: the CLI, from this image, on the context. The context and recipe mounts
 	// are writable but thrown away (Sitefile.lock is read; a new one is not kept).
@@ -395,6 +398,7 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 			return llb.State{}, err
 		}
 		ro := []llb.RunOption{
+			llb.Platform(native),
 			llb.Args([]string{self, "step"}),
 			llb.AddEnv(stepEnv, string(conf)),
 			llb.AddEnv("SITEFILE_HOME", "/var/cache/sitefile"),
