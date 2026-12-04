@@ -1,0 +1,3 @@
+services:
+  a:
+    image: "a:${SF_NOT_SET_ANYWHERE:?the tag}"

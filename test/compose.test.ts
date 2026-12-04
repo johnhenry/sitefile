@@ -8,6 +8,7 @@ import net from 'node:net';
 import path from 'node:path';
 import { composeFromServers, composeOrder, composeSite, isComposeDefinition, parseComposeDefinition, profileSelected, type ComposeSite } from '../src/compose-file.js';
 import { isSitefileError } from '../src/errors.js';
+import { loadProjectFile } from '../src/servers-file.js';
 import { parseYaml } from '../src/yaml.js';
 import { makeSite, repoRoot, runCli, tmpDir } from './helpers/cli.js';
 
@@ -304,7 +305,7 @@ test('a Compose file: which services are sites, labels, ports, ignored keys once
       'name: demo',
       'x-common:',
       '  restart: always',
-      'include: [other.yaml]',
+      'models: {}',
       'services:',
       '  docs:',
       '    restart: always',
@@ -335,7 +336,7 @@ test('a Compose file: which services are sites, labels, ports, ignored keys once
   );
   const r = await runCli(h, ['up'], dir);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, 'warning: compose.yaml: ignored (no meaning for a site): include, restart, container_name\n');
+  assert.equal(r.stderr, 'warning: compose.yaml: ignored (no meaning for a site): models, restart, container_name\n');
   assert.match(r.stdout, /^Started docs [^\n]*\nStarted app [^\n]*\nLeft for a container engine: nginx \(image nginx\), off \(image site:1\), worker \(build \.\/docs\)\n$/);
   const res = await fetch(urlOf(r.stdout, 'docs'));
   assert.equal(res.headers.get('cross-origin-embedder-policy'), 'credentialless');
@@ -654,4 +655,133 @@ test('names on the command line: up starts them and what they depend on, down an
   assert.match(r.stderr, /^error\[E_NOT_FOUND\]: sitefile\.servers\.yaml: no such server: web \(servers: docs, app\)\n$/);
   r = await runCli(h, ['down', 'app'], dir);
   assert.match(r.stdout, /^Removed app \([0-9a-f]{12}\)\n$/);
+});
+
+test('include and extends: included services come up from their own folders, extends merges, paths stay inside the project (issue #359)', async () => {
+  const h = await home();
+  const dir = await project(
+    [
+      'include:',
+      '  - ./docs/compose.yaml',
+      '  - path: parts/api.yaml',
+      '    project_directory: ./api',
+      '    env_file: ./api/dev.env',
+      'services:',
+      '  base:',
+      '    image: nginx:alpine',
+      '    labels:',
+      '      dev.sitefile.site: "true"',
+      '      com.example.team: web',
+      '    volumes: ["./app:/usr/share/nginx/html:ro"]',
+      '    profiles: [never]',
+      '  app:',
+      '    extends: base',
+      '    labels: ["dev.sitefile.serve.spa=true"]',
+      '    profiles: [extra]',
+      '  theme:',
+      '    extends: { file: ./common/base.yaml, service: site }',
+      '',
+    ].join('\n'),
+  );
+  const write = async (rel: string, text: string): Promise<void> => {
+    await fs.mkdir(path.dirname(path.join(dir, rel)), { recursive: true });
+    await fs.writeFile(path.join(dir, rel), text);
+  };
+  // The included file's folder is docs/, so its ./public is docs/public; its .env is docs/.env.
+  await write('docs/compose.yaml', 'services:\n  manual:\n    volumes: ["./public:/site:ro"]\n    labels:\n      com.example.tag: "${SF_T_TAG}"\n');
+  await write('docs/.env', 'SF_T_TAG=from-docs-env\n');
+  await write('docs/public/index.html', 'manual page');
+  await write('parts/api.yaml', 'services:\n  api:\n    volumes: ["./site:/site:ro"]\n    labels:\n      com.example.tag: "${SF_T_API:?set in api/dev.env}"\n');
+  await write('api/dev.env', 'SF_T_API=dev\n');
+  await write('api/site/index.html', 'api page');
+  await write('common/base.yaml', 'services:\n  site:\n    image: nginx:alpine\n    labels:\n      dev.sitefile.site: "true"\n    volumes: ["./public:/usr/share/nginx/html:ro"]\n');
+  await write('common/public/index.html', 'common page');
+  let r = await runCli(h, ['up', '--profile', 'extra'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  // Included services first, in include order; base is in a profile that is not active; app got base's folder and image.
+  assert.deepEqual([...r.stdout.matchAll(/^Started (\w+) /gm)].map((m) => m[1]), ['manual', 'api', 'app', 'theme']);
+  assert.equal(await (await fetch(urlOf(r.stdout, 'manual'))).text(), 'manual page');
+  assert.equal(await (await fetch(urlOf(r.stdout, 'api'))).text(), 'api page');
+  assert.equal(await (await fetch(urlOf(r.stdout, 'theme'))).text(), 'common page');
+  // The labels of base and app merged (a list onto a mapping): app is a site and has the SPA fallback.
+  assert.equal((await navigate(urlOf(r.stdout, 'app') + 'no/such/page')).text, 'app page');
+  // down reads the names of the file itself, and removes everything the file started.
+  r = await runCli(h, ['down'], dir);
+  assert.equal([...r.stdout.matchAll(/^Removed /gm)].length, 4);
+
+  // Paths must stay inside the project directory, also through a symbolic link; --allow-outside lifts that.
+  const outside = await tmpDir('sitefile-compose-outside-');
+  await fs.mkdir(path.join(outside, 'site'));
+  await fs.writeFile(path.join(outside, 'site', 'index.html'), 'outside page');
+  await fs.writeFile(path.join(outside, 'compose.yaml'), 'services:\n  far:\n    volumes: ["./site:/site:ro"]\n');
+  await fs.symlink(path.join(outside, 'compose.yaml'), path.join(dir, 'link.yaml'));
+  const refused = (what: string, written: string): RegExp => new RegExp(`^error\\[E_PATH_ESCAPE\\]: compose\\.yaml: ${what} '${written.replace(/[.\\/]/g, '\\$&')}' is outside the project directory \\(pass --allow-outside to allow it\\)\\n$`);
+  for (const [yaml, err] of [
+    [`include: ["${outside}/compose.yaml"]\nservices: {}\n`, refused('include', `${outside}/compose.yaml`)],
+    ['include: [../elsewhere.yaml]\nservices: {}\n', refused('include', '../elsewhere.yaml')],
+    ['include: [./link.yaml]\nservices: {}\n', refused('include', './link.yaml')],
+    ['include:\n  - path: ./docs/compose.yaml\n    project_directory: ..\nservices: {}\n', refused('include.project_directory', '..')],
+    ['include:\n  - path: ./docs/compose.yaml\n    env_file: /etc/hosts\nservices: {}\n', refused('include.env_file', '/etc/hosts')],
+    [`services:\n  a:\n    extends: { service: far, file: "${outside}/compose.yaml" }\n`, refused('extends.file', `${outside}/compose.yaml`)],
+  ] as const) {
+    await fs.writeFile(path.join(dir, 'compose.yaml'), yaml);
+    r = await runCli(h, ['up'], dir);
+    assert.equal(r.code, 1, yaml);
+    assert.match(r.stderr, err);
+    assert.equal(r.stdout, '');
+  }
+  await fs.writeFile(path.join(dir, 'compose.yaml'), `include: ["${outside}/compose.yaml"]\nservices:\n  near:\n    extends: { service: far, file: "${outside}/compose.yaml" }\n`);
+  r = await runCli(h, ['up', '--allow-outside'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  // The included service is served from its own folder, and the extended one's relative path was made absolute there.
+  assert.equal(await (await fetch(urlOf(r.stdout, 'far'))).text(), 'outside page');
+  assert.equal(await (await fetch(urlOf(r.stdout, 'near'))).text(), 'outside page');
+  assert.equal((await runCli(h, ['down'], dir)).code, 0);
+  assert.equal((await runCli(h, ['servers', '-a', '--json'])).stdout.trim(), '[]');
+});
+
+test('extends: mappings merge, sequences append, a volume with the same container path replaces, the rest is replaced', async () => {
+  const dir = await project(
+    [
+      'services:',
+      '  base:',
+      '    image: base:1',
+      '    build: { context: ./ctx, args: { A: "1", B: "2" } }',
+      '    labels: ["one=1", "two=2"]',
+      '    profiles: [a, b]',
+      '    ports: ["8080:80"]',
+      '    volumes: ["./base:/site:ro", "./data:/data"]',
+      '    depends_on: [other]',
+      '  mid:',
+      '    extends: base',
+      '    image: mid:1',
+      '    build: { args: { B: "3", C: "4" }, target: site }',
+      '    labels: { two: "II", three: "3" }',
+      '    profiles: [b, c]',
+      '    volumes: ["./mid:/site"]',
+      '  top:',
+      '    extends: { service: mid }',
+      '    ports: ["8080:80", "8081:80"]',
+      '    depends_on: [base]',
+      '  other:',
+      '    image: other:1',
+      '',
+    ].join('\n'),
+  );
+  const read = await loadProjectFile(path.join(dir, 'compose.yaml'));
+  assert.ok(read.kind === 'compose');
+  const raw = Object.fromEntries(read.file.services.map((s) => [s.name, s.raw]));
+  assert.deepEqual(raw['mid'], {
+    image: 'mid:1',
+    build: { context: './ctx', args: { A: '1', B: '3', C: '4' }, target: 'site' },
+    labels: { one: '1', two: 'II', three: '3' },
+    profiles: ['a', 'b', 'c'],
+    ports: ['8080:80'],
+    volumes: ['./data:/data', './mid:/site'],
+    depends_on: ['other'],
+  });
+  assert.deepEqual(raw['top']?.['ports'], ['8080:80', '8081:80']);
+  assert.deepEqual(raw['top']?.['depends_on'], ['other', 'base']);
+  assert.equal(raw['top']?.['extends'], undefined);
+  assert.deepEqual(read.file.services.find((s) => s.name === 'top')?.dependsOn, ['other', 'base']);
 });

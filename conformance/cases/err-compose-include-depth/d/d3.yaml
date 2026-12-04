@@ -1,0 +1,4 @@
+include: [./d4.yaml]
+services:
+  d3:
+    image: a:1
