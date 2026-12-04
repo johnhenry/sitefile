@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site:ro"]
+    ports:
+      - "${SF_NOT_SET_ANYWHERE:?set the port}:80"

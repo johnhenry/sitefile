@@ -1,0 +1,12 @@
+{
+  "steps": [
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "docs",
+      "web"
+    ]
+  ],
+  "stderr": true
+}

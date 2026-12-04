@@ -229,15 +229,17 @@ export function composeClosure(file: ComposeFile, names: readonly string[]): Set
 }
 
 /**
- * `names` (in file order) so that every service comes after the services it depends on; a dependency that is
- * not in `names` is skipped. The file has no cycle ({@link parseComposeDefinition}).
+ * `names` (in file order) so that every service comes after the services it depends on, directly or through
+ * services that are not in `names` (which are left out). The file has no cycle ({@link parseComposeDefinition}).
  */
 export function composeOrder(file: ComposeFile, names: readonly string[]): string[] {
   const out: string[] = [];
+  const seen = new Set<string>();
   const visit = (name: string): void => {
-    if (out.includes(name) || !names.includes(name)) return;
+    if (seen.has(name)) return;
+    seen.add(name);
     for (const d of file.services.find((s) => s.name === name)?.dependsOn ?? []) visit(d);
-    out.push(name);
+    if (names.includes(name)) out.push(name);
   };
   for (const n of names) visit(n);
   return out;

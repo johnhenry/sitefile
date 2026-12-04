@@ -1,0 +1,30 @@
+# Anchors, merge keys and interpolation in a Compose file (issue #359).
+x-site: &site
+  image: nginx:alpine
+  labels: &labels
+    dev.sitefile.site: "true"
+    com.example.team: web
+x-ports: &free ["127.0.0.1:${SF_PORT:-0}:80"]
+services:
+  docs:
+    <<: *site
+    volumes: ["./docs:/usr/share/nginx/html:ro"]
+    ports: *free
+  app:
+    <<: *site
+    volumes:
+      - ./app:/usr/share/nginx/html:ro
+    labels:
+      <<: *labels
+      dev.sitefile.serve.spa: "${SF_SPA:-false}"
+    depends_on: [api]
+  api:
+    image: example/api:${SF_API_TAG}
+    environment:
+      PRICE: 5$$
+    depends_on:
+      - docs
+  extra:
+    <<: [*site]
+    volumes: ["./docs:/usr/share/nginx/html:ro"]
+    profiles: ["${SF_PROFILE-extra}"]

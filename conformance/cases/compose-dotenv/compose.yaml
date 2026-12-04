@@ -1,0 +1,9 @@
+services:
+  docs:
+    volumes: ["${SF_DOCS:?where the docs are}:/site:ro"]
+    ports: ["127.0.0.1:${SF_PORT}:80"]
+    labels:
+      dev.sitefile.serve.spa: "$SF_SPA"
+  extra:
+    volumes: ["./docs:/site:ro"]
+    profiles: [extra]

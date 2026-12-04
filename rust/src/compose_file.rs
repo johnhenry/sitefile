@@ -409,23 +409,34 @@ pub fn compose_closure(file: &ComposeFile, names: &[String]) -> Vec<String> {
     out
 }
 
-/// `names` (in file order) so that every service comes after the services it depends on; a
-/// dependency that is not in `names` is skipped. The file has no cycle ([`parse_compose_definition`]).
+/// `names` (in file order) so that every service comes after the services it depends on, directly
+/// or through services that are not in `names` (which are left out). The file has no cycle
+/// ([`parse_compose_definition`]).
 pub fn compose_order(file: &ComposeFile, names: &[String]) -> Vec<String> {
-    fn visit(name: &str, file: &ComposeFile, names: &[String], out: &mut Vec<String>) {
-        if out.iter().any(|n| n == name) || !names.iter().any(|n| n == name) {
+    fn visit(
+        name: &str,
+        file: &ComposeFile,
+        names: &[String],
+        seen: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        if seen.iter().any(|n| n == name) {
             return;
         }
+        seen.push(name.to_string());
         if let Some(s) = file.services.iter().find(|s| s.name == name) {
             for d in &s.depends_on {
-                visit(d, file, names, out);
+                visit(d, file, names, seen, out);
             }
         }
-        out.push(name.to_string());
+        if names.iter().any(|n| n == name) {
+            out.push(name.to_string());
+        }
     }
     let mut out = Vec::new();
+    let mut seen = Vec::new();
     for n in names {
-        visit(n, file, names, &mut out);
+        visit(n, file, names, &mut seen, &mut out);
     }
     out
 }
