@@ -1,5 +1,5 @@
-//! The library API for embedders (johnhenry/sitefile#153): what sitefile
-//! Desktop's `sfd-local` calls instead of copying CLI code. Everything here
+//! The library API for embedders (johnhenry/sitefile#153): what Sitefile
+//! Desktop calls instead of copying CLI code. Everything here
 //! passes its store home explicitly; `SITEFILE_HOME` is pointed at an empty
 //! directory first, so a test that fell back to the environment would fail
 //! (and could never touch `~/.sitefile`).
