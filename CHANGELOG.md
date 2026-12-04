@@ -12,9 +12,9 @@
   layer digest and image ID. An image BuildKit exports has the same files in its site layer but not the same layer
   digest, because BuildKit writes the layer's tar and gzip itself. `--build-arg` is `--build-arg`, `--secret` is
   `--secret`, and the network, plain http, private addresses and JavaScript plugins are each an explicit
-  `SITEFILE_FRONTEND_…` build argument, off by default: a recipe cannot grant itself anything. **The image is not
-  published yet**, so for now it is built from a checkout (`frontend/Dockerfile`, for `linux/amd64` and
-  `linux/arm64`). The gateway client is a small Go program, confined to `frontend/` and built only inside Docker;
+  `SITEFILE_FRONTEND_…` build argument, off by default: a recipe cannot grant itself anything. The image is
+  `ghcr.io/johnhenry/sitefile-frontend:<version>`, pushed for `linux/amd64` and `linux/arm64` with each release
+  (`.github/workflows/release-frontend.yml`), or built from a checkout (`frontend/Dockerfile`). The gateway client is a small Go program, confined to `frontend/` and built only inside Docker;
   it never reads a recipe. See [docs/DOCKER.md](docs/DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend).
 - **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
   the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe

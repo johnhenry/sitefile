@@ -1,0 +1,188 @@
+# .github/workflows/release-frontend.yml -- the BuildKit frontend image
+# (frontend/, docs/DOCKER.md section 6), built for linux/amd64 and linux/arm64
+# and pushed to the GitHub container registry for a release
+# (johnhenry/sitefile#343).
+#
+# Like release-binaries.yml this is NOT the publish workflow: npm publishing
+# stays in publish.yml. This one runs after a successful publish and pushes
+#   ghcr.io/<owner>/sitefile-frontend:<version>  and  :latest
+# when the Release v<version> exists and the registry has no image for that
+# version yet (the publish run is a no-op on most pushes to main).
+#
+# Triggers (the same three as release-binaries.yml, for the same reasons):
+#   - workflow_run of "Publish to npm";
+#   - release: published -- a Release created by hand;
+#   - workflow_dispatch -- build an existing tag. `dry_run` (default true)
+#     builds both platforms and pushes nothing.
+#
+# The first push creates the package as private: its visibility is set once,
+# by hand, in the package's settings (a frontend image is only useful public).
+name: Release frontend image
+
+on:
+  workflow_run:
+    workflows: ["Publish to npm"]
+    types: [completed]
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build, e.g. v0.0.10"
+        required: true
+        type: string
+      dry_run:
+        description: "Build both platforms without pushing anything"
+        required: false
+        type: boolean
+        default: true
+
+# One image build at a time; never cancel one halfway through a push.
+concurrency:
+  group: release-frontend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/sitefile-frontend
+
+jobs:
+  image:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+    steps:
+      - id: r
+        name: Resolve the tag and whether to build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          dry_run=false
+          case "$EVENT" in
+            release) tag="$RELEASE_TAG" ;;
+            workflow_dispatch)
+              tag="$INPUT_TAG"
+              [ "$INPUT_DRY_RUN" = "false" ] || dry_run=true ;;
+            workflow_run)
+              version=$(gh api "repos/$REPO/contents/package.json?ref=$HEAD_SHA" --jq .content | base64 -d | jq -r .version)
+              tag="v$version" ;;
+            *) echo "::error::unexpected event $EVENT"; exit 1 ;;
+          esac
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "::error::tag '$tag' is not v<version>"; exit 1 ;;
+          esac
+          build=true
+          if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+            if [ "$EVENT" = workflow_run ]; then
+              echo "::notice::No release $tag (publish was a no-op); nothing to build."
+              build=false
+            else
+              echo "::error::No release $tag"; exit 1
+            fi
+          fi
+          # A release from before the frontend existed has no frontend/ to build.
+          # After a push to main that is the usual case until the next release,
+          # so it is not an error there.
+          if [ "$build" = true ] && ! gh api "repos/$REPO/contents/frontend/Dockerfile?ref=$tag" >/dev/null 2>&1; then
+            if [ "$EVENT" = workflow_run ]; then
+              echo "::notice::Release $tag has no frontend/Dockerfile (it predates the frontend); nothing to build."
+              build=false
+            else
+              echo "::error::Release $tag has no frontend/Dockerfile"; exit 1
+            fi
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "dry_run=$dry_run"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$tag dry_run=$dry_run build=$build"
+
+      - uses: actions/checkout@v4
+        if: steps.r.outputs.build == 'true'
+        with:
+          ref: ${{ steps.r.outputs.tag }}
+
+      # A docker-container builder: the default one cannot build two platforms
+      # into one image. No emulation is needed: frontend/Dockerfile compiles on
+      # the runner's architecture for the target one.
+      - name: Create the builder and log in
+        if: steps.r.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          docker buildx create --name release --driver docker-container --use --bootstrap
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - id: exists
+        name: Is this version already in the registry?
+        if: steps.r.outputs.build == 'true'
+        env:
+          VERSION: ${{ steps.r.outputs.version }}
+          OWNER_IMAGE: ${{ env.IMAGE }}
+        run: |
+          set -euo pipefail
+          # ghcr.io names are lower case, whatever the owner's name is.
+          name=$(echo "$OWNER_IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "image=$name" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$name:$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$name:$VERSION is already published; it is not replaced."
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "push=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build (and push) linux/amd64 and linux/arm64
+        if: steps.r.outputs.build == 'true' && (steps.exists.outputs.push == 'true' || steps.r.outputs.dry_run == 'true')
+        env:
+          IMAGE_NAME: ${{ steps.exists.outputs.image }}
+          VERSION: ${{ steps.r.outputs.version }}
+          TAG: ${{ steps.r.outputs.tag }}
+          REPO: ${{ github.repository }}
+          PUSH: ${{ steps.r.outputs.dry_run != 'true' && steps.exists.outputs.push == 'true' }}
+        run: |
+          set -euo pipefail
+          args=(
+            -f frontend/Dockerfile
+            --platform "linux/amd64,linux/arm64"
+            --label "org.opencontainers.image.source=https://github.com/$REPO"
+            --label "org.opencontainers.image.version=$VERSION"
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
+            --label "org.opencontainers.image.licenses=MIT"
+            -t "$IMAGE_NAME:$VERSION" -t "$IMAGE_NAME:latest"
+          )
+          if [ "$PUSH" = true ]; then
+            docker buildx build "${args[@]}" --push .
+          else
+            echo "::notice::Dry run for $TAG: building without pushing."
+            docker buildx build "${args[@]}" .
+          fi
+
+      # The published image builds examples/hello, the way a user would.
+      - name: Smoke test the published image
+        if: steps.r.outputs.build == 'true' && steps.r.outputs.dry_run != 'true' && steps.exists.outputs.push == 'true'
+        env:
+          IMAGE_NAME: ${{ steps.exists.outputs.image }}
+          VERSION: ${{ steps.r.outputs.version }}
+        run: |
+          set -euo pipefail
+          docker buildx build --build-arg "BUILDKIT_SYNTAX=$IMAGE_NAME:$VERSION" \
+            --build-arg SITEFILE_FRONTEND_OUTPUT=export --output type=local,dest=out \
+            -f examples/hello/Sitefile examples/hello
+          grep -q 'Welcome to Hello' out/index.html

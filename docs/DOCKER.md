@@ -100,8 +100,9 @@ Docker's builder lets a build file name the program that reads it, in a first-li
 `frontend/` in this repository is such a program for recipes: BuildKit pulls the frontend image and hands it the
 build, so a machine that has Docker and nothing else builds a Sitefile.
 
-> **The image is not published yet.** Until it is, `<frontend image>` below is an image you build yourself
-> ([How the image is built](#how-the-image-is-built)); once it is, it is one public name.
+`<frontend image>` below is `ghcr.io/johnhenry/sitefile-frontend:<version>` (or `:latest`), published for
+`linux/amd64` and `linux/arm64` with each release, or an image you build yourself
+([How the image is built](#how-the-image-is-built)).
 
 ```
 # syntax=<frontend image>
@@ -223,5 +224,6 @@ client BuildKit talks to, about 650 lines of Go), and the result is those two pr
 docker buildx build -f frontend/Dockerfile --platform linux/amd64,linux/arm64 -t <registry>/sitefile-frontend:<version> --push .
 ```
 
-`test/frontend.test.ts` does this for one platform against a throwaway local registry and builder, and runs
+`.github/workflows/release-frontend.yml` runs that command for each release, after the npm publish, and then
+builds `examples/hello` through the image it pushed. `test/frontend.test.ts` does it for one platform against a throwaway local registry and builder, and runs
 `docker build` through the result; it runs with `npm test` when Docker with buildx is there.
