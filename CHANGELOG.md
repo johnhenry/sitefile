@@ -19,6 +19,19 @@
 - **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
   the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe
   gives them. Both implementations.
+- **A folder service in a Compose file is a valid Compose project** (johnhenry/sitefile#358, PR #360): Compose
+  requires an `image` or a `build` for every service, and a folder written with a bind mount alone made
+  `docker compose` refuse the whole file. `sitefile up --export compose` now writes a folder as
+  `image: "nginx:alpine"` with the folder mounted read-only at `/usr/share/nginx/html`, target port 80 and the
+  `dev.sitefile.site: "true"` label, and the docs show that as the way to write one (or `build: ./dir` when the
+  folder holds a recipe). `sitefile up` serves the bind mount itself and never looks up, pulls or runs the image;
+  `ps` shows the folder. A folder with no image is served as before, and `up` adds one line on standard error:
+  `note: compose.yaml: docker compose would reject this file: no image or build for notes (add "image:
+  nginx:alpine" beside the folder; …)`. The stock image does not read `_redirects` or `_headers`. Both
+  implementations; conformance case `compose-folder-image` (a folder site, an image site and a database), whose
+  file `docker compose config` accepts, and step cases can now compare `warning:` and `note:` lines
+  (`"stderr": true`).
+
 - **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #357): the
   subset of Compose that means something for a site. `services.<name>.image` is the image to serve, `build` a
   context with a recipe (the server `serve -d --watch` starts: built in memory, rebuilt on change), `ports` the

@@ -12,7 +12,10 @@
 //!   app:
 //!     build: ./app                        # a context with a recipe: built, served and rebuilt on change
 //!   notes:
-//!     volumes: ["./notes:/site:ro"]       # a folder (or archive file) served as it is
+//!     image: nginx:alpine                 # what a container engine would run; never pulled here
+//!     volumes: ["./notes:/usr/share/nginx/html:ro"]   # a folder (or archive file) served as it is
+//!     labels:
+//!       dev.sitefile.site: "true"
 //!   db:
 //!     image: postgres:16                  # not a site: left for a container engine
 //! ```
@@ -44,6 +47,14 @@ pub const LABEL_SPA: &str = "dev.sitefile.serve.spa";
 pub const LABEL_ISOLATE: &str = "dev.sitefile.serve.isolate";
 /// `true` or `morph`, `full`, `false`, as `serve --reload […]`.
 pub const LABEL_RELOAD: &str = "dev.sitefile.serve.reload";
+
+/// What `up --export compose` writes beside a folder's bind mount so that the file is a valid
+/// Compose project for a container engine (issue #358): a stock static file server and its web
+/// root. sitefile serves the bind mount itself and never pulls or runs the image.
+pub const COMPOSE_FOLDER_IMAGE: &str = "nginx:alpine";
+pub const COMPOSE_FOLDER_TARGET: &str = "/usr/share/nginx/html";
+/// The port the stock image listens on.
+pub const COMPOSE_FOLDER_PORT: u16 = 80;
 
 const LABEL_NAMES: [&str; 4] = [LABEL_SITE, LABEL_SPA, LABEL_ISOLATE, LABEL_RELOAD];
 const LABEL_PREFIX: &str = "dev.sitefile.";
@@ -782,6 +793,12 @@ pub fn compose_site(file: &ComposeFile, s: &ComposeService) -> Result<ComposeSit
     })
 }
 
+/// Whether a site service is one a container engine would refuse: it serves a folder and names
+/// neither an `image` nor a `build` (`docker compose` rejects the whole file for that; issue #358).
+pub fn compose_folder_only(s: &ComposeService, site: &ComposeSite) -> bool {
+    site.folder.is_some() && site.image.is_none() && !compose_has_build(s)
+}
+
 /// A string as JSON, which is also a YAML double-quoted scalar.
 fn quoted(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_default()
@@ -818,28 +835,35 @@ pub struct ExportedServer {
 }
 
 /// The servers of a servers file as a Compose file (`sitefile up --export compose`): a path is a
-/// folder under `volumes` (mounted read-only at `/site`, a path no site reads), anything else an
-/// `image`; `publish` becomes one `ports` entry with the same published and target port; every
+/// folder under `volumes`, mounted read-only at the web root of a stock static file server named
+/// as the `image` ([`COMPOSE_FOLDER_IMAGE`]; a container engine needs one, sitefile serves the
+/// folder itself and never pulls it); anything else is an `image`. `publish` becomes one `ports`
+/// entry (the target is the stock image's port for a folder, the published port otherwise); every
 /// service carries `dev.sitefile.site`.
 pub fn compose_from_servers(servers: &[ExportedServer]) -> String {
     let mut lines: Vec<String> = vec!["services:".to_string()];
     for s in servers {
         lines.push(format!("  {}:", yaml_name(&s.name)));
-        if path_like(&s.source) {
+        let folder = path_like(&s.source);
+        if folder {
             // `dist/` and `~x` are relative to the file, as `./dist/` and `./~x` are.
             let source = if is_path(&s.source) {
                 s.source.clone()
             } else {
                 format!("./{}", s.source)
             };
+            lines.push(format!("    image: {}", quoted(COMPOSE_FOLDER_IMAGE)));
             lines.push("    volumes:".to_string());
             if source.contains(':') {
                 lines.push("      - type: bind".to_string());
                 lines.push(format!("        source: {}", quoted(&source)));
-                lines.push("        target: /site".to_string());
+                lines.push(format!("        target: {COMPOSE_FOLDER_TARGET}"));
                 lines.push("        read_only: true".to_string());
             } else {
-                lines.push(format!("      - {}", quoted(&format!("{source}:/site:ro"))));
+                lines.push(format!(
+                    "      - {}",
+                    quoted(&format!("{source}:{COMPOSE_FOLDER_TARGET}:ro"))
+                ));
             }
         } else {
             lines.push(format!("    image: {}", quoted(&s.source)));
@@ -850,10 +874,15 @@ pub fn compose_from_servers(servers: &[ExportedServer]) -> String {
             } else {
                 bind.host.clone()
             };
-            let entry = if bind.port == 0 {
-                format!("{host}::80")
+            let target = if folder {
+                COMPOSE_FOLDER_PORT
             } else {
-                format!("{host}:{}:{}", bind.port, bind.port)
+                bind.port
+            };
+            let entry = if bind.port == 0 {
+                format!("{host}::{COMPOSE_FOLDER_PORT}")
+            } else {
+                format!("{host}:{}:{target}", bind.port)
             };
             lines.push("    ports:".to_string());
             lines.push(format!("      - {}", quoted(&entry)));
@@ -1019,15 +1048,17 @@ mod tests {
             [
                 "services:",
                 "  docs:",
+                "    image: \"nginx:alpine\"",
                 "    volumes:",
-                "      - \"./docs/dist:/site:ro\"",
+                "      - \"./docs/dist:/usr/share/nginx/html:ro\"",
                 "    ports:",
-                "      - \"127.0.0.1:8081:8081\"",
+                "      - \"127.0.0.1:8081:80\"",
                 "    labels:",
                 "      dev.sitefile.site: \"true\"",
                 "  app:",
+                "    image: \"nginx:alpine\"",
                 "    volumes:",
-                "      - \"./dist/:/site:ro\"",
+                "      - \"./dist/:/usr/share/nginx/html:ro\"",
                 "    labels:",
                 "      dev.sitefile.site: \"true\"",
                 "      dev.sitefile.serve.spa: \"true\"",
@@ -1038,10 +1069,11 @@ mod tests {
                 "    labels:",
                 "      dev.sitefile.site: \"true\"",
                 "  \"on\":",
+                "    image: \"nginx:alpine\"",
                 "    volumes:",
                 "      - type: bind",
                 "        source: \"/srv/a:b\"",
-                "        target: /site",
+                "        target: /usr/share/nginx/html",
                 "        read_only: true",
                 "    ports:",
                 "      - \"0.0.0.0:80:80\"",
@@ -1060,7 +1092,7 @@ mod tests {
                 assert_eq!(s.site, Some(true));
                 (
                     s.name.clone(),
-                    site.folder.or(site.image),
+                    site.folder.clone().or(site.image.clone()),
                     site.publish,
                     site.spa,
                 )

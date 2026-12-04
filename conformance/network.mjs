@@ -14,6 +14,8 @@
 //            ctx:<path> is in the context copy instead (e.g. a vendor directory).
 //   stdout   true: every step's stdout must be identical too (paths to the
 //            implementation's scratch directory are replaced by ${TMP}).
+//   stderr   true: every step's `warning:` and `note:` lines on standard error must be identical too
+//            (scrubbed as stdout is).
 //   lock     true: Sitefile.lock in the context copy must be byte-identical
 //            (or absent in both) after the steps.
 //   manifests  ["repo:tag", …] (placeholders allowed, e.g. conf/cache-${IMPL}:1):
@@ -114,7 +116,8 @@ export async function runNetworkCase(c, ctx) {
       }
       const scrub = (s) => (c.scrub ?? []).reduce((t, [re, to]) => t.replace(new RegExp(re, 'g'), to), s.split(path.relative(ctx.cwd, vars.TMP)).join('${TMP}').split(vars.TMP).join('${TMP}'));
       const line = scrub(ctx.errorLine(res.stderr));
-      steps.push({ command: argv[0], code: res.code, error: c.errors === 'code' ? codeOf(line) : line, ...(c.stdout ? { stdout: scrub(res.stdout) } : {}) });
+      const said = c.stderr ? scrub(res.stderr.split('\n').filter((l) => l.startsWith('warning') || l.startsWith('note')).join('\n')) : undefined;
+      steps.push({ command: argv[0], code: res.code, error: c.errors === 'code' ? codeOf(line) : line, ...(c.stdout ? { stdout: scrub(res.stdout) } : {}), ...(c.stderr ? { stderr: said } : {}) });
       if (res.code !== 0) break;
     }
     const last = steps[steps.length - 1] ?? { code: 0, error: '' };
@@ -133,7 +136,7 @@ export async function runNetworkCase(c, ctx) {
     r[impl] = out;
   }
   const [a, b] = [r.ts, r.rust];
-  const stepsSame = JSON.stringify(a.steps.map((s) => [s.code, s.error, s.stdout])) === JSON.stringify(b.steps.map((s) => [s.code, s.error, s.stdout]));
+  const stepsSame = JSON.stringify(a.steps.map((s) => [s.code, s.error, s.stdout, s.stderr])) === JSON.stringify(b.steps.map((s) => [s.code, s.error, s.stdout, s.stderr]));
   // `expect`: [[step index, exact stdout], …] each implementation's step must print.
   const unexpected = (c.expect ?? []).flatMap(([i, text]) => ['ts', 'rust'].filter((impl) => r[impl].steps[i]?.stdout !== text).map((impl) => `${impl} step ${i} printed ${JSON.stringify(r[impl].steps[i]?.stdout)}, expected ${JSON.stringify(text)}`));
   const pass = unexpected.length === 0 && !b.spawnError && stepsSame && a.output?.digest === b.output?.digest && (!c.lock || a.lock === b.lock) && a.manifests === b.manifests && !(a.manifests ?? "").includes("=null");
