@@ -50,9 +50,15 @@ const (
 	defaultRoot = "/srv/www"
 	stepEnv     = "SITEFILE_FRONTEND_STEP"
 	cli         = "/usr/local/bin/sitefile"
+	// The build context is mounted in a directory of this one, under the name the build gives
+	// (SITEFILE_FRONTEND_NAME). BuildKit does not tell a frontend the name of the context directory,
+	// which is the CLI's image title: without the argument an export's title is "site".
+	contextParent = "/context"
+	defaultName   = "site"
 	self        = "/usr/local/bin/sitefile-frontend"
 
 	labelRoot       = "dev.sitefile.root"
+	labelTitle      = "org.opencontainers.image.title"
 	labelBaseName   = "org.opencontainers.image.base.name"
 	labelBaseDigest = "org.opencontainers.image.base.digest"
 	annFiles        = "dev.sitefile.files"
@@ -89,6 +95,8 @@ type options struct {
 	format string
 	// SOURCE_DATE_EPOCH, when the build has one.
 	epoch string
+	// The context directory's name (the image title), when the build gives it.
+	name string
 }
 
 // Build arguments Docker and BuildKit add on their own (proxy settings from the Docker
@@ -142,6 +150,14 @@ func parseOptions(opts map[string]string) (options, error) {
 				return o, err
 			}
 			o.network = on
+		case name == reserved+"ALLOW_HTTP", name == reserved+"ALLOW_PRIVATE_NETWORK":
+			on, err := truthy(name, v)
+			if err != nil {
+				return o, err
+			}
+			if on {
+				o.grants = append(o.grants, "--"+strings.ReplaceAll(strings.ToLower(strings.TrimPrefix(name, reserved)), "_", "-"))
+			}
 		case name == reserved+"ALLOW_HOSTS":
 			o.grants = append(o.grants, "--allow-hosts", v)
 		case name == reserved+"ALLOW_PLUGIN":
@@ -155,8 +171,13 @@ func parseOptions(opts map[string]string) (options, error) {
 			o.output = v
 		case name == reserved+"FORMAT":
 			o.format = v
+		case name == reserved+"NAME":
+			if v == "." || v == ".." || strings.ContainsAny(v, "/\\\x00") {
+				return o, fmt.Errorf("%sNAME is the name of the context directory, not a path: %q", reserved, v)
+			}
+			o.name = v
 		case strings.HasPrefix(name, reserved):
-			return o, fmt.Errorf("unknown build argument %s (the frontend knows %sNETWORK, %sALLOW_HOSTS, %sALLOW_PLUGIN, %sOUTPUT and %sFORMAT)", name, reserved, reserved, reserved, reserved, reserved)
+			return o, fmt.Errorf("unknown build argument %s (the frontend knows NETWORK, ALLOW_HOSTS, ALLOW_HTTP, ALLOW_PRIVATE_NETWORK, ALLOW_PLUGIN, OUTPUT, FORMAT and NAME after %s)", name, reserved)
 		case name == "SOURCE_DATE_EPOCH":
 			o.epoch = v
 		case strings.HasPrefix(name, "BUILDKIT_"), ambient[name]:
@@ -182,6 +203,8 @@ type step struct {
 	// (what the CLI writes, in /out/export, for --output type=local).
 	Do     string   `json:"do"`
 	Recipe string   `json:"recipe"`
+	// Where the build context is mounted.
+	Context string `json:"context"`
 	Args   []string `json:"args,omitempty"`
 	// Secret ids the recipe names, in the order of their mounts (/run/secrets/sitefile/<index>).
 	Secrets []string `json:"secrets,omitempty"`
@@ -258,7 +281,7 @@ func runStep() error {
 		}
 		return nil
 	}
-	common := append([]string{"/context", "-f", s.Recipe}, s.Args...)
+	common := append([]string{s.Context, "-f", s.Recipe}, s.Args...)
 	if s.Do == "plan" {
 		out, err := os.Create("/out/plan.json")
 		if err != nil {
@@ -375,7 +398,7 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 			llb.AddEnv(stepEnv, string(conf)),
 			llb.AddEnv("SITEFILE_HOME", "/var/cache/sitefile"),
 			llb.AddEnv("HOME", "/tmp"),
-			llb.AddMount("/context", src),
+			llb.AddMount(s.Context, src),
 			llb.AddMount("/recipe", recipe, llb.Readonly),
 			llb.AddMount("/var/cache/sitefile", llb.Scratch(), llb.AsPersistentCacheDir("sitefile-home", llb.CacheMountShared)),
 			llb.AddMount("/tmp", llb.Scratch(), llb.Tmpfs()),
@@ -410,7 +433,11 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 
 	// Step 1, the plan: never any network, never a secret.
 	recipePath := path.Join("/recipe", o.filename)
-	planned, err := run(step{Do: "plan", Recipe: recipePath, Args: o.recipeArgs}, "plan "+o.filename, llb.Network(llb.NetModeNone))
+	contextDir := path.Join(contextParent, defaultName)
+	if o.name != "" {
+		contextDir = path.Join(contextParent, o.name)
+	}
+	planned, err := run(step{Do: "plan", Recipe: recipePath, Context: contextDir, Args: o.recipeArgs}, "plan "+o.filename, llb.Network(llb.NetModeNone))
 	if err != nil {
 		return nil, err
 	}
@@ -425,7 +452,7 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 
 	// Step 2, the build: no network unless the build asked for it; a secret only when the recipe
 	// names it and the build was given it.
-	s := step{Do: "files", Recipe: recipePath, Args: append(append([]string{}, o.recipeArgs...), o.grants...), Secrets: p.secretIDs(), Epoch: epoch}
+	s := step{Do: "files", Recipe: recipePath, Context: contextDir, Args: append(append([]string{}, o.recipeArgs...), o.grants...), Secrets: p.secretIDs(), Epoch: epoch}
 	if o.output == "export" {
 		s.Do, s.Format = "export", o.format
 		if s.Format == "" {
@@ -433,6 +460,17 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 		}
 		if v := opts["platform"]; v != "" {
 			s.Args = append(s.Args, "--platform", v)
+		}
+		// docker build --label: the CLI's --label (an image export's config labels).
+		var labels []string
+		for k, v := range opts {
+			if strings.HasPrefix(k, "label:") {
+				labels = append(labels, strings.TrimPrefix(k, "label:")+"="+v)
+			}
+		}
+		sort.Strings(labels)
+		for _, l := range labels {
+			s.Args = append(s.Args, "--label", l)
 		}
 	}
 	more := []llb.RunOption{llb.Network(llb.NetModeNone)}
@@ -502,6 +540,10 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 
 	when := time.Unix(epoch, 0).UTC()
 	annotations := map[string]string{annFiles: strconv.Itoa(m.Files), annSize: strconv.FormatInt(m.Size, 10)}
+	// The CLI's image title (a label and an annotation) is the context directory's name.
+	if o.name != "" {
+		annotations[labelTitle] = o.name
+	}
 	res := client.NewResult()
 	var listed exptypes.Platforms
 	for _, pl := range targets {
@@ -538,6 +580,9 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 			img["variant"] = pl.Variant
 		}
 		labels[labelRoot] = root
+		if o.name != "" {
+			labels[labelTitle] = o.name
+		}
 		for k, v := range opts {
 			if strings.HasPrefix(k, "label:") {
 				labels[strings.TrimPrefix(k, "label:")] = v

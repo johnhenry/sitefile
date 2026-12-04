@@ -48,7 +48,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cd rust; cargo build --release --locked --bin sitefile --target "$triple"; \
     cp "target/$triple/release/sitefile" /sitefile
 
-FROM debian:bookworm-slim
+# Node is what runs a JavaScript plugin (a recipe's PLUGIN … FROM x.mjs, allowed with
+# SITEFILE_FRONTEND_ALLOW_PLUGIN); nothing else in the image is used by a build.
+FROM node:26-bookworm-slim
 COPY --from=sitefile /sitefile /usr/local/bin/sitefile
 COPY --from=gateway /sitefile-frontend /usr/local/bin/sitefile-frontend
 # The frontend itself (not the build step) never needs the network.

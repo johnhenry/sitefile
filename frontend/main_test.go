@@ -17,6 +17,8 @@ func TestRecipeArgsAndGrants(t *testing.T) {
 		"build-arg:SITEFILE_FRONTEND_NETWORK":  "1",
 		"build-arg:SITEFILE_FRONTEND_ALLOW_HOSTS":  "example.com,*.example.org",
 		"build-arg:SITEFILE_FRONTEND_ALLOW_PLUGIN": "a, b",
+		"build-arg:SITEFILE_FRONTEND_ALLOW_HTTP":   "1",
+		"build-arg:SITEFILE_FRONTEND_ALLOW_PRIVATE_NETWORK": "0",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -27,7 +29,7 @@ func TestRecipeArgsAndGrants(t *testing.T) {
 	if want := []string{"--build-arg", "TITLE=Hi", "--target", "docs"}; !reflect.DeepEqual(o.recipeArgs, want) {
 		t.Fatalf("recipe args: %q, want %q", o.recipeArgs, want)
 	}
-	if want := []string{"--allow-hosts", "example.com,*.example.org", "--allow-plugin", "a", "--allow-plugin", "b"}; !reflect.DeepEqual(o.grants, want) {
+	if want := []string{"--allow-hosts", "example.com,*.example.org", "--allow-http", "--allow-plugin", "a", "--allow-plugin", "b"}; !reflect.DeepEqual(o.grants, want) {
 		t.Fatalf("grants: %q, want %q", o.grants, want)
 	}
 }
@@ -46,6 +48,8 @@ func TestNothingIsGrantedByDefault(t *testing.T) {
 func TestBadReservedArguments(t *testing.T) {
 	for args, want := range map[string]string{
 		"SITEFILE_FRONTEND_NOPE=1":       "unknown build argument SITEFILE_FRONTEND_NOPE",
+		"SITEFILE_FRONTEND_NAME=a/b":     "not a path",
+		"SITEFILE_FRONTEND_NAME=..":      "not a path",
 		"SITEFILE_FRONTEND_NETWORK=yes":  "must be 1 or 0",
 		"SITEFILE_FRONTEND_OUTPUT=zip":   "must be image or export",
 		"SITEFILE_FRONTEND_FORMAT=zip":   "needs SITEFILE_FRONTEND_OUTPUT=export",
