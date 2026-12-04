@@ -21,7 +21,7 @@
   undefined), got 12345`), an `allowedHosts` or `spaExclude` that is not a list of strings, a `spaFallback` or
   `country` that is not a string, a `content` without a `read` function, a `proxy` without a `fetch` function or
   with `routes` or `allow` of another shape (these were a `TypeError`, or every proxy rule a `502`), and a `profile`
-  that is not a routing profile (`profile: 'netlify'` quietly stopped reading `_redirects` and `_headers`). `null`
+  that is not a routing profile (a string such as `profile: 'netlify'` was accepted without complaint). `null`
   is the same as leaving an option out, for every option. TypeScript only: the Rust options are typed, so none of
   these values can be written there.
 - **Error messages name `sitefile server rm`** (johnhenry/sitefile#367, PR #372): `serve -d --name` on a name that is taken
