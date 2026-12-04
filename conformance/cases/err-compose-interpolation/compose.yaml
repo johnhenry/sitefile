@@ -1,0 +1,5 @@
+services:
+  docs:
+    volumes: ["./docs:/site:ro"]
+    labels:
+      com.example.price: "5$"

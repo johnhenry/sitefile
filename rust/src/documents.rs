@@ -539,7 +539,7 @@ mod tests {
         let e = markdown_document(b"---\nslug: 3\n---\n", "/a.md", "a", None).unwrap_err();
         assert!(e.detail.contains("slug 3 must"));
         let e = markdown_document(
-            b"---\ntitle: ok\nalias: &anchor value\n---\n",
+            b"---\ntitle: ok\nalias: !!str value\n---\n",
             "/a.md",
             "./p/a.md",
             None,
@@ -600,7 +600,7 @@ mod tests {
         let e = data_collection(&bad, DataKind::Json, "./d", None, None).unwrap_err();
         assert_eq!(e.code, E_TYPE);
         assert!(e.detail.starts_with("./d/x.json is not valid JSON: "));
-        let bad = tree(&[("/x.yaml", "a: &x 1\nb: *x\n")]);
+        let bad = tree(&[("/x.yaml", "a: !!str 1\nb: *x\n")]);
         assert_eq!(
             data_collection(&bad, DataKind::Yaml, "./d", None, None)
                 .unwrap_err()

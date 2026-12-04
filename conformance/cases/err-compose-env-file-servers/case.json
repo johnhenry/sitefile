@@ -1,0 +1,12 @@
+{
+  "steps": [
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--env-file",
+      "${CTX}/some.env"
+    ]
+  ],
+  "stderr": true
+}

@@ -2021,9 +2021,9 @@ Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to ch
 ### Several servers: `up`, `down`, `ps`
 
 ```
-sitefile up   [-f file] [--profile name] [--strict] [--export compose] [--time secs]
-sitefile down [-f file] [--time secs]
-sitefile ps   [-f file] [--json]
+sitefile up   [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]
+sitefile down [-f file] [--time secs] [name…]
+sitefile ps   [-f file] [--env-file path] [--json] [name…]
 ```
 
 A **servers file** describes several detached servers, like a Compose file. Without `-f`, the first of
@@ -2071,6 +2071,15 @@ servers:
   created`. For a server that was never started, SITE is the `source` as written. Servers the file started
   but no longer lists come after the others, with `(not in the file)` added to their status. `--json` gives
   `[{"name", "site", "url", "status", "id", "listed"}]`.
+- **Names on the command line** (johnhenry/sitefile#359) limit a command to those entries: `up docs app` starts
+  only them (in file order), `down docs` stops and removes only that server, `ps docs` lists only that row. A
+  name that is not in the file is `E_NOT_FOUND` and nothing is touched:
+  `error[E_NOT_FOUND]: sitefile.servers.yaml: no such server: web (servers: docs, app)`. `down` and `ps` also
+  take the name of a server the file started and no longer lists. For a Compose file see below (`up` adds what
+  a service depends on).
+- The file is YAML as the rest of sitefile reads it ([docs/LANGUAGE.md](LANGUAGE.md), "Data files"), so anchors,
+  aliases and `<<` merge keys work inside `servers`. Its values are taken as written: there is no `${VAR}`
+  interpolation in a servers file (a Compose file has it).
 - Not yet: watch-mode servers (`serve -d --watch` watches a directory or builds a context, but a servers file cannot ask for it), and parked folders
   (`<name>.localhost` for every subfolder, which needs host-name routing). See johnhenry/sitefile#223.
 
@@ -2117,7 +2126,7 @@ Left for a container engine: db (image postgres:16)
 | `volumes` | one bind mount of a folder (or archive file), `./folder:/path[:ro]` or `{ type: bind, source: ./folder, target }`: the folder is what is served, relative to the Compose file, and the path inside the container means nothing. Named and anonymous volumes and more than one entry are `E_DATA` on a site |
 | `labels` | a mapping or a list of `name=value`. `dev.sitefile.site`, and the serve options below; other labels are not read (a host application can read them from the same file); another name under `dev.sitefile.` is `E_DATA` |
 | `profiles` | a service with profiles is started only when one is active: `up --profile <name>` (repeatable; `*` for all) or `COMPOSE_PROFILES=a,b` |
-| `depends_on` | a list or a mapping of services of the file (anything else is `E_DATA`, and so is a cycle): a site starts after the sites it depends on, and is not started when one of them failed to start. A dependency that is not a site, or not selected, is skipped |
+| `depends_on` | a list or a mapping of services of the file (anything else is `E_DATA`, and so is a cycle): a site starts after the sites it depends on, directly or through services that are not sites, and is not started when one of the sites it names failed to start. A dependency that is not a site, or not selected, is not started |
 
 The source of a site is its folder under `volumes` when it has one, else its `build`, else its `image`.
 
@@ -2176,6 +2185,80 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   every service carries `dev.sitefile.site: "true"`, and `spa` its label. Paths stay relative, so save the output
   next to the servers file. `up` reads the result back as the same servers, and `docker compose config` accepts
   it. A `source: bucket:<name>` is written as an `image`, which a Compose file does not serve (below).
-- Not read: anchors, aliases and `<<` merge keys (the YAML reader has none; such a file is `E_DATA` naming
-  the line), variable interpolation (`${VAR}`), `include`, `extends`, `env_file`, and service names on the
-  command line. A bucket as a volume source is left for a follow-up.
+- Not read: `include`, `extends` and `env_file` (`env_file` sets a container's environment and means nothing
+  for a site), and YAML tags (`!!str`, `!custom`: `E_DATA` naming the line). A bucket as a volume source is left
+  for a follow-up.
+
+**Anchors, aliases and merge keys** (johnhenry/sitefile#359) are read, so a file can share settings through an
+`x-` block as Compose files usually do:
+
+```yaml
+x-site: &site
+  image: nginx:alpine
+  labels:
+    dev.sitefile.site: "true"
+services:
+  docs:
+    <<: *site                             # the keys of x-site, unless written here
+    volumes: ["./docs:/usr/share/nginx/html:ro"]
+    ports: ["${PORT:-8080}:80"]
+  notes:
+    <<: *site
+    volumes: ["./notes:/usr/share/nginx/html:ro"]
+```
+
+`&name` names a value, `*name` is a copy of it, and `<<: *name` (or `<<: [*a, *b]`) adds the keys of one or more
+mappings to the mapping it is in. A key written in the mapping wins, and merging is shallow: a `labels` written
+in the service replaces the merged `labels`, it is not combined with it (merge inside it with another `<<`). An
+alias must come after its anchor. The values that the aliases of one file stand for are limited to 100,000
+nodes in total and 64 levels, so an "alias bomb" is an error and not an expansion:
+`error[E_DATA]: compose.yaml:6:31: aliases expand to more than 100000 nodes`. Anchors are part of the YAML
+reader, so they work the same in a servers file, in `sitefile.bake.yaml`, in frontmatter and in a recipe's
+`IMPORT … AS yaml` data.
+
+**Variables** (johnhenry/sitefile#359). The string values of a Compose file are interpolated as Compose does
+it, before anything is made of them (keys are not, and neither is a servers file):
+
+| Written | Value |
+| --- | --- |
+| `$VAR`, `${VAR}` | the variable; when it is not set, an empty string and a warning |
+| `${VAR:-default}` | `default` when the variable is not set or is empty |
+| `${VAR-default}` | `default` when the variable is not set |
+| `${VAR:?message}` | `E_DATA` with `message` when the variable is not set or is empty |
+| `${VAR?message}` | `E_DATA` with `message` when the variable is not set |
+| `${VAR:+other}` | `other` when the variable is set and not empty, else an empty string |
+| `${VAR+other}` | `other` when the variable is set, else an empty string |
+| `$$` | a literal `$` |
+
+- A name is letters, digits and `_`, not starting with a digit. `default` and `other` may hold variables
+  themselves (`${A:-${B:-c}}`) and are read only when they are used. Any other `$` is an error, as in Compose:
+  `error[E_DATA]: compose.yaml: services.docs.labels.com.example.price: invalid interpolation in '5$' (write $$ for a literal $)`.
+  Errors name the value by its path (`services.docs.ports[0]`).
+- **Where variables come from**: the environment first, then `.env` in the Compose file's directory.
+  `--env-file <path>` (repeatable; a later file wins; relative to the current directory) names other files, and
+  `.env` is then not read. A named file that cannot be read is `E_NOT_FOUND`.
+- **An env file** holds `NAME=value` lines, blank lines and `#` comments, with an optional `export ` before the
+  name. A value is unquoted (trimmed; ` #` begins a comment), `'single-quoted'` (taken as written) or
+  `"double-quoted"` (escapes `\n`, `\r`, `\t`, `\"`, `\\`, `\$`). Unquoted and double-quoted values are
+  interpolated themselves, from the environment and then from the lines above. A name alone (`NAME`) adds
+  nothing: the variable comes from the environment. A value does not continue on the next line. Errors are
+  `E_DATA` naming the file and line (`.env:3: expected NAME=value`).
+- **A variable that is not set and has no default** is an empty string, and `up` and `ps` say so once for each
+  variable on standard error: `warning: compose.yaml: the variable TAG is not set: an empty string is used`.
+- The whole file is interpolated, also the services that are not sites, as Compose does: a `${VAR:?…}` in a
+  database service stops `sitefile up` as it stops `docker compose up`.
+- `COMPOSE_PROFILES` is read from the environment and, when it is not there, from the env file.
+- `down` reads a Compose file for its names only (a name is a key, which is never interpolated), so it looks
+  up no variable and a missing one cannot keep it from stopping servers. It accepts `--env-file` so that the
+  same options can be passed to `up` and `down`, and does not read it.
+- `build.args` with a bare `NAME` still takes the value from the environment only, not from the env file.
+
+**Service names on the command line** (johnhenry/sitefile#359). `sitefile up docs` starts `docs` and the
+services it depends on (`depends_on`, directly or through other services, sites or not), in dependency order,
+and leaves every other server as it is. A service that is named is started whatever its profile; one that is
+only depended on is started when its profile is active. Naming a service that is not a site starts nothing for
+it and says so in the usual line (`Left for a container engine: db (image postgres:16)`), which lists only the
+services that were asked for; `--strict` looks at those only, too. `sitefile down docs` stops and removes that
+server alone (not what depends on it), and `sitefile ps docs db` lists those rows. A name that is not a service
+of the file is `E_NOT_FOUND` listing the services:
+`error[E_NOT_FOUND]: compose.yaml: no such service: web (services: docs, app, db)`.

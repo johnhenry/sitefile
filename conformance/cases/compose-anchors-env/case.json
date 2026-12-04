@@ -1,0 +1,103 @@
+{
+  "steps": [
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--json"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "app"
+    ],
+    {
+      "args": [
+        "up",
+        "-f",
+        "${CTX}/compose.yaml"
+      ],
+      "env": {
+        "SF_SPA": "true",
+        "SF_API_TAG": "1"
+      }
+    },
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--env-file",
+      "${CTX}/other.env"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--env-file",
+      "${CTX}/other.env",
+      "--json",
+      "extra",
+      "api",
+      "docs"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/compose.yaml",
+      "app",
+      "extra"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--json"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--strict",
+      "docs"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml",
+      "app",
+      "nope"
+    ]
+  ],
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\([0-9a-f]{12}\\)",
+      "(ID)"
+    ],
+    [
+      "\\b[0-9a-f]{12}\\b",
+      "ID"
+    ],
+    [
+      "127\\.0\\.0\\.1:\\d+",
+      "127.0.0.1:PORT"
+    ]
+  ]
+}

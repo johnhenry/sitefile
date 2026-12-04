@@ -224,8 +224,9 @@ mod tests {
         fails("---\na:\n\tb: 1\n---\n", 3, 1, "tab");
         fails("---\na: b: c\n---\n", 2, 4, "nested maps");
         fails("---\n  x: 1\n---\n", 2, 3, "indentation");
-        fails("---\na: &x 1\n---\n", 2, 4, "anchors");
-        fails("---\na: *x\n---\n", 2, 4, "anchors");
+        // Anchors, aliases and merge keys are read (issue #359).
+        fails("---\na: *x\n---\n", 2, 4, "unknown anchor 'x'");
+        fails("---\na: !!str 1\n---\n", 2, 4, "tags are not supported");
         fails("---\njust text\n---\n", 2, 1, "key: value");
         fails("---\n- orphan\n---\n", 2, 1, "without a preceding key");
         fails(

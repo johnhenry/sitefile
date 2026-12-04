@@ -1,0 +1,3 @@
+servers:
+  docs:
+    source: ./docs
