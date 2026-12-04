@@ -46,7 +46,8 @@ let registryIp = '';
 
 async function cleanup(): Promise<void> {
   await run('docker', ['buildx', 'rm', '-f', builder]);
-  await run('docker', ['rm', '-f', registry]);
+  // -v: the registry image declares a volume, which would otherwise be left behind.
+  await run('docker', ['rm', '-f', '-v', registry]);
   await run('docker', ['network', 'rm', network]);
 }
 
