@@ -51,7 +51,7 @@ Open work is tracked as GitHub issues in `johnhenry/sitefile`:
 - [x] OCI exports name the image the way `docker save` does (`io.containerd.image.name` + tag in `ref.name`) so `docker load` finds it by name (`test/oci.test.ts`, `test/engine.test.ts`)
 - [x] #34 WebAssembly plugins: `PLUGIN x FROM ./x.wasm`, import-free ABI v1, worker + timeout, Rust example (`test/wasm-plugins.test.ts`, `examples/wasm/`)
 - [x] #72 JavaScript PLUGINs need `--allow-plugin name` / `--allow-plugins` (wasm plugins need no flag) (`test/plugins.test.ts`, `rust/tests/cli.rs`, `conformance/cases/*plugin*`)
-- [x] #37 Rust port (`rust/`), conformance suite (39/39), comparison benchmarks (`bench/`)
+- [x] #37 Rust port (`rust/`), conformance suite (39/39 when it landed; `npm run conformance` prints today's count), comparison benchmarks (`bench/`)
 - [x] #99 Link checking: `CHECKLINKS [--warn] [--external]`, file and line per broken link, clean URLs, directory indexes and REDIRECT sources count, external links only with `--external` and the network policy (`test/checklinks.test.ts`, `rust/tests/checklinks.rs`, `conformance/cases/*checklinks*`, `examples/blog/`)
 - [x] #98 Asset fingerprinting: `FINGERPRINT [--overwrite] <pattern>… [MANIFEST <dest>]`, hashed names, HTML/CSS reference rewriting, `_headers`/`_redirects` follow renames, `why` shows renames (`test/fingerprint.test.ts`, `rust/src/fingerprint.rs`, `rust/tests/links.rs` + `rust/tests/fixtures/links/`, `conformance/cases/*fingerprint*`, `examples/blog/`)
 - [x] #85 Build secrets: `--secret id=…,env=…|src=…` and `IMPORT … SECRET <id> AS HEADER <Name> | AS BEARER`, origin-bound, redacted from all messages (`test/secrets.test.ts`, `conformance/cases/*-secret-*`)
@@ -60,3 +60,15 @@ Open work is tracked as GitHub issues in `johnhenry/sitefile`:
 - [x] #97 Importable stages: `IMPORT name FROM <dir>|git+https://… AS sitefile [ARG NAME=value]…`, then `FROM name+stage` / `--from=name+stage`; its own context, ARGs and namespace, nesting and cycle limits, one lockfile, `--strict-pins`, `vendor`, `outdated`, `graph`, `why`, LSP go-to-definition (`test/sitefile-import.test.ts`, `rust/tests/sitefile_imports.rs`, `conformance/cases/*sitefile-import*`, `examples/shared-stages/`)
 - [x] #100 Frontmatter schemas: `IMPORT … SCHEMA <file>` (YAML/JSON; `required`, `properties` with `type` string/number/boolean/date/list, `items`, `enum`) for markdown, json, yaml and csv imports; `E_SCHEMA` names the document, key, expected and actual value (`test/schema.test.ts`, `rust/src/schema.rs`, `conformance/cases/*schema*`, `examples/blog/`)
 - [x] #101 Drafts, tag pages and pagination: `IMPORT … DRAFTS true|false`, `RENDER … FOR x IN list BY key` (`{key, count, items}`), `PAGE n [FIRST <dest>]` (`{count, items, number, total, url, prev, next}`), memoized per group/page (`test/pages.test.ts`, `rust/src/pages.rs`, `conformance/cases/*pages*`, `examples/blog/`)
+
+## After #101
+
+From here on, finished work is recorded release by release in [CHANGELOG.md](../CHANGELOG.md), each entry with
+its issue and pull request; this list is not kept complete. The most recent additions, with their tests:
+
+- [x] #339 The site handler: `createSiteHandler` / `createSiteResponder` (`@johnhenry/sitefile/site-handler`), Rust `server::handle_site_request` / `respond_site` (`test/site-handler.test.ts`, `test/site-handler-library.test.ts`, `test/site-adapter.test.ts`, every `conformance/cases/serve-*` case through the handler alone)
+- [x] #342 Multi-platform images: `--platform` with a list writes one image index over a shared site layer (`test/oci-platforms.test.ts`, `conformance/cases/net-oci-platforms*`, `err-platform-list`)
+- [x] #340 Buckets: `bucket create|ls|rm|put|get|snapshot|restore`, `serve bucket:<name>`, a servers file's `source: bucket:<name>` (`test/bucket.test.ts`, `rust/tests/bucket.rs`, `conformance/cases/ok-bucket*`, `err-bucket-*`, `examples/buckets/`)
+- [x] #341 Design note on serve-time attachments (`docs/design/attachments.md`): a decision, no code
+- [x] #344, #358, #359 Compose files for `up`, `down` and `ps`: site recognition and the `dev.sitefile.*` labels, `--strict`, `--profile`, `--export compose`, folder services with a stock image, YAML anchors and merge keys, `${VAR}` interpolation with `.env` and `--env-file`, names on the command line, `include` and `extends` (`test/compose.test.ts`, `test/compose-env.test.ts`, `test/yaml.test.ts`, `rust/tests/fixtures/compose/`, `conformance/cases/compose-*`, `err-compose-*`)
+- [x] #343 (open until the image is public) A BuildKit frontend: `docker build` of a recipe with only Docker installed, `exportAs` in `validate --json`, the image published by `.github/workflows/release-frontend.yml` from 0.0.10 on (`test/frontend.test.ts`, `frontend/main_test.go`, `conformance/cases/validate-export-as*`)

@@ -89,8 +89,9 @@
   neither and lists a folder. Keys that are not read are reported once, by name, in one `warning:` line.
   `sitefile up --export compose` prints a servers file as a Compose file, which `up` reads back as the same
   servers. Without `-f`, `compose.yaml`, `compose.yml`, `docker-compose.yaml` and `docker-compose.yml` are tried
-  after the servers file names (the "no servers file" message names them too). Not read: YAML anchors and merge
-  keys, `${VAR}` interpolation, `include`, `extends`; a bucket as a volume source is left for a follow-up. Both
+  after the servers file names (the "no servers file" message names them too). YAML anchors and merge keys,
+  `${VAR}` interpolation, `include` and `extends` were not read by this change; the entries above add them. A
+  bucket as a volume source is left for a follow-up. Both
   implementations (`src/compose-file.ts`, `rust/src/compose_file.rs`, `up` in each), with a differential fixture
   of 126 inputs (`rust/tests/fixtures/compose`) that both test suites check and conformance cases `compose-up`,
   `compose-ps` and eleven `err-compose-*`; docs/CLI.md, "A Compose file".

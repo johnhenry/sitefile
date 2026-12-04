@@ -53,7 +53,9 @@ URI resolution returns one of these, with provenance.
 ## Execution
 Parse -> validate -> resolve imports -> plan -> execute operations -> export.
 Instruction order defines write precedence; independent reads may execute concurrently.
-Initial executor: local Node.js. BuildKit and OCI are future adapters, not dependencies.
+The executor is local: Node.js for the TypeScript implementation, the native binary for the Rust port
+(docs/RUST.md). OCI images are an export format and a registry client (docs/CLI.md, "Image store"), and BuildKit
+is an adapter around the binary (`frontend/`, docs/DOCKER.md section 6); neither is a dependency of a build.
 ## Incremental rebuilds
 
 `build --watch` and `serve --watch` keep a memo (`src/memo.ts`, `rust/src/memo.rs`) for the session, in the style of
@@ -151,3 +153,8 @@ its output.
 
 ## Non-goals for MVP
 Dockerfile compatibility, Docker daemon, OCI publishing, plugin execution, `EXEC`, multi-protocol breadth, dynamic server hosting.
+
+This list is the v0.1 one, kept for the record. Since then OCI publishing (`push`, `pull`), plugin execution
+(`PLUGIN`, `TOOL` behind `--allow-plugin` / `--allow-exec`) and Git sources have been added. Dockerfile
+compatibility, a Docker daemon, a shell (`RUN`) and dynamic server hosting are still non-goals (AGENTS.md,
+"Non-goals").
