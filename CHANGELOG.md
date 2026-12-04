@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A folder service in a Compose file is a valid Compose project** (johnhenry/sitefile#358, PR #PRNUM): Compose
+- **A folder service in a Compose file is a valid Compose project** (johnhenry/sitefile#358, PR #360): Compose
   requires an `image` or a `build` for every service, and a folder written with a bind mount alone made
   `docker compose` refuse the whole file. `sitefile up --export compose` now writes a folder as
   `image: "nginx:alpine"` with the folder mounted read-only at `/usr/share/nginx/html`, target port 80 and the
