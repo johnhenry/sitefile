@@ -95,4 +95,5 @@ Release. Don't run `gh release create`. Don't rename `publish.yml`: npm
 trusted publishing is bound to that filename. After a successful publish,
 `.github/workflows/release-binaries.yml` attaches the Rust binaries, the VS
 Code `.vsix` and `SHA256SUMS` to that Release (docs/RUST.md, "Release
-binaries").
+binaries"), and `.github/workflows/release-frontend.yml` pushes the BuildKit
+frontend image for that version to `ghcr.io` (docs/DOCKER.md, section 6).
