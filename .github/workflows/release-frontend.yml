@@ -124,12 +124,14 @@ jobs:
         if: steps.r.outputs.build == 'true'
         env:
           VERSION: ${{ steps.r.outputs.version }}
+          OWNER_IMAGE: ${{ env.IMAGE }}
         run: |
           set -euo pipefail
-          image=$(echo "$IMAGE" | tr '[:upper:]' '[:lower:]')
-          echo "image=$image" >> "$GITHUB_OUTPUT"
-          if docker buildx imagetools inspect "$image:$VERSION" >/dev/null 2>&1; then
-            echo "::notice::$image:$VERSION is already published; it is not replaced."
+          # ghcr.io names are lower case, whatever the owner's name is.
+          name=$(echo "$OWNER_IMAGE" | tr '[:upper:]' '[:lower:]')
+          echo "image=$name" >> "$GITHUB_OUTPUT"
+          if docker buildx imagetools inspect "$name:$VERSION" >/dev/null 2>&1; then
+            echo "::notice::$name:$VERSION is already published; it is not replaced."
             echo "push=false" >> "$GITHUB_OUTPUT"
           else
             echo "push=true" >> "$GITHUB_OUTPUT"
@@ -147,7 +149,7 @@ jobs:
           set -euo pipefail
           args=(
             -f frontend/Dockerfile
-            --platform linux/amd64,linux/arm64
+            --platform "linux/amd64,linux/arm64"
             --label "org.opencontainers.image.source=https://github.com/$REPO"
             --label "org.opencontainers.image.version=$VERSION"
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
