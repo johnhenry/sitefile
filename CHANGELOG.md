@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.10 (2026-12-04)
 
 - **A BuildKit frontend: `docker build` builds a recipe with only Docker installed** (part of
   johnhenry/sitefile#343, PR #362): `frontend/` is an image a build file names in a first-line
