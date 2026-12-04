@@ -85,6 +85,10 @@ export interface ComposeFile {
   readonly services: readonly ComposeService[];
   /** Top-level keys that are not read, in file order (`x-*` extension fields are not listed). */
   readonly ignored: readonly string[];
+  /** Variables the file uses that are not set and have no default, in the order met (`src/compose-env.ts`). */
+  readonly unset: readonly string[];
+  /** `COMPOSE_PROFILES` from the environment or the env file. */
+  readonly composeProfiles: string | undefined;
 }
 
 /** The build of a site service: `build: ./context` or `build: { context, dockerfile, target, args }`. */
@@ -185,7 +189,7 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
   const cycle = findCycle(services);
   if (cycle) fail(label, `depends_on forms a cycle: ${cycle.join(' -> ')}`);
   const ignored = Object.keys(value).filter((k) => !TOP_KEYS.includes(k) && !k.startsWith('x-'));
-  return { label, dir, services, ignored };
+  return { label, dir, services, ignored, unset: [], composeProfiles: undefined };
 }
 
 /** The first dependency cycle, as `a, b, a`, searching services in file order and dependencies as written. */
@@ -210,6 +214,18 @@ function findCycle(services: readonly ComposeService[]): string[] | undefined {
     if (c) return c;
   }
   return undefined;
+}
+
+/** `names` and every service they depend on, directly or through other services (sites or not). */
+export function composeClosure(file: ComposeFile, names: readonly string[]): Set<string> {
+  const out = new Set<string>();
+  const visit = (name: string): void => {
+    if (out.has(name)) return;
+    out.add(name);
+    for (const d of file.services.find((s) => s.name === name)?.dependsOn ?? []) visit(d);
+  };
+  for (const n of names) visit(n);
+  return out;
 }
 
 /**

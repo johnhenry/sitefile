@@ -10,6 +10,7 @@
 //!     spa: true               # as serve --spa (default false)
 //! ```
 
+use crate::compose_env::{compose_environment, interpolate_value, InterpolationState};
 use crate::compose_file::{
     is_compose_definition, parse_compose_definition, ComposeFile, COMPOSE_FILES,
 };
@@ -208,17 +209,39 @@ pub enum ProjectFile {
 }
 
 /// Read and check a servers file or a Compose file; which one it is comes from its content, not its name.
-pub fn load_project_file(file: &str) -> Result<ProjectFile> {
+///
+/// A Compose file's string values are interpolated (`${VAR}`, issue #359; `compose_env.rs`) with
+/// the variables of the environment and of `env_files` (the `--env-file` paths; none: `.env` beside
+/// the file): an invalid `$` or a required variable that is missing is `E_DATA` naming the file and
+/// the value's path. With `interpolate` false they are taken as written (`down`, which reads only
+/// names). A servers file's values are always taken as written.
+pub fn load_project_file(
+    file: &str,
+    env_files: &[String],
+    interpolate: bool,
+) -> Result<ProjectFile> {
     let value = read_definition(file)?;
     let dir = dir_of(file);
-    if is_compose_definition(&value) {
+    if !is_compose_definition(&value) {
+        return Ok(ProjectFile::Servers(parse_servers_definition(
+            &value, file, &dir,
+        )?));
+    }
+    if !interpolate {
         return Ok(ProjectFile::Compose(parse_compose_definition(
             &value, file, &dir,
         )?));
     }
-    Ok(ProjectFile::Servers(parse_servers_definition(
-        &value, file, &dir,
-    )?))
+    let mut state = InterpolationState::default();
+    // The default env file is named as the Compose file is: `.env` in the same directory.
+    let default_label = format!("{}.env", &file[..file.rfind('/').map_or(0, |i| i + 1)]);
+    let env = compose_environment(&dir, &default_label, env_files, &mut state)?;
+    let resolved = interpolate_value(&value, &env, &mut state, "")
+        .map_err(|(at, detail)| SitefileError::plain(E_DATA, format!("{file}: {at}: {detail}")))?;
+    let mut compose = parse_compose_definition(&resolved, file, &dir)?;
+    compose.unset = state.unset;
+    compose.compose_profiles = env.get("COMPOSE_PROFILES");
+    Ok(ProjectFile::Compose(compose))
 }
 
 #[cfg(test)]

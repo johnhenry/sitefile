@@ -3,13 +3,13 @@ import path from 'node:path';
 import { SitefileError } from '../errors.js';
 import { formatUrl } from '../server.js';
 import { collectBuildArgs } from '../build-args.js';
-import { COMPOSE_FOLDER_IMAGE, composeBuildContext, composeBuildNamesFile, composeDescribe, composeFolderOnly, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
+import { COMPOSE_FOLDER_IMAGE, composeBuildContext, composeBuildNamesFile, composeClosure, composeDescribe, composeFolderOnly, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
 import { siteLayerIndices } from '../oci.js';
 import { findRecipeName, isFileSync, resolveRecipe } from '../recipe.js';
 import { isRunning, ServerRegistry, type ServerState, type WatchBuild } from '../servers.js';
 import { findServersFile, loadProjectFile, type ProjectFile } from '../servers-file.js';
 import { Store } from '../store.js';
-import { requireArgs, str, strs, table, usage, type Command } from './common.js';
+import { str, strs, table, usage, type Command } from './common.js';
 import { archiveSource, graceOf, isFile, parsePublish, resolveSource, restartDetached, serveDetached, stopServer, type DetachedServe } from './servers.js';
 
 /** `^(\.\.?|~.*|\.\.?\/.*|\/.*|.*\/)$`, as serve: an argument that names a path. */
@@ -58,19 +58,37 @@ interface Plan {
   /** Every entry in file order: a site, or a Compose service that is not one. */
   readonly rows: ReadonlyArray<{ readonly name: string; readonly shown: string; readonly site: boolean }>;
   readonly sites: readonly Site[];
-  /** Compose services left for a container engine: `db (image postgres:16)`. */
-  readonly skipped: readonly string[];
+  /** Compose services left for a container engine, as `db (image postgres:16)`. */
+  readonly skipped: ReadonlyArray<{ readonly name: string; readonly shown: string }>;
   /** Compose keys that are not read, each once, in file order. */
   readonly ignored: readonly string[];
   /** Compose site services that serve a folder and name no image or build, which a container engine refuses. */
   readonly folderOnly: readonly string[];
 }
 
-/** The servers file or Compose file and its real path (the `project` its servers are recorded with). */
-async function open(v: Record<string, unknown>): Promise<{ file: ProjectFile; project: string }> {
+/**
+ * The servers file or Compose file and its real path (the `project` its servers are recorded with).
+ * `interpolate` false: a Compose file's values are taken as written (`down` reads only names, which are
+ * never interpolated, so a variable that is missing cannot keep it from stopping servers).
+ */
+async function open(v: Record<string, unknown>, interpolate = true): Promise<{ file: ProjectFile; project: string }> {
   const name = await findServersFile(str(v.file as string | undefined));
-  const file = await loadProjectFile(name);
+  const envFiles = strs(v['env-file'] as string | string[] | undefined);
+  const file = await loadProjectFile(name, { envFiles, interpolate });
+  if (file.kind === 'servers' && envFiles.length > 0) usage(`--env-file needs a Compose file; '${file.file.label}' is a servers file`);
+  // One line for each variable that is not set and has no default, before anything is made of the values.
+  if (file.kind === 'compose') for (const unset of file.file.unset) warn(`${file.file.label}: the variable ${unset} is not set: an empty string is used`);
   return { file, project: await fs.realpath(name) };
+}
+
+/**
+ * The names given on the command line, checked: one that is neither in the file nor (for `down` and `ps`) a
+ * server the file started is `E_NOT_FOUND` listing the known ones.
+ */
+function namesGiven(pos: readonly string[], label: string, what: string, known: readonly string[]): string[] {
+  const unknown = pos.filter((n) => !known.includes(n));
+  if (unknown.length > 0) throw new SitefileError('E_NOT_FOUND', `${label}: no such ${what}: ${unknown.join(', ')} (${what}s: ${known.join(', ')})`);
+  return [...new Set(pos)];
 }
 
 /** Every name of the file, in file order. */
@@ -146,13 +164,13 @@ async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
   const file = f.file;
   const rows: Array<{ name: string; shown: string; site: boolean }> = [];
   const sites: Site[] = [];
-  const skipped: string[] = [];
+  const skipped: Array<{ name: string; shown: string }> = [];
   const ignored = [...file.ignored];
   const folderOnly: string[] = [];
   for (const s of file.services) {
     if (!(await isSite(store, file, s))) {
       rows.push({ name: s.name, shown: s.image ?? composeBuildContext(s) ?? '', site: false });
-      skipped.push(`${s.name} (${composeDescribe(s)})`);
+      skipped.push({ name: s.name, shown: `${s.name} (${composeDescribe(s)})` });
       continue;
     }
     const site = composeSite(file, s);
@@ -181,9 +199,10 @@ function noteFolderOnly(plan: Plan): void {
   );
 }
 
-/** `--profile` values and `COMPOSE_PROFILES` (comma-separated). */
-function activeProfiles(v: Record<string, unknown>): string[] {
-  const env = (process.env['COMPOSE_PROFILES'] ?? '').split(',').map((p) => p.trim()).filter((p) => p !== '');
+/** `--profile` values and `COMPOSE_PROFILES` (comma-separated; from the environment, else the Compose file's env file). */
+function activeProfiles(v: Record<string, unknown>, read: ProjectFile): string[] {
+  const from = read.kind === 'compose' ? read.file.composeProfiles : undefined;
+  const env = (from ?? process.env['COMPOSE_PROFILES'] ?? '').split(',').map((p) => p.trim()).filter((p) => p !== '');
   return [...strs(v.profile as string | string[] | undefined), ...env];
 }
 
@@ -206,41 +225,49 @@ function sameConfig(cur: ServerState, w: DetachedServe): boolean {
 }
 
 const FILE_FLAG = '-f, --file <path>   servers file or Compose file (default: sitefile.servers.yaml, .yml or .json, else compose.yaml, here)';
+const ENV_FILE_FLAG = '--env-file <path>   variables for a Compose file, instead of .env beside it (repeatable; the environment wins)';
 
 const up: Command = {
   name: 'up',
   summary: 'start the servers of a servers file or Compose file (detached; idempotent)',
-  usage: 'up [-f file] [--profile name] [--strict] [--export compose] [--time secs]',
+  usage: 'up [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]',
   description:
-    "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.",
+    "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file.\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
   flags: [
     FILE_FLAG,
+    ENV_FILE_FLAG,
     '--profile <name>    also start Compose services with this profile (repeatable; * for all; also COMPOSE_PROFILES)',
     '--strict            a Compose service that is not a site is an error',
     '--export compose    print the servers file as a Compose file and start nothing',
     '--time <secs>       grace period before SIGKILL when a server is replaced (default 5)',
   ],
-  options: { file: { type: 'string', short: 'f' }, time: { type: 'string' }, profile: { type: 'string', multiple: true }, strict: { type: 'boolean' }, export: { type: 'string' } },
+  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, time: { type: 'string' }, profile: { type: 'string', multiple: true }, strict: { type: 'boolean' }, export: { type: 'string' } },
   async run(v, pos) {
-    requireArgs(pos, 0, 0, 'no arguments');
     const grace = graceOf(v);
     const format = str(v.export);
     if (format !== undefined && format !== 'compose') usage(`--export expects compose, got '${format}'`);
     const { file: read, project } = await open(v);
     if (format !== undefined) {
+      if (pos.length > 0) usage(`--export compose takes no names: unexpected arguments: ${pos.join(' ')}`);
       if (read.kind !== 'servers') usage(`--export compose: '${read.file.label}' is already a Compose file`);
       const servers = read.file.servers.map((s) => ({ name: s.name, source: s.source, spa: s.spa, bind: s.publish === undefined ? undefined : parsePublishFor(read.file.label, 'server', s.name, 'publish', s.publish) }));
       process.stdout.write(composeFromServers(servers));
       return 0;
     }
-    const profiles = activeProfiles(v);
+    const profiles = activeProfiles(v, read);
     if (read.kind === 'servers' && strs(v.profile).length > 0) usage(`--profile needs a Compose file; '${read.file.label}' is a servers file`);
     const store = await Store.open();
     const file = await planOf(store, read);
-    if (v.strict && file.skipped.length > 0) throw new SitefileError('E_DATA', `${file.label}: --strict: not a site: ${file.skipped.join(', ')}`);
-    warnIgnored(file);
     const compose = file.compose;
-    const selected = compose ? file.sites.filter((s) => profileSelected(compose.services.find((x) => x.name === s.name)!, profiles)) : file.sites;
+    const names = namesGiven(pos, file.label, file.what, file.rows.map((r) => r.name));
+    // With names: those entries and, in a Compose file, what they depend on. A named service is started
+    // whatever its profile; one it depends on only when its profile is active.
+    const wantedNames = names.length === 0 ? undefined : compose ? composeClosure(compose, names) : new Set(names);
+    const skipped = file.skipped.filter((s) => wantedNames?.has(s.name) ?? true).map((s) => s.shown);
+    if (v.strict && skipped.length > 0) throw new SitefileError('E_DATA', `${file.label}: --strict: not a site: ${skipped.join(', ')}`);
+    warnIgnored(file);
+    const inProfile = (s: Site): boolean => !compose || names.includes(s.name) || profileSelected(compose.services.find((x) => x.name === s.name)!, profiles);
+    const selected = file.sites.filter((s) => (wantedNames?.has(s.name) ?? true) && inProfile(s));
     const order = compose ? composeOrder(compose, selected.map((s) => s.name)) : selected.map((s) => s.name);
     // Resolve everything first: a typo or a missing directory starts nothing.
     const wanted: DetachedServe[] = [];
@@ -297,7 +324,7 @@ const up: Command = {
         failed = true;
       }
     }
-    if (file.skipped.length > 0) process.stdout.write(`Left for a container engine: ${file.skipped.join(', ')}\n`);
+    if (skipped.length > 0) process.stdout.write(`Left for a container engine: ${skipped.join(', ')}\n`);
     for (const s of all) {
       if (s.project === project && !file.sites.some((w) => w.name === s.name)) {
         process.stderr.write(`warning: ${s.name} was started from ${file.label} but is no longer in it; "sitefile down" stops it\n`);
@@ -326,18 +353,19 @@ function ofProject(all: readonly ServerState[], names: readonly string[], projec
 const down: Command = {
   name: 'down',
   summary: 'stop and remove the servers a servers file or Compose file started',
-  usage: 'down [-f file] [--time secs]',
+  usage: 'down [-f file] [--time secs] [name…]',
   description:
-    'Stop (SIGTERM, then SIGKILL after --time seconds) and remove every server that "sitefile up" started from the\nservers file or Compose file, also ones no longer listed in it (and whatever their profile). Servers started\notherwise are not touched.',
-  flags: [FILE_FLAG, '--time <secs>       grace period before SIGKILL (default 5)'],
-  options: { file: { type: 'string', short: 'f' }, time: { type: 'string' } },
+    'Stop (SIGTERM, then SIGKILL after --time seconds) and remove every server that "sitefile up" started from the\nservers file or Compose file, also ones no longer listed in it (and whatever their profile). Servers started\notherwise are not touched. With names, only those servers. A Compose file is read for its names only: its\nvariables are not looked up.',
+  flags: [FILE_FLAG, '--env-file <path>   accepted as for up; down reads only names, so it is not read', '--time <secs>       grace period before SIGKILL (default 5)'],
+  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, time: { type: 'string' } },
   async run(v, pos) {
-    requireArgs(pos, 0, 0, 'no arguments');
     const grace = graceOf(v);
-    const { file, project } = await open(v);
+    const { file, project } = await open(v, false);
     const reg = await ServerRegistry.open();
+    const mine = ofProject(await reg.all(), namesOf(file), project);
+    const names = namesGiven(pos, file.file.label, file.kind === 'servers' ? 'server' : 'service', [...new Set([...namesOf(file), ...mine.map((s) => s.name)])]);
     let failed = false;
-    for (const s of ofProject(await reg.all(), namesOf(file), project)) {
+    for (const s of mine.filter((m) => names.length === 0 || names.includes(m.name))) {
       try {
         await stopServer(reg, s, grace);
         await reg.remove(s.id);
@@ -355,21 +383,23 @@ const down: Command = {
 const ps: Command = {
   name: 'ps',
   summary: 'list the servers of a servers file or Compose file',
-  usage: 'ps [-f file] [--json]',
+  usage: 'ps [-f file] [--env-file path] [--json] [name…]',
   description:
-    'List the servers of the servers file in file order: running, exited, or not created (never started by "sitefile up"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine.',
-  flags: [FILE_FLAG, '--json              machine-readable output'],
-  options: { file: { type: 'string', short: 'f' }, json: { type: 'boolean' } },
+    'List the servers of the servers file in file order: running, exited, or not created (never started by "sitefile up"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine. With names, only those rows.',
+  flags: [FILE_FLAG, ENV_FILE_FLAG, '--json              machine-readable output'],
+  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, json: { type: 'boolean' } },
   async run(v, pos) {
-    requireArgs(pos, 0, 0, 'no arguments');
     const { file: read, project } = await open(v);
     const store = await Store.open();
     const file = await planOf(store, read);
     warnIgnored(file);
     const reg = await ServerRegistry.open(store);
     const all = await reg.all();
+    const unlisted = ofProject(all, namesOf(read), project).filter((r) => !file.rows.some((s) => s.name === r.name));
+    const names = namesGiven(pos, file.label, file.what, [...new Set([...file.rows.map((r) => r.name), ...unlisted.map((r) => r.name)])]);
+    const shown = (name: string): boolean => names.length === 0 || names.includes(name);
     const rows: Array<{ name: string; site: string; url: string; status: string; id: string | null; listed: boolean }> = [];
-    for (const s of file.rows) {
+    for (const s of file.rows.filter((r) => shown(r.name))) {
       const rec = all.find((x) => x.name === s.name && x.project === project);
       if (!rec) {
         rows.push({ name: s.name, site: s.shown, url: '', status: s.site ? 'not created' : 'left for a container engine', id: null, listed: true });
@@ -378,7 +408,7 @@ const ps: Command = {
       const view = await reg.view(rec);
       rows.push({ name: s.name, site: rec.image, url: view.url, status: view.status, id: rec.id, listed: true });
     }
-    for (const rec of ofProject(all, namesOf(read), project).filter((r) => !file.rows.some((s) => s.name === r.name))) {
+    for (const rec of unlisted.filter((r) => shown(r.name))) {
       const view = await reg.view(rec);
       rows.push({ name: rec.name, site: rec.image, url: view.url, status: view.status, id: rec.id, listed: false });
     }
