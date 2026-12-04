@@ -1,0 +1,6 @@
+include:
+  - path: ./parts/a.yaml
+    name: parts
+services:
+  s:
+    volumes: ["./site:/site:ro"]

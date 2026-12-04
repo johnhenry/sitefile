@@ -1,0 +1,5 @@
+include:
+  - ../err-compose-include-outside-other/compose.yaml
+services:
+  s:
+    volumes: ["./site:/site:ro"]

@@ -1,0 +1,4 @@
+include: [./d6.yaml]
+services:
+  d5:
+    image: a:1

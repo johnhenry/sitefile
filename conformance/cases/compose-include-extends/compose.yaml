@@ -1,0 +1,31 @@
+# include and extends (issue #359).
+include:
+  - ./docs/compose.yaml                   # its own folder, its own .env
+  - path: parts/api.yaml
+    project_directory: ./api              # what the paths of parts/api.yaml are relative to
+    env_file: ./api/dev.env
+x-labels: &site
+  dev.sitefile.site: "true"
+services:
+  base:
+    image: nginx:alpine
+    labels:
+      <<: *site
+      com.example.team: web
+    volumes: ["./app:/usr/share/nginx/html:ro"]
+    ports: ["127.0.0.1:${SF_BASE_PORT:-0}:80"]
+    profiles: [never]
+  app:
+    extends: base                         # labels merge, profiles append, the rest is inherited
+    labels: ["dev.sitefile.serve.spa=true"]
+    profiles: [extra]
+    depends_on: [docs]
+  theme:
+    extends:
+      file: ./common/base.yaml            # the base's ./public is relative to common/
+      service: site
+    labels:
+      com.example.theme: dark
+  styled:
+    extends: theme                        # a chain; the volume with the same container path replaces the base's
+    volumes: ["./app:/usr/share/nginx/html:ro"]

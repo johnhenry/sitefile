@@ -19,6 +19,19 @@
 - **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
   the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe
   gives them. Both implementations.
+- **Compose files: `include` and `extends`** (johnhenry/sitefile#359 step 4, PR #364). `include` takes a list
+  of paths or of `{ path, project_directory, env_file }`: an included file is read as a Compose file of its own
+  (its paths relative to its project directory, its values interpolated with its own env file after the
+  including file's variables), and its services join the including file's. `extends` takes a service name or
+  `{ service, file }` and merges as Compose does for the keys sitefile reads: mappings merge, sequences append
+  (a `volumes` entry replaces the base's entry with the same container path), scalars are replaced. Every path
+  must stay inside the project directory, also through symbolic links (`E_PATH_ESCAPE`), unless
+  `--allow-outside` is passed (`up`, `ps`). Includes nest at most 16 files deep; a cycle of includes or of
+  `extends` is `E_DATA`. `down` now reads a Compose file for the names of its own services only and checks
+  nothing else in it, so a file that `up` would refuse can still stop what it started. `include` is no longer
+  reported as an ignored key. Both implementations (`src/compose-include.ts`, `rust/src/compose_include.rs`);
+  conformance cases `compose-include-extends` and ten `err-compose-include-*` / `err-compose-extends-*`.
+
 - **Compose files: YAML anchors and merge keys, `${VAR}` interpolation with `.env`, and service names on the
   command line** (johnhenry/sitefile#359 steps 1 to 3, PR #361):
   - **The YAML reader reads anchors, aliases and `<<` merge keys** (`&name`, `*name`, `<<: *name`,

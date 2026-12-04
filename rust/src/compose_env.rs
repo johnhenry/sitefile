@@ -44,6 +44,8 @@ impl InterpolationState {
 pub struct Environment {
     /// None: the real process environment.
     process: Option<HashMap<String, String>>,
+    /// The variables of the files that include this one, the outermost first: they come before `vars`.
+    outer: Vec<HashMap<String, String>>,
     vars: HashMap<String, String>,
 }
 
@@ -57,6 +59,18 @@ impl Environment {
                     .map(|(k, v)| (k.to_string(), v.to_string()))
                     .collect(),
             ),
+            outer: Vec::new(),
+            vars: HashMap::new(),
+        }
+    }
+
+    /// The environment of a file this one includes: these variables, then the ones it adds.
+    pub fn layer(&self) -> Self {
+        let mut outer = self.outer.clone();
+        outer.push(self.vars.clone());
+        Environment {
+            process: self.process.clone(),
+            outer,
             vars: HashMap::new(),
         }
     }
@@ -67,7 +81,9 @@ impl Environment {
             Some(p) => p.get(name).cloned(),
             None => std::env::var_os(name).map(|v| v.to_string_lossy().into_owned()),
         };
-        from_process.or_else(|| self.vars.get(name).cloned())
+        from_process
+            .or_else(|| self.outer.iter().find_map(|o| o.get(name).cloned()))
+            .or_else(|| self.vars.get(name).cloned())
     }
 }
 
@@ -370,7 +386,19 @@ pub fn compose_environment(
     env_files: &[String],
     state: &mut InterpolationState,
 ) -> Result<Environment> {
-    let mut env = Environment::default();
+    compose_environment_in(Environment::default(), dir, default_label, env_files, state)
+}
+
+/// [`compose_environment`] on top of `env`: what it holds comes before the env files (the process
+/// environment, and for an included file the including file's variables).
+pub fn compose_environment_in(
+    env: Environment,
+    dir: &Path,
+    default_label: &str,
+    env_files: &[String],
+    state: &mut InterpolationState,
+) -> Result<Environment> {
+    let mut env = env;
     if env_files.is_empty() {
         if let Ok(text) = std::fs::read_to_string(dir.join(".env")) {
             parse_env_file(&text, default_label, &mut env, state)?;

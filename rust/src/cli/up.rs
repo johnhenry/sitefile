@@ -92,7 +92,7 @@ struct Plan {
 fn open(v: &Parsed, interpolate: bool) -> Result<(ProjectFile, String)> {
     let name = find_servers_file(v.str("file"))?;
     let env_files = v.strs("env-file");
-    let file = load_project_file(&name, &env_files, interpolate)?;
+    let file = load_project_file(&name, &env_files, interpolate, v.flag("allow-outside"))?;
     match &file {
         ProjectFile::Servers(f) if !env_files.is_empty() => {
             return usage(format!(
@@ -187,14 +187,14 @@ fn is_site_image(store: &Store, reference: &str) -> bool {
 /// Without it: a `build` is a site when its context holds a recipe (and `build.dockerfile` names no
 /// other file), an `image` when it is a site image of the local store (nothing is pulled to find
 /// out), and a service with neither when it lists a volume.
-fn is_site(store: &Store, file: &ComposeFile, s: &ComposeService) -> bool {
+fn is_site(store: &Store, s: &ComposeService) -> bool {
     if let Some(site) = s.site {
         return site;
     }
     if compose_has_build(s) {
         return match compose_build_context(s) {
             Some(context) if !compose_build_names_file(s) => {
-                let dir = crate::export::exporter::resolve_path(&file.dir.join(context));
+                let dir = crate::export::exporter::resolve_path(&s.dir.join(context));
                 crate::recipe::find_recipe_name(&dir, None).is_some()
             }
             _ => false,
@@ -350,7 +350,7 @@ fn resolve(store: &Store, plan: &Plan, site: &Site) -> Result<DetachedServe> {
             let (label, source) = file_source(store, &plan.dir, source)?;
             Ok(plain_serve(label, source, *spa))
         }
-        Kind::Service(s) => compose_serve(store, &plan.dir, s),
+        Kind::Service(s) => compose_serve(store, &s.dir, s),
     }
 }
 
@@ -398,7 +398,7 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
     let mut ignored = file.ignored.clone();
     let mut folder_only = Vec::new();
     for s in &file.services {
-        if !is_site(store, file, s) {
+        if !is_site(store, s) {
             rows.push(Entry {
                 name: s.name.clone(),
                 shown: s
@@ -513,11 +513,14 @@ fn parse_publish_for(
 
 const FILE_FLAG: &str =
     "-f, --file <path>   servers file or Compose file (default: sitefile.servers.yaml, .yml or .json, else compose.yaml, here)";
+const OUTSIDE_FLAG: &str =
+    "--allow-outside     include and extends of a Compose file may name files outside its directory";
 const ENV_FILE_FLAG: &str =
     "--env-file <path>   variables for a Compose file, instead of .env beside it (repeatable; the environment wins)";
 const UP_FLAGS: &[&str] = &[
     FILE_FLAG,
     ENV_FILE_FLAG,
+    OUTSIDE_FLAG,
     "--profile <name>    also start Compose services with this profile (repeatable; * for all; also COMPOSE_PROFILES)",
     "--strict            a Compose service that is not a site is an error",
     "--export compose    print the servers file as a Compose file and start nothing",
@@ -531,24 +534,31 @@ const DOWN_FLAGS: &[&str] = &[
 const PS_FLAGS: &[&str] = &[
     FILE_FLAG,
     ENV_FILE_FLAG,
+    OUTSIDE_FLAG,
     "--json              machine-readable output",
 ];
 const UP_OPTS: &[OptSpec] = &[
     string_s("file", 'f'),
     strings("env-file"),
+    flag("allow-outside"),
     string("time"),
     strings("profile"),
     flag("strict"),
     string("export"),
 ];
 const DOWN_OPTS: &[OptSpec] = &[string_s("file", 'f'), strings("env-file"), string("time")];
-const PS_OPTS: &[OptSpec] = &[string_s("file", 'f'), strings("env-file"), flag("json")];
+const PS_OPTS: &[OptSpec] = &[
+    string_s("file", 'f'),
+    strings("env-file"),
+    flag("allow-outside"),
+    flag("json"),
+];
 
 pub const UP: Command = Command {
     name: "up",
     summary: "start the servers of a servers file or Compose file (detached; idempotent)",
-    usage: "up [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]",
-    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file.\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
+    usage: "up [-f file] [--env-file path] [--allow-outside] [--profile name] [--strict] [--export compose] [--time secs] [name…]",
+    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file; include and extends are followed (inside the file's directory, unless --allow-outside).\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
     flags: UP_FLAGS,
     options: UP_OPTS,
     run: run_up,
@@ -567,7 +577,7 @@ pub const DOWN: Command = Command {
 pub const PS: Command = Command {
     name: "ps",
     summary: "list the servers of a servers file or Compose file",
-    usage: "ps [-f file] [--env-file path] [--json] [name…]",
+    usage: "ps [-f file] [--env-file path] [--allow-outside] [--json] [name…]",
     description: "List the servers of the servers file in file order: running, exited, or not created (never started by \"sitefile up\"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine. With names, only those rows.",
     flags: PS_FLAGS,
     options: PS_OPTS,

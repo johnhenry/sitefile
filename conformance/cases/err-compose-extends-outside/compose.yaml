@@ -1,0 +1,5 @@
+services:
+  a:
+    extends:
+      service: s
+      file: /etc/compose-base.yaml

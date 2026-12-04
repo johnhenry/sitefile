@@ -1,8 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { SitefileError } from './errors.js';
-import { composeEnvironment, interpolateValue, type InterpolationState } from './compose-env.js';
-import { COMPOSE_FILES, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
+import type { InterpolationState } from './compose-env.js';
+import { loadComposeDocument } from './compose-include.js';
+import { COMPOSE_FILES, composeNamesOnly, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
 import { parseYaml } from './yaml.js';
 
 /**
@@ -120,26 +121,27 @@ export type ProjectFile = { readonly kind: 'servers'; readonly file: ServersFile
 export interface ProjectOptions {
   /** `--env-file` paths, for a Compose file's variables (none: `.env` beside the file). */
   readonly envFiles?: readonly string[];
-  /** false: a Compose file's values are taken as written (`down`, which reads only names). Default true. */
+  /**
+   * false: a Compose file is read for the names of its own services only, and nothing in it is checked,
+   * interpolated or followed (`down`). Default true.
+   */
   readonly interpolate?: boolean;
+  /** `--allow-outside`: `include` and `extends.file` may name files outside the Compose file's directory. */
+  readonly allowOutside?: boolean;
 }
 
 /**
  * Read and check a servers file or a Compose file; which one it is comes from its content, not its name.
  * A Compose file's string values are interpolated (`${VAR}`, issue #359; `src/compose-env.ts`): an invalid
- * `$` or a required variable that is missing is `E_DATA` naming the file and the value's path. A servers
- * file's values are taken as written.
+ * `$` or a required variable that is missing is `E_DATA` naming the file and the value's path. Its `include`
+ * and `extends` are followed (`src/compose-include.ts`). A servers file's values are taken as written.
  */
 export async function loadProjectFile(file: string, options: ProjectOptions = {}): Promise<ProjectFile> {
   const value = await readDefinition(file);
   const dir = path.dirname(path.resolve(file));
   if (!isComposeDefinition(value)) return { kind: 'servers', file: parseServersDefinition(value, file, dir) };
-  if (options.interpolate === false) return { kind: 'compose', file: parseComposeDefinition(value, file, dir) };
+  if (options.interpolate === false) return { kind: 'compose', file: composeNamesOnly(value, file, dir) };
   const state: InterpolationState = { unset: [] };
-  // The default env file is named as the Compose file is: `.env` in the same directory.
-  const lookup = await composeEnvironment(dir, `${file.slice(0, file.lastIndexOf('/') + 1)}.env`, options.envFiles ?? [], state);
-  const resolved = interpolateValue(value, lookup, state, (at, detail) => {
-    throw new SitefileError('E_DATA', `${file}: ${at}: ${detail}`);
-  });
-  return { kind: 'compose', file: { ...parseComposeDefinition(resolved, file, dir), unset: state.unset, composeProfiles: lookup('COMPOSE_PROFILES') } };
+  const doc = await loadComposeDocument(file, dir, value, { envFiles: options.envFiles ?? [], allowOutside: options.allowOutside ?? false, state, read: readDefinition });
+  return { kind: 'compose', file: { ...parseComposeDefinition(doc.value, file, dir, doc.dirs), unset: state.unset, composeProfiles: doc.lookup('COMPOSE_PROFILES') } };
 }

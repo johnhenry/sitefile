@@ -1,0 +1,5 @@
+services:
+  api:
+    volumes: ["./site:/site:ro"]
+    labels:
+      com.example.tag: "${SF_API_TAG}"

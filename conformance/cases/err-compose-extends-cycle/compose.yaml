@@ -1,0 +1,8 @@
+services:
+  a:
+    extends: b
+  b:
+    extends:
+      service: c
+  c:
+    extends: a
