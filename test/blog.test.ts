@@ -199,7 +199,7 @@ test('FOR and markdown errors', async () => {
   );
   // bad frontmatter is reported with its file and line
   await assert.rejects(
-    run({ 'p/a.md': '---\ntitle: ok\nalias: &anchor value\n---\n', Sitefile: 'FROM scratch\nIMPORT p FROM ./p AS markdown\nEXPORT /' }),
+    run({ 'p/a.md': '---\ntitle: ok\nalias: !!str value\n---\n', Sitefile: 'FROM scratch\nIMPORT p FROM ./p AS markdown\nEXPORT /' }),
     (e: unknown) => isSitefileError(e, 'E_FRONTMATTER') && e.span?.file.endsWith('p/a.md') === true && (e.span.line ?? 0) >= 3,
   );
   // markdown values can be read, not copied
