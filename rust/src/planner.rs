@@ -2324,7 +2324,7 @@ impl Plan {
             .filter_map(|n| self.vars.get(n).map(|v| (n.as_str(), v)))
     }
 
-    /// The object `sitefile validate --json` prints: `{file, vars, imports, stages, export}` (and `target` with `--target`).
+    /// The object `sitefile validate --json` prints: `{file, vars, imports, stages, export, exportAs}` (and `target` with `--target`).
     pub fn validate_json(&self) -> Value {
         let mut vars = Map::new();
         for (k, v) in self.ordered_vars() {
@@ -2337,6 +2337,21 @@ impl Plan {
             "stages": self.stages.iter().map(Stage::to_json).collect::<Vec<_>>(),
             "export": self.export_path,
         });
+        // How the EXPORT is written: its format, and the BASE image, AT root and KEY secret when given.
+        let mut export_as = Map::new();
+        export_as.insert("format".into(), json!(self.export_format.as_str()));
+        if let Some(b) = &self.export_base {
+            export_as.insert("base".into(), json!(b));
+        }
+        if let Some(r) = &self.export_root {
+            export_as.insert("root".into(), json!(r));
+        }
+        if let Some(k) = &self.export_key {
+            export_as.insert("key".into(), json!(k));
+        }
+        if let Value::Object(m) = &mut v {
+            m.insert("exportAs".into(), Value::Object(export_as));
+        }
         if let (Some(t), Value::Object(m)) = (&self.target, &mut v) {
             m.insert("target".into(), json!(t));
         }
@@ -2896,7 +2911,10 @@ mod tests {
         let text = serde_json::to_string(&v).unwrap();
         assert!(text.starts_with(r#"{"file":"Sitefile","vars":{"N":3,"F":1.5},"imports":[{"name":"d","uri":"./d.json","location":{"kind":"local","path":"d.json"},"as":"json","span":{"file":"Sitefile","line":4,"column":1}}],"stages":[{"name":"s","base":{"kind":"scratch"},"operations":[{"kind":"COPY","source":{"kind":"import","name":"d","path":"/","span":{"file":"Sitefile","line":5,"column":18}},"dest":"/d.json","destIsDir":false,"overwrite":true,"#), "{text}");
         assert!(text.contains(r#"{"kind":"RENDER","template":{"kind":"inline","text":"x\n","delimiter":"T","bodyLine":7,"span":{"file":"Sitefile","line":6,"column":8}},"dest":"/a","escape":"none","overwrite":false,"#), "{text}");
-        assert!(text.ends_with(r#""export":"/"}"#), "{text}");
+        assert!(
+            text.ends_with(r#""export":"/","exportAs":{"format":"directory"}}"#),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2918,7 +2936,7 @@ mod tests {
         assert_eq!(t.target.as_deref(), Some("a"));
         assert!(serde_json::to_string(&t.validate_json())
             .unwrap()
-            .ends_with(r#""export":"/","target":"a"}"#));
+            .ends_with(r#""export":"/","exportAs":{"format":"zip"},"target":"a"}"#));
         assert_eq!(target_plan(p.clone(), "b").unwrap().stages.len(), 2);
         let e = target_plan(p, "c").unwrap_err();
         assert_eq!(

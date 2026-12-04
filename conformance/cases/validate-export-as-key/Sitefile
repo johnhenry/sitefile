@@ -1,0 +1,4 @@
+# sitefile=1
+# validate --json reports the secret id of EXPORT ... AS swbn KEY.
+COPY ./a.txt /a.txt
+EXPORT / AS swbn KEY signing

@@ -500,7 +500,7 @@ export async function main(
         if (o.json) {
           process.stdout.write(
             JSON.stringify(
-              { file: p.file, vars: Object.fromEntries(p.vars), imports: p.imports, stages: p.stages, export: p.exportPath, ...(p.target !== undefined ? { target: p.target } : {}) },
+              { file: p.file, vars: Object.fromEntries(p.vars), imports: p.imports, stages: p.stages, export: p.exportPath, exportAs: { format: p.exportFormat, ...(p.exportBase !== undefined ? { base: p.exportBase } : {}), ...(p.exportRoot !== undefined ? { root: p.exportRoot } : {}), ...(p.exportKey !== undefined ? { key: p.exportKey } : {}) }, ...(p.target !== undefined ? { target: p.target } : {}) },
               null,
               2,
             ) + '\n',

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **A BuildKit frontend: `docker build` builds a recipe with only Docker installed** (part of
+  johnhenry/sitefile#343, PR #362): `frontend/` is an image a build file names in a first-line
+  `# syntax=<image>` comment (or a build with `--build-arg BUILDKIT_SYNTAX=<image>`); BuildKit pulls it and it runs
+  the `sitefile` binary on the build context, first `validate --json` and then `build`, in steps with no network.
+  The result is an image of the site's files (on the recipe's `BASE`, under its `AT`), with the CLI's
+  `dev.sitefile.*` annotations and labels, or, with `--build-arg SITEFILE_FRONTEND_OUTPUT=export`, the files the
+  CLI itself writes, for `--output type=local`: that OCI archive is byte for byte `sitefile build`'s, with the same
+  layer digest and image ID. An image BuildKit exports has the same files in its site layer but not the same layer
+  digest, because BuildKit writes the layer's tar and gzip itself. `--build-arg` is `--build-arg`, `--secret` is
+  `--secret`, and the network, plain http, private addresses and JavaScript plugins are each an explicit
+  `SITEFILE_FRONTEND_…` build argument, off by default: a recipe cannot grant itself anything. **The image is not
+  published yet**, so for now it is built from a checkout (`frontend/Dockerfile`, for `linux/amd64` and
+  `linux/arm64`). The gateway client is a small Go program, confined to `frontend/` and built only inside Docker;
+  it never reads a recipe. See [docs/DOCKER.md](docs/DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend).
+- **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
+  the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe
+  gives them. Both implementations.
 - **Compose files: `include` and `extends`** (johnhenry/sitefile#359 step 4, PR #364). `include` takes a list
   of paths or of `{ path, project_directory, env_file }`: an included file is read as a Compose file of its own
   (its paths relative to its project directory, its values interpolated with its own env file after the

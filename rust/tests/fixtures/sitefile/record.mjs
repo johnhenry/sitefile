@@ -65,7 +65,7 @@ export function record(lib, input, file = 'Sitefile') {
   try {
     const p = lib.plan(program, args);
     // `json`: what `sitefile validate --json` prints (src/cli.ts), spans compacted.
-    const json = { file: p.file, vars: Object.fromEntries(p.vars), imports: p.imports, stages: p.stages, export: p.exportPath };
+    const json = { file: p.file, vars: Object.fromEntries(p.vars), imports: p.imports, stages: p.stages, export: p.exportPath, exportAs: { format: p.exportFormat, ...(p.exportBase !== undefined ? { base: p.exportBase } : {}), ...(p.exportRoot !== undefined ? { root: p.exportRoot } : {}), ...(p.exportKey !== undefined ? { key: p.exportKey } : {}) } };
     out.plan = { ok: p.warnings.map(wf), json: compact(json), lint: lib.lint(program, p, input).map(wf) };
   } catch (e) {
     out.plan = failure(lib, e);
