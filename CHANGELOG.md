@@ -16,6 +16,14 @@
   entry that is not a content type, and a handler used without it answers `500` and never writes the value (a
   line break in one used to start another header). The command line could not pass any of these: `--coep`,
   `--mime` and the Compose label were checked already.
+  Options of the wrong shape are refused at creation too, where they answered `500` to requests: a `lastModified`
+  that is not a function (`new Date(0)`, a number: `lastModified expects a function that returns Unix seconds (or
+  undefined), got 12345`), an `allowedHosts` or `spaExclude` that is not a list of strings, a `spaFallback` or
+  `country` that is not a string, a `content` without a `read` function, a `proxy` without a `fetch` function or
+  with `routes` or `allow` of another shape (these were a `TypeError`, or every proxy rule a `502`), and a `profile`
+  that is not a routing profile (`profile: 'netlify'` quietly stopped reading `_redirects` and `_headers`). `null`
+  is the same as leaving an option out, for every option. TypeScript only: the Rust options are typed, so none of
+  these values can be written there.
 - **Error messages name `sitefile server rm`** (johnhenry/sitefile#367, PR #372): `serve -d --name` on a name that is taken
   and `up` on a name it did not start said `remove it with "sitefile rm <name>"`, a command that does not exist.
   Both now say `sitefile server rm <name>`, in both implementations. Every other command a message, a hint or the

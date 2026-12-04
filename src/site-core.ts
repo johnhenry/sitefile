@@ -757,6 +757,51 @@ function checkHeaderOptions(options: Pick<SiteHandlerOptions, 'cache' | 'mime'>)
   }
 }
 
+/** `name expects <what>, got <value>` as the usage error every option check throws. */
+function expects(name: string, what: string, v: unknown): never {
+  throw new SitefileError('E_USAGE', `${name} expects ${what}, got ${shown(v)}`);
+}
+
+const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/**
+ * What a handler refuses when it is created because the value has the wrong shape: a hook that is not a function, a
+ * list that is not a list of strings, a `content`, `proxy` or `profile` that is not what its type says. Each would
+ * otherwise answer `500` to requests (or, for `profile`, quietly stop reading `_redirects` and `_headers`). `null` is
+ * taken as leaving the option out. What a hook returns or throws later is its own: a hook that throws is one `500`.
+ */
+function checkOptionShapes(options: SiteCoreOptions): void {
+  const o = options as { readonly [K in keyof SiteCoreOptions]?: unknown };
+  const given = (v: unknown): boolean => v !== undefined && v !== null;
+  if (given(o.lastModified) && typeof o.lastModified !== 'function') expects('lastModified', 'a function that returns Unix seconds (or undefined)', o.lastModified);
+  if (given(o.allowedHosts) && !isStringList(o.allowedHosts)) expects('allowedHosts', 'a list of host names', o.allowedHosts);
+  if (given(o.spaExclude) && !isStringList(o.spaExclude)) expects('spaExclude', 'a list of path patterns', o.spaExclude);
+  if (given(o.spaFallback) && typeof o.spaFallback !== 'string') expects('spaFallback', 'a path such as /200.html', o.spaFallback);
+  if (given(o.country) && typeof o.country !== 'string') expects('country', 'a country code such as us', o.country);
+  if (given(o.content)) {
+    const c = o.content as { read?: unknown; deflated?: unknown };
+    if (typeof c !== 'object' || typeof c.read !== 'function') expects('content', 'an object with a read function', typeof c === 'object' ? c.read ?? o.content : o.content);
+    if (given(c.deflated) && typeof c.deflated !== 'function') expects('content.deflated', 'a function', c.deflated);
+  }
+  if (given(o.proxy)) {
+    const x = o.proxy as { fetch?: unknown; routes?: unknown; allow?: unknown };
+    if (typeof x !== 'object' || Array.isArray(x)) expects('proxy', 'an object with a fetch function', o.proxy);
+    if (typeof x.fetch !== 'function') expects('proxy.fetch', 'a function', x.fetch);
+    if (given(x.allow) && !isStringList(x.allow)) expects('proxy.allow', 'a list of host names', x.allow);
+    const routeOk = (r: unknown): boolean => typeof r === 'object' && r !== null && typeof (r as { prefix?: unknown }).prefix === 'string' && typeof (r as { target?: unknown }).target === 'string';
+    if (given(x.routes) && !(Array.isArray(x.routes) && x.routes.every(routeOk))) expects('proxy.routes', 'a list of { prefix, target }', Array.isArray(x.routes) ? x.routes.find((r) => !routeOk(r)) : x.routes);
+  }
+  if (given(o.profile)) {
+    const f = o.profile as { [K in keyof RoutingProfile]?: unknown };
+    if (typeof f !== 'object' || Array.isArray(f)) expects('profile', 'a routing profile (an object: hostProfile() or routingFor() make one)', o.profile);
+    if (f.htmlHandling !== undefined && !(HTML_HANDLINGS as readonly unknown[]).includes(f.htmlHandling)) expects('profile.htmlHandling', HTML_HANDLINGS.join(', '), f.htmlHandling);
+    if (!(typeof f.redirectStatus === 'number' && Number.isInteger(f.redirectStatus) && f.redirectStatus >= 300 && f.redirectStatus <= 399)) expects('profile.redirectStatus', 'a redirect status (300 to 399)', f.redirectStatus);
+    if (typeof f.siteFiles !== 'boolean') expects('profile.siteFiles', 'true or false', f.siteFiles);
+    if (!['nearest', 'root', 'index'].includes(f.notFound as string)) expects('profile.notFound', 'nearest, root or index', f.notFound);
+    if (!['redirect', 'not-found'].includes(f.slashHtml as string)) expects('profile.slashHtml', 'redirect or not-found', f.slashHtml);
+  }
+}
+
 type HeaderValues = Record<string, string | number | readonly string[]>;
 
 /** `--base` as segments, normalized like the CLI does (`normalizeBase`): none is `[]`; a value it cannot normalize throws. */
@@ -903,7 +948,10 @@ const PROXY_FAILED = '502 Bad Gateway: the request could not be proxied\n';
  * received (a `Request` URL is already normalized by the platform, so `/a/../b` never reaches a handler).
  * Use {@link createSiteHandler} anywhere a `Request` is what you have.
  */
-export function createSiteResponder(site: SiteTree | (() => SiteTree), options: SiteCoreOptions = {}): (request: SiteRequest) => Promise<SiteCoreReply> {
+export function createSiteResponder(site: SiteTree | (() => SiteTree), given: SiteCoreOptions = {}): (request: SiteRequest) => Promise<SiteCoreReply> {
+  // `null` is "not given" for every option (plain JavaScript and JSON have it where TypeScript has undefined).
+  if (given === null || typeof given !== 'object') expects('options', 'an object', given);
+  const options = Object.fromEntries(Object.entries(given).filter(([, v]) => v !== null)) as SiteCoreOptions;
   const current = typeof site === 'function' ? site : (): SiteTree => site;
   const base = siteBaseHeaders(options);
   // `base` and `rewriteBase` are normalized here, and a value that cannot be is refused now: a prefix the handler
@@ -914,6 +962,7 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), options: 
   rewriteOf();
   // So are the values that would be written into a header as they are (`isolate` and `serverId` above).
   checkHeaderOptions(options);
+  checkOptionShapes(options);
   const proxyAllow = proxyAllowList(options.proxy);
   // `_redirects` / `_headers` are parsed once per tree (a watched server gets a new tree per rebuild).
   let rulesTree: SiteTree | undefined;

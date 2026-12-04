@@ -112,6 +112,57 @@ test('serverId, cache and mime: a value that would reach a header as it is throw
   assert.throws(() => createSiteHandler(t, { base: 5 } as never), usage('base expects a path such as /repo/, got 5'));
   assert.throws(() => createSiteHandler(t, { rewriteBase: {} } as never), usage('rewriteBase expects the production URL such as https://example.com/, got an object'));
 
+  // Options of the wrong shape: each answered 500 to requests (lastModified: a Date, a number, a string), or for
+  // profile quietly stopped reading _redirects; all are refused when the handler is created.
+  const fetch = async () => ({ bytes: enc('up') });
+  const fullProfile = { htmlHandling: 'auto', redirectStatus: 301, siteFiles: true, notFound: 'nearest', slashHtml: 'redirect' };
+  const shapes: [Record<string, unknown>, string][] = [
+    [{ lastModified: 'nope' }, "lastModified expects a function that returns Unix seconds (or undefined), got 'nope'"],
+    [{ lastModified: new Date(0) }, 'lastModified expects a function that returns Unix seconds (or undefined), got an object'],
+    [{ lastModified: 12345 }, 'lastModified expects a function that returns Unix seconds (or undefined), got 12345'],
+    [{ allowedHosts: 'example.com' }, "allowedHosts expects a list of host names, got 'example.com'"],
+    [{ allowedHosts: [5] }, 'allowedHosts expects a list of host names, got an array'],
+    [{ spa: true, spaExclude: '/api/*' }, "spaExclude expects a list of path patterns, got '/api/*'"],
+    [{ spa: true, spaExclude: [null] }, 'spaExclude expects a list of path patterns, got an array'],
+    [{ spa: true, spaFallback: 5 }, 'spaFallback expects a path such as /200.html, got 5'],
+    [{ country: 5 }, 'country expects a country code such as us, got 5'],
+    [{ content: 'x' }, "content expects an object with a read function, got 'x'"],
+    [{ content: {} }, 'content expects an object with a read function, got an object'],
+    [{ content: { read: 'x' } }, "content expects an object with a read function, got 'x'"],
+    [{ content: { read: () => undefined, deflated: 'x' } }, "content.deflated expects a function, got 'x'"],
+    [{ proxy: 'x' }, "proxy expects an object with a fetch function, got 'x'"],
+    [{ proxy: {} }, 'proxy.fetch expects a function, got undefined'],
+    [{ proxy: { fetch: 'x' } }, "proxy.fetch expects a function, got 'x'"],
+    [{ proxy: { fetch, routes: {} } }, 'proxy.routes expects a list of { prefix, target }, got an object'],
+    [{ proxy: { fetch, routes: [{ prefix: 5, target: 'https://a.example/' }] } }, 'proxy.routes expects a list of { prefix, target }, got an object'],
+    [{ proxy: { fetch, allow: 'a.example' } }, "proxy.allow expects a list of host names, got 'a.example'"],
+    [{ proxy: { fetch, allow: [5] } }, 'proxy.allow expects a list of host names, got an array'],
+    [{ profile: 'netlify' }, "profile expects a routing profile (an object: hostProfile() or routingFor() make one), got 'netlify'"],
+    [{ profile: { ...fullProfile, htmlHandling: 'drop-trailing-slash' } }, "profile.htmlHandling expects auto, force-slash, drop-slash, none, got 'drop-trailing-slash'"],
+    [{ profile: { ...fullProfile, redirectStatus: 99999 } }, 'profile.redirectStatus expects a redirect status (300 to 399), got 99999'],
+    [{ profile: { ...fullProfile, siteFiles: 'yes' } }, "profile.siteFiles expects true or false, got 'yes'"],
+    [{ profile: { ...fullProfile, notFound: 1 } }, 'profile.notFound expects nearest, root or index, got 1'],
+    [{ profile: { ...fullProfile, slashHtml: undefined } }, 'profile.slashHtml expects redirect or not-found, got undefined'],
+  ];
+  for (const [options, detail] of shapes) {
+    assert.throws(() => createSiteHandler(t, options as never), usage(detail), detail);
+    assert.throws(() => createSiteResponder(t, options as never), usage(detail), `responder: ${detail}`);
+  }
+  // null is "not given" for every option, and for the options themselves
+  const nulls = { spa: null, proxy: null, spaExclude: null, spaFallback: null, serverId: null, lastModified: null, base: null, rewriteBase: null, allowedHosts: null, profile: null, hideBase: null, devNotFound: null, country: null, cors: null, isolate: null, cache: null, noindex: null, compress: null, mime: null, content: null };
+  const withRule = treeOf({ '/index.html': 'home', '/a.css': 'a{}', '/_redirects': '/c /a.css 200 Country=us\n' });
+  for (const h of [createSiteHandler(withRule, nulls as never), createSiteHandler(withRule, null as never), createSiteHandler(withRule, {})]) {
+    assert.deepEqual([(await get(h, at('/'))).status, (await get(h, at('/a.css'))).status, (await get(h, at('/c'))).status, (await get(h, at('/missing'))).status], [200, 200, 404, 404]);
+  }
+  // the right shapes still work: a profile as routingFor makes it, lists of strings, a content reader
+  const shaped = createSiteHandler(withRule, { profile: fullProfile as never, allowedHosts: ['site.test'], spa: true, spaExclude: ['/api/*'], spaFallback: '/index.html', country: 'us', content: { read: () => undefined }, proxy: { fetch, routes: [{ prefix: '/up', target: 'https://a.example/' }], allow: ['a.example'] } });
+  assert.equal(await (await get(shaped, at('/c'), { host: 'site.test' })).text(), 'a{}');
+  assert.equal(await (await get(shaped, at('/up/x'), { host: 'site.test' })).text(), 'up');
+  // what a hook does later is its own: one that throws is a 500 for that request, never a crash
+  const throwing = createSiteHandler(t, { lastModified: () => { throw new Error('clock'); } });
+  assert.equal((await get(throwing, at('/'))).status, 500);
+  assert.equal((await get(throwing, at('/missing'))).status, 404);
+
   // lastModified is read per request: a value that is not a time is no time, never "Invalid Date"
   for (const bad of [NaN, Infinity, 'yesterday', 1e300]) {
     const r = await get(createSiteHandler(t, { lastModified: () => bad as number }), at('/'));
