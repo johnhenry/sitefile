@@ -1,0 +1,42 @@
+{
+  "continue": true,
+  "steps": [
+    [
+      "serve",
+      "--respond-stdin",
+      "--isolate",
+      "--coep",
+      "bogus",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--isolate",
+      "--coep",
+      "true",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--respond-stdin",
+      "--coep",
+      "require-corp",
+      "${CTX}/site"
+    ]
+  ],
+  "expectError": [
+    [
+      0,
+      "error: --coep must be require-corp or credentialless, not 'bogus'"
+    ],
+    [
+      1,
+      "error: --coep must be require-corp or credentialless, not 'true'"
+    ],
+    [
+      2,
+      "error: --coep needs --isolate"
+    ]
+  ]
+}

@@ -112,9 +112,13 @@ fn open(v: &Parsed, interpolate: bool) -> Result<(ProjectFile, String)> {
             }
         }
     }
+    let kind = match &file {
+        ProjectFile::Servers(_) => "servers",
+        ProjectFile::Compose(_) => "Compose",
+    };
     let real = crate::platform::canonicalize(&name)
         .map_err(|_| {
-            SitefileError::plain(E_NOT_FOUND, format!("cannot read servers file '{name}'"))
+            SitefileError::plain(E_NOT_FOUND, format!("cannot read {kind} file '{name}'"))
         })?
         .display()
         .to_string();
@@ -740,7 +744,7 @@ fn run_up(v: &Parsed) -> Result<i32> {
             return Err(SitefileError::plain(
                 E_SERVER,
                 format!(
-                    "{}: a server named '{name}' already exists and was not started from this file; remove it with \"sitefile rm {name}\"",
+                    "{}: a server named '{name}' already exists and was not started from this file; remove it with \"sitefile server rm {name}\"",
                     file.label
                 ),
             ));

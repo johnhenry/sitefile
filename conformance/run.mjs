@@ -277,6 +277,12 @@ async function runBakeCase(c) {
   return { name: c.name, compare: 'bake', pass: detail.length === 0, detail, ts: summary(r.ts), rust: summary(r.rust) };
 }
 
+// Detached servers must not outlive the run (johnhenry/sitefile#369): the serve workers of this checkout that run
+// now are noted, and any other that is still there at the end fails the run (the same check as `npm test`'s,
+// test/helpers/leak-guard.ts).
+const { listWorkers } = await import(pathToFileURL(path.join(root, 'lib', 'test', 'helpers', 'leak-guard.js')).href);
+const workersBefore = new Set((await listWorkers()).map((w) => w.pid));
+
 const NO_SERVERS = { vars: {}, env: {}, manifestDigest: () => null };
 const results = [];
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'sitefile-conformance-'));
@@ -404,6 +410,26 @@ try {
 } finally {
   await servers?.close();
   await fs.rm(tmp, { recursive: true, force: true });
+}
+
+// A server that was just told to stop may take a moment to exit.
+let leaked = [];
+for (let i = 0; i < 20; i++) {
+  leaked = (await listWorkers()).filter((w) => !workersBefore.has(w.pid));
+  if (leaked.length === 0) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
+if (leaked.length > 0) {
+  console.log(`FAIL  the run left ${leaked.length} detached server worker${leaked.length === 1 ? '' : 's'} running (stopped now):`);
+  for (const w of leaked) {
+    console.log(`        ${w.pid} ${w.command}`);
+    try {
+      process.kill(w.pid, 'SIGTERM');
+    } catch {
+      /* gone meanwhile */
+    }
+  }
+  results.push({ name: 'no detached server is left running', compare: 'processes', pass: false });
 }
 
 const passed = results.filter((r) => r.pass).length;

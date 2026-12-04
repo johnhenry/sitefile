@@ -1,0 +1,6 @@
+include:
+  - part.yaml
+services:
+  web:
+    image: nginx
+    volumes: ["./site:/usr/share/nginx/html:ro"]

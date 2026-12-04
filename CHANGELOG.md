@@ -2,6 +2,61 @@
 
 ## Unreleased
 
+- **`createSiteHandler` checks `isolate`** (johnhenry/sitefile#366, PR #372): `isolate: true` answered every request with
+  `500` and `cross-origin-embedder-policy: true`, and any other string was sent as the policy, which a browser
+  ignores, so the page was silently not isolated. `true` now means `'require-corp'` (what `--isolate` alone means),
+  `false`, `null` and leaving it out are off, and anything else throws `E_USAGE` when the handler (or
+  `createSiteServer`) is created, like `base` and `rewriteBase`: `isolate expects true, false, 'require-corp' or
+  'credentialless', got 'bogus'`. The same goes for the other options whose value is sent in a header: a `cache`
+  age that is not a whole number of seconds, a `mime` entry that is not a content type, a `serverId` that is not
+  printable ASCII (each was a `500`, a rejected promise or a header a browser ignores); a `base` that is not a string
+  is that usage error instead of a `TypeError`, and a `lastModified` that is not a time sends no `Last-Modified`
+  instead of `Invalid Date`. Rust: `server::check_options` (so `listen` and `serve --respond-stdin`) refuses an
+  `isolate` that is not `require-corp` or `credentialless`, a `server_id` that is not printable ASCII and a `mime`
+  entry that is not a content type, and a handler used without it answers `500` and never writes the value (a
+  line break in one used to start another header). The command line could not pass any of these: `--coep`,
+  `--mime` and the Compose label were checked already.
+  Options of the wrong shape are refused at creation too, where they answered `500` to requests: a `lastModified`
+  that is not a function (`new Date(0)`, a number: `lastModified expects a function that returns Unix seconds (or
+  undefined), got 12345`), an `allowedHosts` or `spaExclude` that is not a list of strings, a `spaFallback` or
+  `country` that is not a string, a `content` without a `read` function, a `proxy` without a `fetch` function or
+  with `routes` or `allow` of another shape (these were a `TypeError`, or every proxy rule a `502`), and a `profile`
+  that is not a routing profile (a string such as `profile: 'netlify'` was accepted without complaint). `null`
+  is the same as leaving an option out, for every option. TypeScript only: the Rust options are typed, so none of
+  these values can be written there.
+- **Error messages name `sitefile server rm`** (johnhenry/sitefile#367, PR #372): `serve -d --name` on a name that is taken
+  and `up` on a name it did not start said `remove it with "sitefile rm <name>"`, a command that does not exist.
+  Both now say `sitefile server rm <name>`, in both implementations. Every other command a message, a hint or the
+  documentation names was run with `--help` in both; the one more that does not exist, `sitefile login` in
+  docs/LANGUAGE.md, now names `$SITEFILE_REGISTRY_AUTH` and `docker login`. Conformance step cases can pin an
+  error line (`expectError`), since a message both implementations get wrong in the same way compares equal.
+- **`up`, `down`, `ps`: the message names the kind of file, and an unreadable file is not "not found"**
+  (johnhenry/sitefile#368, PR #372). `sitefile up -f compose.yaml` on a file that is not there said `cannot read servers
+  file 'compose.yaml'`; the kind now comes from the name, since a file that cannot be read has no content to say:
+  `cannot read Compose file 'compose.yaml'` (`compose.*`, `docker-compose.*`), `cannot read servers file
+  'sitefile.servers.yaml'` (unchanged), and `cannot read servers or Compose file 'prod.yaml'` for any other name;
+  the `unknown format` usage error names the kind the same way. A file that exists and cannot be read was
+  `E_NOT_FOUND` too, and without `-f` an unreadable `compose.yaml` was skipped, so `up` said `no servers file: …
+  not found`. It is now `E_UNSUPPORTED_FILE` with the reason, with and without `-f`: `cannot read Compose file
+  'compose.yaml': permission denied`, or `: it is a directory, not a file`. Without `-f` a name that exists is the
+  file, and a later name is never used in its place. An `include` or `extends` file that exists and cannot be
+  read is `E_UNSUPPORTED_FILE` as well (`compose.yaml: include 'part.yaml' cannot be read: permission denied`).
+  Both implementations; the Rust reader also takes bytes that are not UTF-8 as U+FFFD, as the TypeScript one
+  does, instead of failing. Conformance step cases gained `cwd`, `continue` and `chmod` for these
+  (`err-project-file-missing`, `-directory`, `-denied`); `err-serve-respond-stdin` now runs all seven of its steps
+  (only the first ran: a case stopped at its first failing step).
+- **`npm test` and `npm run conformance` leave no server running** (johnhenry/sitefile#369, PR #372). A green `npm test`
+  left ten detached `serve-worker` processes behind (from `test/bucket.test.ts`, `test/up.test.ts` and
+  `test/serve-archive.test.ts`), each listening on a loopback port, one set per run. The test files had `after`
+  hooks that stop their servers, but hooks run in the order they are registered, and the shared helper's hook, which
+  removes the temporary directories, is registered first: the stores were gone before the servers in them were
+  asked for. `test/helpers/cli.ts` now stops every server of every store a test file used before it removes
+  anything, and the five hooks that ran too late are gone. `npm run conformance` left the servers of its `up` and
+  `serve -d` step cases running in the same way (both implementations' workers); a step case now stops and
+  removes its servers when it ends. Guard: both runs note the `serve-worker` processes of the checkout before they
+  start and fail when a new one is still there at the end, naming it and stopping it
+  (`test/helpers/leak-guard.ts`, loaded once per `npm test` with `--test-global-setup`; `ps`, so not on Windows).
+  `cargo test` was checked and leaves none. No product code changes.
 - Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said

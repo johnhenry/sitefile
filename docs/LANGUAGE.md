@@ -164,7 +164,8 @@ These pin down what the draft above leaves open. Tests cover each rule.
     pin, like local files. A `--target` build that stops before the stage keeps
     its lockfile entry.
   - **Fetching** goes through the registry client of `pull` and `BASE`: the same
-    credentials (`sitefile login`, `~/.docker/config.json`, helpers), TLS,
+    credentials (`$SITEFILE_REGISTRY_AUTH`, the `~/.docker/config.json` that
+    `docker login` writes, helpers; there is no `sitefile login`), TLS,
     `--insecure-registry`, private-network rule (`--allow-private-network`
     for a registry on a private address; loopback is allowed) and size limits.
     An image already in the store is used without network access, and pulled

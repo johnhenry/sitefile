@@ -112,14 +112,44 @@ fn resolve_inside(
     Ok(abs)
 }
 
-/// The data of an included or extended file; one that cannot be read is `E_NOT_FOUND` naming where
-/// it was asked for.
+/// Why a file that could not be read could not be: `None` when it does not exist (`E_NOT_FOUND`), else
+/// the words a message ends with (`E_UNSUPPORTED_FILE`: it is there, and is not a file that can be
+/// read). Found by looking at the file again, so that both implementations say the same whatever
+/// their platform's error text. TypeScript twin: `readFailure` in `src/compose-include.ts`.
+pub fn read_failure(file: &Path) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    let missing =
+        |e: &std::io::Error| matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory);
+    match std::fs::metadata(file) {
+        Err(e) if missing(&e) => return None,
+        Err(_) => return Some("permission denied"),
+        Ok(m) if m.is_dir() => return Some("it is a directory, not a file"),
+        Ok(_) => {}
+    }
+    match std::fs::File::open(file) {
+        Err(e) if missing(&e) => None,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => Some("permission denied"),
+        _ => Some("it exists but could not be read"),
+    }
+}
+
+/// The data of an included or extended file; one that cannot be read is an error naming where it was
+/// asked for: `E_NOT_FOUND` when it does not exist, `E_UNSUPPORTED_FILE` with the reason when it does
+/// ([`read_failure`]).
 fn read_file(ctx: &Context, label: &str, what: &str, written: &str, abs: &Path) -> Result<Value> {
     (ctx.options.read)(&abs.display().to_string()).map_err(|e| {
         if e.code == E_NOT_FOUND {
             SitefileError::plain(
                 E_NOT_FOUND,
                 format!("{label}: {what} '{written}' cannot be read"),
+            )
+        } else if e.code == E_UNSUPPORTED_FILE {
+            SitefileError::plain(
+                E_UNSUPPORTED_FILE,
+                format!(
+                    "{label}: {what} '{written}' cannot be read: {}",
+                    read_failure(abs).unwrap_or("it exists but could not be read")
+                ),
             )
         } else {
             e

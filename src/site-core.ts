@@ -107,7 +107,7 @@ export interface SiteHandlerOptions {
   readonly spaExclude?: readonly string[];
   /** `--spa-fallback`: the one file every fallback serves, instead of the nearest `200.html` or `index.html`. */
   readonly spaFallback?: string;
-  /** Sent as `x-sitefile-server` so `servers` can tell its own servers from a reused port. */
+  /** Sent as `x-sitefile-server` so `servers` can tell its own servers from a reused port. Printable ASCII; anything else THROWS when the handler is created. */
   readonly serverId?: string;
   /**
    * When the served files last changed (Unix seconds), read per request: sent as `Last-Modified` on
@@ -150,16 +150,23 @@ export interface SiteHandlerOptions {
   /**
    * `--isolate`: cross-origin isolation (SharedArrayBuffer, wasm threads) on every response:
    * `Cross-Origin-Opener-Policy: same-origin`, this `Cross-Origin-Embedder-Policy` and
-   * `Cross-Origin-Resource-Policy: same-origin`. `_headers` still wins.
+   * `Cross-Origin-Resource-Policy: same-origin`. `_headers` still wins. `true` is `'require-corp'` (what
+   * `--isolate` alone means); `false` (or `null`) is off. Any other value THROWS when the handler is created.
    */
-  readonly isolate?: 'require-corp' | 'credentialless';
-  /** `--max-age`, `--immutable`, `--max-age-html`: a production `Cache-Control` preview for files ({@link cacheControlFor}). */
+  readonly isolate?: boolean | 'require-corp' | 'credentialless';
+  /**
+   * `--max-age`, `--immutable`, `--max-age-html`: a production `Cache-Control` preview for files ({@link cacheControlFor}).
+   * An age that is not a whole number of seconds (0 or more) THROWS when the handler is created.
+   */
   readonly cache?: CachePreview;
   /** `X-Robots-Tag: noindex` on every response. */
   readonly noindex?: boolean;
   /** `--compress`: gzip compressible files of at least 1024 bytes on the fly when no precompressed variant exists. */
   readonly compress?: boolean;
-  /** `--mime`, `--mime-file`: content types by lowercase extension, checked before the built-in table. */
+  /**
+   * `--mime`, `--mime-file`: content types by lowercase extension, checked before the built-in table. A value that
+   * is not a content type (`type/subtype`, optional parameters, printable ASCII) THROWS when the handler is created.
+   */
   readonly mime?: ReadonlyMap<string, string>;
   /**
    * Where file contents come from when the tree holds only digests (a zip served in place):
@@ -680,18 +687,119 @@ export function normalizeBase(raw: string): string | undefined {
 }
 
 
-/** The headers every response of a handler with these options carries (before the response's own). */
+/** A value in an error message: a string in quotes, anything else by its kind (never a throw of its own). */
+function shown(v: unknown): string {
+  if (typeof v === 'string') return `'${v}'`;
+  if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint' || v === null || v === undefined) return String(v);
+  return Array.isArray(v) ? 'an array' : `a${typeof v === 'object' ? 'n' : ''} ${typeof v}`;
+}
+
+/**
+ * The `Cross-Origin-Embedder-Policy` an `isolate` option asks for: `true` is `require-corp` (`--isolate` alone),
+ * `undefined`, `null` and `false` are none, and anything but the two policies throws: a value written into the
+ * header as it is would be ignored by a browser (the page silently not isolated) or refused by the platform.
+ */
+export function coepOf(raw: unknown): 'require-corp' | 'credentialless' | undefined {
+  if (raw === undefined || raw === null || raw === false) return undefined;
+  if (raw === true || raw === 'require-corp') return 'require-corp';
+  if (raw === 'credentialless') return 'credentialless';
+  throw new SitefileError('E_USAGE', `isolate expects true, false, 'require-corp' or 'credentialless', got ${shown(raw)}`);
+}
+
+/** A content type a `mime` entry may hold (and `--mime` accepts): `type/subtype`, then optional parameters, printable ASCII. */
+export const MIME_VALUE = /^[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*\/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]*( *;[\x20-\x7e]*)?$/;
+
+/**
+ * The headers every response of a handler with these options carries (before the response's own). THROWS for an
+ * `isolate` that is not a policy ({@link coepOf}) and a `serverId` a header cannot carry.
+ */
 export function siteBaseHeaders(options: Pick<SiteHandlerOptions, 'serverId' | 'cors' | 'noindex' | 'isolate'> = {}): Record<string, string> {
   const base: Record<string, string> = { 'x-content-type-options': 'nosniff', 'cache-control': 'no-cache' };
-  if (options.serverId) base['x-sitefile-server'] = options.serverId;
+  if (options.serverId) {
+    const id: unknown = options.serverId;
+    if ((typeof id !== 'string' && typeof id !== 'number') || !/^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(String(id))) {
+      throw new SitefileError('E_USAGE', 'serverId expects printable ASCII characters (it is sent as the x-sitefile-server header)');
+    }
+    base['x-sitefile-server'] = String(id);
+  }
   if (options.cors) base['access-control-allow-origin'] = '*';
   if (options.noindex) base['x-robots-tag'] = 'noindex';
-  if (options.isolate !== undefined) {
+  const coep = coepOf(options.isolate);
+  if (coep !== undefined) {
     base['cross-origin-opener-policy'] = 'same-origin';
-    base['cross-origin-embedder-policy'] = options.isolate;
+    base['cross-origin-embedder-policy'] = coep;
     base['cross-origin-resource-policy'] = 'same-origin';
   }
   return base;
+}
+
+/**
+ * What else a handler refuses when it is created, because the value would reach a header as it is: a `cache` age
+ * that is not a whole number of seconds, and a `mime` entry that is not a content type.
+ */
+function checkHeaderOptions(options: Pick<SiteHandlerOptions, 'cache' | 'mime'>): void {
+  const cache: unknown = options.cache;
+  if (cache !== undefined && (cache === null || typeof cache !== 'object')) throw new SitefileError('E_USAGE', `cache expects an object ({ maxAge, immutable, maxAgeHtml }), got ${shown(cache)}`);
+  for (const key of ['maxAge', 'maxAgeHtml'] as const) {
+    const v: unknown = options.cache?.[key];
+    if (v !== undefined && !(typeof v === 'number' && Number.isSafeInteger(v) && v >= 0)) {
+      throw new SitefileError('E_USAGE', `cache.${key} expects a whole number of seconds (0 or more), got ${shown(v)}`);
+    }
+  }
+  const mime: unknown = options.mime;
+  if (mime === undefined) return;
+  const mapLike = typeof mime === 'object' && mime !== null && typeof (mime as Map<unknown, unknown>).get === 'function' && typeof (mime as Map<unknown, unknown>)[Symbol.iterator] === 'function';
+  if (!mapLike) throw new SitefileError('E_USAGE', `mime expects a Map of extension to content type, got ${shown(mime)}`);
+  for (const [ext, type] of mime as Map<unknown, unknown>) {
+    if (typeof type !== 'string' || !MIME_VALUE.test(type)) {
+      throw new SitefileError('E_USAGE', `mime expects a content type such as text/plain for ${shown(ext)}, got ${shown(type)}`);
+    }
+  }
+}
+
+/** `name expects <what>, got <value>` as the usage error every option check throws. */
+function expects(name: string, what: string, v: unknown): never {
+  throw new SitefileError('E_USAGE', `${name} expects ${what}, got ${shown(v)}`);
+}
+
+const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+/**
+ * What a handler refuses when it is created because the value has the wrong shape: a hook that is not a function, a
+ * list that is not a list of strings, a `content`, `proxy` or `profile` that is not what its type says. Each would
+ * otherwise answer `500` to requests (or, for `profile`, quietly stop reading `_redirects` and `_headers`). `null` is
+ * taken as leaving the option out. What a hook returns or throws later is its own: a hook that throws is one `500`.
+ */
+function checkOptionShapes(options: SiteCoreOptions): void {
+  const o = options as { readonly [K in keyof SiteCoreOptions]?: unknown };
+  const given = (v: unknown): boolean => v !== undefined && v !== null;
+  if (given(o.lastModified) && typeof o.lastModified !== 'function') expects('lastModified', 'a function that returns Unix seconds (or undefined)', o.lastModified);
+  if (given(o.allowedHosts) && !isStringList(o.allowedHosts)) expects('allowedHosts', 'a list of host names', o.allowedHosts);
+  if (given(o.spaExclude) && !isStringList(o.spaExclude)) expects('spaExclude', 'a list of path patterns', o.spaExclude);
+  if (given(o.spaFallback) && typeof o.spaFallback !== 'string') expects('spaFallback', 'a path such as /200.html', o.spaFallback);
+  if (given(o.country) && typeof o.country !== 'string') expects('country', 'a country code such as us', o.country);
+  if (given(o.content)) {
+    const c = o.content as { read?: unknown; deflated?: unknown };
+    if (typeof c !== 'object' || typeof c.read !== 'function') expects('content', 'an object with a read function', typeof c === 'object' ? c.read ?? o.content : o.content);
+    if (given(c.deflated) && typeof c.deflated !== 'function') expects('content.deflated', 'a function', c.deflated);
+  }
+  if (given(o.proxy)) {
+    const x = o.proxy as { fetch?: unknown; routes?: unknown; allow?: unknown };
+    if (typeof x !== 'object' || Array.isArray(x)) expects('proxy', 'an object with a fetch function', o.proxy);
+    if (typeof x.fetch !== 'function') expects('proxy.fetch', 'a function', x.fetch);
+    if (given(x.allow) && !isStringList(x.allow)) expects('proxy.allow', 'a list of host names', x.allow);
+    const routeOk = (r: unknown): boolean => typeof r === 'object' && r !== null && typeof (r as { prefix?: unknown }).prefix === 'string' && typeof (r as { target?: unknown }).target === 'string';
+    if (given(x.routes) && !(Array.isArray(x.routes) && x.routes.every(routeOk))) expects('proxy.routes', 'a list of { prefix, target }', Array.isArray(x.routes) ? x.routes.find((r) => !routeOk(r)) : x.routes);
+  }
+  if (given(o.profile)) {
+    const f = o.profile as { [K in keyof RoutingProfile]?: unknown };
+    if (typeof f !== 'object' || Array.isArray(f)) expects('profile', 'a routing profile (an object: hostProfile() or routingFor() make one)', o.profile);
+    if (f.htmlHandling !== undefined && !(HTML_HANDLINGS as readonly unknown[]).includes(f.htmlHandling)) expects('profile.htmlHandling', HTML_HANDLINGS.join(', '), f.htmlHandling);
+    if (!(typeof f.redirectStatus === 'number' && Number.isInteger(f.redirectStatus) && f.redirectStatus >= 300 && f.redirectStatus <= 399)) expects('profile.redirectStatus', 'a redirect status (300 to 399)', f.redirectStatus);
+    if (typeof f.siteFiles !== 'boolean') expects('profile.siteFiles', 'true or false', f.siteFiles);
+    if (!['nearest', 'root', 'index'].includes(f.notFound as string)) expects('profile.notFound', 'nearest, root or index', f.notFound);
+    if (!['redirect', 'not-found'].includes(f.slashHtml as string)) expects('profile.slashHtml', 'redirect or not-found', f.slashHtml);
+  }
 }
 
 type HeaderValues = Record<string, string | number | readonly string[]>;
@@ -700,8 +808,8 @@ type HeaderValues = Record<string, string | number | readonly string[]>;
 function baseSegmentsOf(raw: string | (() => string | undefined) | undefined): string[] {
   const v = typeof raw === 'function' ? raw() : raw;
   if (v === undefined) return [];
-  const n = normalizeBase(v);
-  if (n === undefined) throw new SitefileError('E_USAGE', `base expects a path such as /repo/, got '${v}'`);
+  const n = typeof v === 'string' ? normalizeBase(v) : undefined;
+  if (n === undefined) throw new SitefileError('E_USAGE', `base expects a path such as /repo/, got ${shown(v)}`);
   return safeSegments(n) ?? [];
 }
 
@@ -709,8 +817,8 @@ function baseSegmentsOf(raw: string | (() => string | undefined) | undefined): s
 function rewriteBaseOf(raw: string | (() => string | undefined) | undefined): string | undefined {
   const v = typeof raw === 'function' ? raw() : raw;
   if (v === undefined) return undefined;
-  const n = normalizeProductionUrl(v);
-  if (n === undefined) throw new SitefileError('E_USAGE', `rewriteBase expects the production URL such as https://example.com/, got '${v}'`);
+  const n = typeof v === 'string' ? normalizeProductionUrl(v) : undefined;
+  if (n === undefined) throw new SitefileError('E_USAGE', `rewriteBase expects the production URL such as https://example.com/, got ${shown(v)}`);
   return n;
 }
 
@@ -840,7 +948,10 @@ const PROXY_FAILED = '502 Bad Gateway: the request could not be proxied\n';
  * received (a `Request` URL is already normalized by the platform, so `/a/../b` never reaches a handler).
  * Use {@link createSiteHandler} anywhere a `Request` is what you have.
  */
-export function createSiteResponder(site: SiteTree | (() => SiteTree), options: SiteCoreOptions = {}): (request: SiteRequest) => Promise<SiteCoreReply> {
+export function createSiteResponder(site: SiteTree | (() => SiteTree), given: SiteCoreOptions = {}): (request: SiteRequest) => Promise<SiteCoreReply> {
+  // `null` is "not given" for every option (plain JavaScript and JSON have it where TypeScript has undefined).
+  if (given === null || typeof given !== 'object') expects('options', 'an object', given);
+  const options = Object.fromEntries(Object.entries(given).filter(([, v]) => v !== null)) as SiteCoreOptions;
   const current = typeof site === 'function' ? site : (): SiteTree => site;
   const base = siteBaseHeaders(options);
   // `base` and `rewriteBase` are normalized here, and a value that cannot be is refused now: a prefix the handler
@@ -849,6 +960,9 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), options: 
   const rewriteOf = (): string | undefined => rewriteBaseOf(options.rewriteBase);
   baseOf();
   rewriteOf();
+  // So are the values that would be written into a header as they are (`isolate` and `serverId` above).
+  checkHeaderOptions(options);
+  checkOptionShapes(options);
   const proxyAllow = proxyAllowList(options.proxy);
   // `_redirects` / `_headers` are parsed once per tree (a watched server gets a new tree per rebuild).
   let rulesTree: SiteTree | undefined;
@@ -1004,7 +1118,9 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), options: 
       // An injected page, a rebased page, a compressed response and a delta are other representations of the
       // file: they get their own ETags.
       const etag = `"${file.digest.replace(/^sha256:/, '')}${rebase ? '-rebased' : ''}${live ? '-live' : ''}${deflated ? '-gzip' : coding ? `-${coding}` : ''}${delta ? '-dcz' : ''}"`;
-      const modified = options.lastModified?.();
+      // A time that is not a date (NaN, not a number) is no time: never `Last-Modified: Invalid Date`.
+      const at: unknown = options.lastModified?.();
+      const modified = typeof at === 'number' && Number.isFinite(at) && Math.abs(at) <= 8.64e12 ? at : undefined;
       const lm: Record<string, string> = modified === undefined ? {} : { 'last-modified': httpDate(modified) };
       const ifNoneMatch = h('if-none-match');
       if (etagMatches(ifNoneMatch, etag)) return finish(304, { ...encoding, ...cc, ...custom, etag, ...lm }, undefined);

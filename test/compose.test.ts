@@ -1,5 +1,5 @@
 // sitefile up / down / ps on a Compose file (issues #344, #358, #359).
-import { test, after } from 'node:test';
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
@@ -12,21 +12,11 @@ import { loadProjectFile } from '../src/servers-file.js';
 import { parseYaml } from '../src/yaml.js';
 import { makeSite, repoRoot, runCli, tmpDir } from './helpers/cli.js';
 
-const homes: string[] = [];
-after(async () => {
-  for (const h of homes) {
-    const r = await runCli(h, ['servers', '-a', '--json']);
-    try {
-      for (const s of JSON.parse(r.stdout) as Array<{ id: string }>) await runCli(h, ['server', 'rm', '-f', s.id]);
-    } catch {
-      /* nothing to clean */
-    }
-  }
-});
+// Detached servers a test leaves running are stopped when the file ends, before its temporary directories are
+// removed: test/helpers/cli.ts (stopLeftServers).
 
 async function home(): Promise<string> {
   const h = await tmpDir();
-  homes.push(h);
   return h;
 }
 

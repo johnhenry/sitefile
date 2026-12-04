@@ -1,0 +1,7 @@
+{
+  "steps": [
+    ["serve", "-d", "--name", "docs", "${CTX}/site"],
+    ["serve", "-d", "--name", "docs", "${CTX}/site"]
+  ],
+  "expectError": [[1, "error[E_SERVER]: a server named 'docs' already exists; remove it with \"sitefile server rm docs\""]]
+}

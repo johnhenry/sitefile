@@ -230,7 +230,8 @@ pub struct SiteServerOptions {
     pub cors: bool,
     /// `--isolate`: cross-origin isolation on every response: `Cross-Origin-Opener-Policy:
     /// same-origin`, this `Cross-Origin-Embedder-Policy` (`require-corp` or `credentialless`) and
-    /// `Cross-Origin-Resource-Policy: same-origin`. `_headers` still wins.
+    /// `Cross-Origin-Resource-Policy: same-origin`. `_headers` still wins. Any other value is refused
+    /// by [`check_options`] (so by [`listen`]) and never sent.
     pub isolate: Option<String>,
     /// `--max-age`, `--immutable`, `--max-age-html`: a production `Cache-Control` preview for
     /// files ([`cache_control_for`]).
@@ -1194,7 +1195,11 @@ impl LiveReload {
         client: Option<(String, String, &str)>,
     ) {
         let mut head = String::from("HTTP/1.1 200 OK\r\nx-content-type-options: nosniff\r\n");
-        if let Some(id) = options.server_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(id) = options
+            .server_id
+            .as_deref()
+            .filter(|s| !s.is_empty() && is_header_text(s))
+        {
             head.push_str(&format!("x-sitefile-server: {id}\r\n"));
         }
         if options.cors {
@@ -1735,7 +1740,11 @@ fn base_headers(options: &SiteServerOptions) -> Vec<(String, String)> {
         ("x-content-type-options".into(), "nosniff".into()),
         ("cache-control".into(), "no-cache".into()),
     ];
-    if let Some(id) = options.server_id.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(id) = options
+        .server_id
+        .as_deref()
+        .filter(|s| !s.is_empty() && is_header_text(s))
+    {
         base.push(("x-sitefile-server".into(), id.to_string()));
     }
     if options.cors {
@@ -2159,12 +2168,46 @@ pub fn cache_control_for(mime: &str, cache: Option<&CachePreview>) -> Option<Str
     })
 }
 
-/// The `--isolate` headers ([`SiteServerOptions::isolate`]).
+/// Whether `v` is a `Cross-Origin-Embedder-Policy` that [`SiteServerOptions::isolate`] may hold.
+fn is_coep(v: &str) -> bool {
+    v == "require-corp" || v == "credentialless"
+}
+
+/// Whether `v` may be sent as the `x-sitefile-server` header: printable ASCII, no space at either end.
+fn is_header_text(v: &str) -> bool {
+    v.bytes().all(|b| (0x20..=0x7e).contains(&b)) && !v.starts_with(' ') && !v.ends_with(' ')
+}
+
+/// Why the options that are written into a header as they are cannot be: an `isolate` that is not a policy
+/// (a browser ignores it, so the page is silently not isolated) or a `server_id` with characters a header
+/// cannot carry (a line break would start another header). TypeScript twins: `coepOf` and `siteBaseHeaders`
+/// in `src/site-core.ts`; there `isolate` also takes a boolean, which this typed option has no use for.
+fn header_options_problem(options: &SiteServerOptions) -> Option<String> {
+    if let Some(v) = options.isolate.as_deref().filter(|v| !is_coep(v)) {
+        return Some(format!(
+            "isolate expects 'require-corp' or 'credentialless', got '{v}'"
+        ));
+    }
+    if options
+        .server_id
+        .as_deref()
+        .is_some_and(|id| !is_header_text(id))
+    {
+        return Some(
+            "serverId expects printable ASCII characters (it is sent as the x-sitefile-server header)"
+                .to_string(),
+        );
+    }
+    None
+}
+
+/// The `--isolate` headers ([`SiteServerOptions::isolate`]); none for a value that is not a policy
+/// ([`check_options`] refuses it, and a handler used anyway answers `500`).
 fn isolation_headers(options: &SiteServerOptions) -> Vec<(String, String)> {
-    match &options.isolate {
+    match options.isolate.as_deref().filter(|v| is_coep(v)) {
         Some(coep) => vec![
             ("cross-origin-opener-policy".into(), "same-origin".into()),
-            ("cross-origin-embedder-policy".into(), coep.clone()),
+            ("cross-origin-embedder-policy".into(), coep.to_string()),
             ("cross-origin-resource-policy".into(), "same-origin".into()),
         ],
         None => Vec::new(),
@@ -2858,11 +2901,28 @@ fn rewrite_base_of(rewrite: Option<&BaseFn>) -> Result<Option<String>> {
 }
 
 /// What a server or handler refuses at construction: a `base` or `rewrite_base` that cannot be normalized
-/// (it would otherwise serve the whole site at `/`). Called by [`listen_shared`] and `serve --respond-stdin`;
-/// a handler that is used without it answers `500` to every request instead.
+/// (it would otherwise serve the whole site at `/`), and the values that would be written into a header as
+/// they are: an `isolate` that is not `require-corp` or `credentialless`, a `server_id` that is not printable
+/// ASCII, a `mime` entry that is not a content type. Called by [`listen_shared`] and `serve --respond-stdin`;
+/// a handler that is used without it answers `500` instead (to every request, or for a `mime` entry to the
+/// files it names) and never sends the value.
 pub fn check_options(options: &SiteServerOptions) -> Result<()> {
     base_segments(options.base.as_ref())?;
     rewrite_base_of(options.rewrite_base.as_ref())?;
+    if let Some(why) = header_options_problem(options) {
+        return Err(SitefileError::plain(E_USAGE, why));
+    }
+    if let Some(mime) = &options.mime {
+        let mut bad: Vec<(&String, &String)> =
+            mime.iter().filter(|(_, t)| !is_mime_value(t)).collect();
+        bad.sort();
+        if let Some((ext, t)) = bad.first() {
+            return Err(SitefileError::plain(
+                E_USAGE,
+                format!("mime expects a content type such as text/plain for '{ext}', got '{t}'"),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -4010,6 +4070,14 @@ fn respond_site_as(
         finish(status, h, Some(html.as_bytes().to_vec().into()))
     };
 
+    // An `isolate` or `server_id` that `check_options` refuses is never sent (`base_headers` leaves it out):
+    // a handler used anyway answers 500 to everything.
+    if let Some(why) = header_options_problem(options) {
+        if let Some(log) = &options.log {
+            log(&format!("error: {why}"));
+        }
+        return page(500, ERROR_PAGE, vec![]);
+    }
     // DNS rebinding: a page on another name must not read this server (before anything else). Only a
     // handler that reads the `Host` header (`allowed_hosts`, or the operator's adapter) has anything to check.
     if !host_allowed(
@@ -4133,6 +4201,15 @@ fn respond_site_as(
             .last()
             .map(str::to_ascii_lowercase);
         let custom_type = ext.and_then(|e| options.mime.as_ref().and_then(|m| m.get(&e).cloned()));
+        if let Some(t) = custom_type.as_deref().filter(|t| !is_mime_value(t)) {
+            // A `mime` entry `check_options` refuses is never sent as a content type.
+            if let Some(log) = &options.log {
+                log(&format!(
+                    "error: mime expects a content type such as text/plain, got '{t}'"
+                ));
+            }
+            return page(500, ERROR_PAGE, vec![]);
+        }
         let mime: &str = match &custom_type {
             Some(t) => t.as_str(),
             None => mime_type_for(served),
@@ -6036,6 +6113,71 @@ mod tests {
         }
         let r = handle_request(&t, &SiteServerOptions::default(), "GET", "/", &h);
         assert_eq!(r.header("cross-origin-embedder-policy"), None);
+    }
+
+    /// johnhenry/sitefile#366: a value that would be written into a header as it is, is refused when the
+    /// server is made; a handler used anyway answers 500 and never sends it.
+    #[test]
+    fn header_options_are_checked() {
+        let t = site();
+        let h = HashMap::new();
+        for bad in ["true", "bogus", "", "require-corp\r\nx-evil: 1"] {
+            let o = SiteServerOptions {
+                isolate: Some(bad.into()),
+                ..Default::default()
+            };
+            let e = check_options(&o).unwrap_err();
+            assert_eq!(e.code, E_USAGE, "{bad:?}");
+            assert_eq!(
+                e.message(),
+                format!("isolate expects 'require-corp' or 'credentialless', got '{bad}'")
+            );
+            assert!(listen(site(), o.clone(), "127.0.0.1", 0).is_err());
+            for p in ["/", "/missing"] {
+                let r = handle_site_request(&t, &o, "GET", p, &h);
+                assert_eq!(r.status, 500, "{bad:?} {p}");
+                assert_eq!(r.header("cross-origin-embedder-policy"), None);
+                assert_eq!(r.header("x-evil"), None);
+            }
+        }
+        for bad in ["a\r\nx-evil: 1", "caf\u{e9}", " padded "] {
+            let o = SiteServerOptions {
+                server_id: Some(bad.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                check_options(&o).unwrap_err().message(),
+                "serverId expects printable ASCII characters (it is sent as the x-sitefile-server header)"
+            );
+            let r = handle_site_request(&t, &o, "GET", "/", &h);
+            assert_eq!((r.status, r.header("x-sitefile-server")), (500, None));
+        }
+        let o = SiteServerOptions {
+            mime: Some(Arc::new(HashMap::from([
+                ("css".to_string(), "text/css\r\nx-evil: 1".to_string()),
+                ("html".to_string(), "text/html".to_string()),
+            ]))),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_options(&o).unwrap_err().message(),
+            "mime expects a content type such as text/plain for 'css', got 'text/css\r\nx-evil: 1'"
+        );
+        assert_eq!(
+            handle_site_request(&t, &o, "GET", "/style.css", &h).status,
+            500
+        );
+        assert_eq!(handle_site_request(&t, &o, "GET", "/", &h).status, 200);
+        let ok = SiteServerOptions {
+            isolate: Some("credentialless".into()),
+            server_id: Some("0123456789ab".into()),
+            mime: Some(Arc::new(HashMap::from([(
+                "css".to_string(),
+                "text/css; charset=utf-8".to_string(),
+            )]))),
+            ..Default::default()
+        };
+        assert!(check_options(&ok).is_ok());
     }
 
     #[test]

@@ -51,6 +51,126 @@ test('base and rewriteBase: a value the handler cannot normalize throws when the
   assert.doesNotThrow(() => createSiteHandler(t, { base: () => undefined, rewriteBase: () => undefined }));
 });
 
+test("isolate: true is 'require-corp', false is off, and any other value throws when the handler is created (johnhenry/sitefile#366)", async () => {
+  const t = treeOf({ '/index.html': 'home' });
+  const coep = async (isolate: unknown): Promise<[number, string | null, string | null]> => {
+    const r = await get(createSiteHandler(t, { isolate } as never), at('/'));
+    return [r.status, r.headers.get('cross-origin-embedder-policy'), r.headers.get('cross-origin-opener-policy')];
+  };
+  // the type takes the boolean: `--isolate` alone means require-corp (src/cli/servers.ts, isolateOf)
+  const typed: Parameters<typeof createSiteHandler>[1] = { isolate: true };
+  assert.deepEqual(await coep(typed!.isolate), [200, 'require-corp', 'same-origin']);
+  assert.deepEqual(await coep('require-corp'), [200, 'require-corp', 'same-origin']);
+  assert.deepEqual(await coep('credentialless'), [200, 'credentialless', 'same-origin']);
+  for (const off of [false, undefined, null]) assert.deepEqual(await coep(off), [200, null, null], String(off));
+  const refused: [unknown, string][] = [['bogus', "'bogus'"], ['', "''"], ['true', "'true'"], ['Require-Corp', "'Require-Corp'"], [1, '1'], [0, '0'], [{}, 'an object'], [[], 'an array'], [() => 'require-corp', 'a function'], ['require-corp\r\nx-evil: 1', "'require-corp\r\nx-evil: 1'"]];
+  for (const [isolate, shown] of refused) {
+    const expected = { name: 'SitefileError', code: 'E_USAGE', detail: `isolate expects true, false, 'require-corp' or 'credentialless', got ${shown}` };
+    assert.throws(() => createSiteHandler(t, { isolate } as never), expected, shown);
+    assert.throws(() => createSiteResponder(t, { isolate } as never), expected, `responder: ${shown}`);
+  }
+});
+
+test('serverId, cache and mime: a value that would reach a header as it is throws when the handler is created (johnhenry/sitefile#366)', async () => {
+  const t = treeOf({ '/index.html': 'home', '/a.css': 'a{}' });
+  const usage = (detail: string | RegExp) => (e: unknown): boolean => {
+    const err = e as { code?: string; detail?: string };
+    assert.equal(err.code, 'E_USAGE');
+    if (typeof detail === 'string') assert.equal(err.detail, detail);
+    else assert.match(err.detail ?? '', detail);
+    return true;
+  };
+  for (const serverId of ['a\nb', 'a\r\nx-evil: 1', 'caf\u00e9', '\u2603', ' padded ', {}]) {
+    assert.throws(() => createSiteHandler(t, { serverId } as never), usage('serverId expects printable ASCII characters (it is sent as the x-sitefile-server header)'), JSON.stringify(serverId));
+  }
+  assert.equal((await get(createSiteHandler(t, { serverId: '0123456789ab' }), at('/'))).headers.get('x-sitefile-server'), '0123456789ab');
+  assert.equal((await get(createSiteHandler(t, { serverId: '' }), at('/'))).headers.get('x-sitefile-server'), null);
+
+  for (const [cache, detail] of [
+    [{ maxAge: 'abc' }, "cache.maxAge expects a whole number of seconds (0 or more), got 'abc'"],
+    [{ maxAge: -1 }, 'cache.maxAge expects a whole number of seconds (0 or more), got -1'],
+    [{ maxAge: 1.5 }, 'cache.maxAge expects a whole number of seconds (0 or more), got 1.5'],
+    [{ maxAge: NaN }, 'cache.maxAge expects a whole number of seconds (0 or more), got NaN'],
+    [{ maxAgeHtml: '60\r\nx-evil: 1' }, "cache.maxAgeHtml expects a whole number of seconds (0 or more), got '60\r\nx-evil: 1'"],
+    [{ maxAgeHtml: Infinity }, 'cache.maxAgeHtml expects a whole number of seconds (0 or more), got Infinity'],
+    ['1h', "cache expects an object ({ maxAge, immutable, maxAgeHtml }), got '1h'"],
+  ] as const) {
+    assert.throws(() => createSiteHandler(t, { cache } as never), usage(detail), detail);
+  }
+  const cached = createSiteHandler(t, { cache: { maxAge: 0, maxAgeHtml: 60, immutable: true } });
+  assert.equal((await get(cached, at('/'))).headers.get('cache-control'), 'public, max-age=60');
+  assert.equal((await get(cached, at('/a.css'))).headers.get('cache-control'), 'public, max-age=0, immutable');
+
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 'text/css\r\nx-evil: 1']]) }), usage("mime expects a content type such as text/plain for 'css', got 'text/css\r\nx-evil: 1'"));
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 'css']]) }), usage("mime expects a content type such as text/plain for 'css', got 'css'"));
+  assert.throws(() => createSiteHandler(t, { mime: new Map([['css', 5]]) } as never), usage("mime expects a content type such as text/plain for 'css', got 5"));
+  assert.throws(() => createSiteHandler(t, { mime: { css: 'text/css' } } as never), usage('mime expects a Map of extension to content type, got an object'));
+  const typed = createSiteHandler(t, { mime: new Map([['css', 'text/x-css; charset=utf-8']]) });
+  assert.equal((await get(typed, at('/a.css'))).headers.get('content-type'), 'text/x-css; charset=utf-8');
+
+  // base and rewriteBase that are not strings are the same usage error, not a TypeError
+  assert.throws(() => createSiteHandler(t, { base: 5 } as never), usage('base expects a path such as /repo/, got 5'));
+  assert.throws(() => createSiteHandler(t, { rewriteBase: {} } as never), usage('rewriteBase expects the production URL such as https://example.com/, got an object'));
+
+  // Options of the wrong shape: each answered 500 to requests (lastModified: a Date, a number, a string), or for
+  // profile was accepted without complaint; all are refused when the handler is created.
+  const fetch = async () => ({ bytes: enc('up') });
+  const fullProfile = { htmlHandling: 'auto', redirectStatus: 301, siteFiles: true, notFound: 'nearest', slashHtml: 'redirect' };
+  const shapes: [Record<string, unknown>, string][] = [
+    [{ lastModified: 'nope' }, "lastModified expects a function that returns Unix seconds (or undefined), got 'nope'"],
+    [{ lastModified: new Date(0) }, 'lastModified expects a function that returns Unix seconds (or undefined), got an object'],
+    [{ lastModified: 12345 }, 'lastModified expects a function that returns Unix seconds (or undefined), got 12345'],
+    [{ allowedHosts: 'example.com' }, "allowedHosts expects a list of host names, got 'example.com'"],
+    [{ allowedHosts: [5] }, 'allowedHosts expects a list of host names, got an array'],
+    [{ spa: true, spaExclude: '/api/*' }, "spaExclude expects a list of path patterns, got '/api/*'"],
+    [{ spa: true, spaExclude: [null] }, 'spaExclude expects a list of path patterns, got an array'],
+    [{ spa: true, spaFallback: 5 }, 'spaFallback expects a path such as /200.html, got 5'],
+    [{ country: 5 }, 'country expects a country code such as us, got 5'],
+    [{ content: 'x' }, "content expects an object with a read function, got 'x'"],
+    [{ content: {} }, 'content expects an object with a read function, got an object'],
+    [{ content: { read: 'x' } }, "content expects an object with a read function, got 'x'"],
+    [{ content: { read: () => undefined, deflated: 'x' } }, "content.deflated expects a function, got 'x'"],
+    [{ proxy: 'x' }, "proxy expects an object with a fetch function, got 'x'"],
+    [{ proxy: {} }, 'proxy.fetch expects a function, got undefined'],
+    [{ proxy: { fetch: 'x' } }, "proxy.fetch expects a function, got 'x'"],
+    [{ proxy: { fetch, routes: {} } }, 'proxy.routes expects a list of { prefix, target }, got an object'],
+    [{ proxy: { fetch, routes: [{ prefix: 5, target: 'https://a.example/' }] } }, 'proxy.routes expects a list of { prefix, target }, got an object'],
+    [{ proxy: { fetch, allow: 'a.example' } }, "proxy.allow expects a list of host names, got 'a.example'"],
+    [{ proxy: { fetch, allow: [5] } }, 'proxy.allow expects a list of host names, got an array'],
+    [{ profile: 'netlify' }, "profile expects a routing profile (an object: hostProfile() or routingFor() make one), got 'netlify'"],
+    [{ profile: { ...fullProfile, htmlHandling: 'drop-trailing-slash' } }, "profile.htmlHandling expects auto, force-slash, drop-slash, none, got 'drop-trailing-slash'"],
+    [{ profile: { ...fullProfile, redirectStatus: 99999 } }, 'profile.redirectStatus expects a redirect status (300 to 399), got 99999'],
+    [{ profile: { ...fullProfile, siteFiles: 'yes' } }, "profile.siteFiles expects true or false, got 'yes'"],
+    [{ profile: { ...fullProfile, notFound: 1 } }, 'profile.notFound expects nearest, root or index, got 1'],
+    [{ profile: { ...fullProfile, slashHtml: undefined } }, 'profile.slashHtml expects redirect or not-found, got undefined'],
+  ];
+  for (const [options, detail] of shapes) {
+    assert.throws(() => createSiteHandler(t, options as never), usage(detail), detail);
+    assert.throws(() => createSiteResponder(t, options as never), usage(detail), `responder: ${detail}`);
+  }
+  // null is "not given" for every option, and for the options themselves
+  const nulls = { spa: null, proxy: null, spaExclude: null, spaFallback: null, serverId: null, lastModified: null, base: null, rewriteBase: null, allowedHosts: null, profile: null, hideBase: null, devNotFound: null, country: null, cors: null, isolate: null, cache: null, noindex: null, compress: null, mime: null, content: null };
+  const withRule = treeOf({ '/index.html': 'home', '/a.css': 'a{}', '/_redirects': '/c /a.css 200 Country=us\n' });
+  for (const h of [createSiteHandler(withRule, nulls as never), createSiteHandler(withRule, null as never), createSiteHandler(withRule, {})]) {
+    assert.deepEqual([(await get(h, at('/'))).status, (await get(h, at('/a.css'))).status, (await get(h, at('/c'))).status, (await get(h, at('/missing'))).status], [200, 200, 404, 404]);
+  }
+  // the right shapes still work: a profile as routingFor makes it, lists of strings, a content reader
+  const shaped = createSiteHandler(withRule, { profile: fullProfile as never, allowedHosts: ['site.test'], spa: true, spaExclude: ['/api/*'], spaFallback: '/index.html', country: 'us', content: { read: () => undefined }, proxy: { fetch, routes: [{ prefix: '/up', target: 'https://a.example/' }], allow: ['a.example'] } });
+  assert.equal(await (await get(shaped, at('/c'), { host: 'site.test' })).text(), 'a{}');
+  assert.equal(await (await get(shaped, at('/up/x'), { host: 'site.test' })).text(), 'up');
+  // what a hook does later is its own: one that throws is a 500 for that request, never a crash
+  const throwing = createSiteHandler(t, { lastModified: () => { throw new Error('clock'); } });
+  assert.equal((await get(throwing, at('/'))).status, 500);
+  assert.equal((await get(throwing, at('/missing'))).status, 404);
+
+  // lastModified is read per request: a value that is not a time is no time, never "Invalid Date"
+  for (const bad of [NaN, Infinity, 'yesterday', 1e300]) {
+    const r = await get(createSiteHandler(t, { lastModified: () => bad as number }), at('/'));
+    assert.deepEqual([r.status, r.headers.get('last-modified')], [200, null], String(bad));
+  }
+  assert.equal((await get(createSiteHandler(t, { lastModified: () => 1_700_000_000 }), at('/'))).headers.get('last-modified'), 'Tue, 14 Nov 2023 22:13:20 GMT');
+});
+
 test('base given as a function: checked once at construction; a later value it cannot normalize answers 500, never the whole site', async () => {
   const t = treeOf({ '/index.html': 'home' });
   let value: string | undefined = 'repo';

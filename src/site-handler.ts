@@ -29,7 +29,7 @@ export type {
 
 /** The options an embedder passes, without anything only an adapter may set (a plain-JavaScript caller cannot smuggle those in). */
 function publicOptions(options: SiteHandlerOptions): SiteHandlerOptions {
-  const { injectReload: _reload, warn: _warn, log: _log, operator: _operator, ...rest } = options as SiteCoreOptions;
+  const { injectReload: _reload, warn: _warn, log: _log, operator: _operator, ...rest } = (options ?? {}) as SiteCoreOptions;
   return rest;
 }
 

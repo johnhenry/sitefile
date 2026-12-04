@@ -90,12 +90,41 @@ async function resolveInside(ctx: Context, label: string, what: string, dir: str
   return abs;
 }
 
-/** The data of an included or extended file; one that cannot be read is `E_NOT_FOUND` naming where it was asked for. */
+/**
+ * Why a file that could not be read could not be: `undefined` when it does not exist (`E_NOT_FOUND`), else the
+ * words a message ends with (`E_UNSUPPORTED_FILE`: it is there, and is not a file that can be read). Found by
+ * looking at the file again, so that both implementations say the same whatever their platform's error text.
+ */
+export async function readFailure(file: string): Promise<string | undefined> {
+  const missing = (e: unknown): boolean => ['ENOENT', 'ENOTDIR'].includes((e as NodeJS.ErrnoException).code ?? '');
+  let st;
+  try {
+    st = await fs.stat(file);
+  } catch (e) {
+    return missing(e) ? undefined : 'permission denied';
+  }
+  if (st.isDirectory()) return 'it is a directory, not a file';
+  try {
+    await (await fs.open(file, 'r')).close();
+  } catch (e) {
+    if (missing(e)) return undefined;
+    if (['EACCES', 'EPERM'].includes((e as NodeJS.ErrnoException).code ?? '')) return 'permission denied';
+  }
+  return 'it exists but could not be read';
+}
+
+/**
+ * The data of an included or extended file; one that cannot be read is an error naming where it was asked for:
+ * `E_NOT_FOUND` when it does not exist, `E_UNSUPPORTED_FILE` with the reason when it does ({@link readFailure}).
+ */
 async function readFile(ctx: Context, label: string, what: string, written: string, abs: string): Promise<unknown> {
   try {
     return await ctx.options.read(abs);
   } catch (e) {
     if (e instanceof SitefileError && e.code === 'E_NOT_FOUND') throw new SitefileError('E_NOT_FOUND', `${label}: ${what} '${written}' cannot be read`, undefined, { cause: e });
+    if (e instanceof SitefileError && e.code === 'E_UNSUPPORTED_FILE') {
+      throw new SitefileError('E_UNSUPPORTED_FILE', `${label}: ${what} '${written}' cannot be read: ${(await readFailure(abs)) ?? 'it exists but could not be read'}`, undefined, { cause: e });
+    }
     throw e;
   }
 }

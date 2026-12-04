@@ -78,7 +78,10 @@ async function open(v: Record<string, unknown>, interpolate = true): Promise<{ f
   if (file.kind === 'servers' && envFiles.length > 0) usage(`--env-file needs a Compose file; '${file.file.label}' is a servers file`);
   // One line for each variable that is not set and has no default, before anything is made of the values.
   if (file.kind === 'compose') for (const unset of file.file.unset) warn(`${file.file.label}: the variable ${unset} is not set: an empty string is used`);
-  return { file, project: await fs.realpath(name) };
+  const project = await fs.realpath(name).catch((e: unknown) => {
+    throw new SitefileError('E_NOT_FOUND', `cannot read ${file.kind === 'compose' ? 'Compose' : 'servers'} file '${name}'`, undefined, { cause: e });
+  });
+  return { file, project };
 }
 
 /**
@@ -288,7 +291,7 @@ const up: Command = {
     const all = await reg.all();
     for (const w of wanted) {
       const other = all.find((s) => s.name === w.name && s.project !== project);
-      if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile rm ${w.name}"`);
+      if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile server rm ${w.name}"`);
     }
     // Once everything resolved, so that a run that starts nothing prints its error alone.
     noteFolderOnly(file);
