@@ -250,8 +250,9 @@ Attachments slot in as follows, and each point is a conformance case when built:
 
 ### Seam with the `(Request) => Response` handler (#339)
 
-Issue #339 is splitting serve into a handler of the shape `(Request) => Response`. Attachments should wrap
-that handler and nothing else:
+Issue #339 split serve into a handler of the shape `(Request) => Response` (`createSiteHandler`, docs/CLI.md,
+"The site handler"; it landed after this note was written). Attachments should wrap that handler and nothing
+else:
 
 ```
 attachments(handler) = (req) => {
@@ -269,7 +270,9 @@ function of the request and the current tree (no hidden I/O), request and respon
 list, and everything listed under "order" as built in (IP rules, `Host`, auth) sits outside the wrapped part
 or is explicitly ordered before it. If #339 leaves auth inside the handler, the wrapping point moves one
 step out and attachments then run before auth; that would break rule 1, so rule 1 is a requirement on #339's
-final shape, to be checked when both land.
+final shape. As it landed, #339 meets it: IP rules, the `Host` check and basic auth are the adapter's
+(`src/server.ts`) and run before the handler, so the order described above is still today's, now split between
+the adapter and `src/site-core.ts`.
 
 ### How an image suggests attachments
 
@@ -301,7 +304,7 @@ Same fields, same names, as a list per server (order is application order):
 ```yaml
 servers:
   docs:
-    site: ./dist
+    source: ./dist
     attach:
       - file: ./attach/gate.wasm
         integrity: sha256:...

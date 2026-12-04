@@ -294,6 +294,7 @@ the lockfile changed. `build` and `inspect` accept `--vendor-dir <dir>` to read 
 ```bash
 sitefile vendor                          # once, online
 sitefile build --frozen-lockfile         # later: no network needed, no --allow-* flags
+```
 
 ## Checking pins: `outdated`
 
@@ -316,6 +317,7 @@ base    BASE  docker.io/library/nginx:1.25-alpine  05b54105b541  lockfile   05b5
 
 Digests are shortened to 12 hex digits (`--json` has them in full); an `error` row is followed by a
 `name: error[CODE]: message` line. The exit code is 0 whatever the statuses are.
+
 ### Build target: `--target <stage>`
 
 Like `docker build --target`, `--target <stage>` builds up to a **named** stage (`FROM … AS name` or
@@ -857,6 +859,8 @@ it), and every blob another entry still uses; it conflicts with `--max-size`.
 | `servers/<id>.json`, `servers/<id>.log` | site server state and logs | stopped servers: `server rm`. Never evicted. |
 | `buckets/<name>/`, `buckets/.meta/<name>.json` | the files of your [buckets](#buckets) and their creation times | **no**. Your data; never evicted automatically, `bucket rm` removes one. |
 | `buckets/.tmp/`, `buckets/.staging/` | bucket writes in progress | only when old (1 hour); a running `bucket` command may own them. |
+| `buckets/.swap/` | the journal and the displaced tree of a `--batch` swap in progress | **no**. The next `bucket` command recovers from it ([Buckets](#buckets), `--batch`). |
+| `referrers/sha256/<hex>` | the [attestations](#attestations) of stored images | removed with their image by `rmi` and `image prune`. |
 | `lock` | held while the store is modified (stale locks are broken) | never by hand while sitefile runs. |
 
 Remote `IMPORT`s (https URLs) are not cached on disk: they are fetched on every build and pinned by `Sitefile.lock`
@@ -1063,8 +1067,11 @@ $SITEFILE_HOME/
   oci-layout            {"imageLayoutVersion":"1.0.0"}
   index.json            image index; tags are entries annotated org.opencontainers.image.ref.name = "name:tag"
   blobs/sha256/<hex>    manifest, config and layer blobs (identical blobs are stored once)
+  referrers/sha256/<hex>  the attestations of an image, when it has any (see Attestations)
   servers/<id>.json     site server state (see below)
   servers/<id>.log      site server log
+  buckets/<name>/       the files of a bucket (see Buckets)
+  cache/                the TRANSFORM result cache and compiled wasm modules (see Transform cache)
   lock                  lock file held while the store is modified
 ```
 
@@ -1531,7 +1538,7 @@ sitefile servers [-a] [--json]                   # also: sitefile server ls
 sitefile server stop [--time secs] <name|id>...
 sitefile server rm [-f] <name|id>...
 sitefile server logs [-f] [-n lines] [--json] <name|id>
-sitefile server restart <name|id>
+sitefile server restart [--time secs] <name|id>
 ```
 
 `servers` lists `NAME SITE URL STATUS ID`, where SITE is the image reference, directory, archive file or `bucket:name[/prefix]` being
@@ -1892,7 +1899,9 @@ const response = await handler(new Request('https://site.test/about'));
 ```
 
 `tree` is a `SiteTree` (`Tree` is one; anything with `get(path)`, `isFile(path)`, `isDirectory(path)` and
-`entries()` works: paths are absolute, NFC and case-sensitive, a file is `{ bytes, digest }`), or a function
+`entries()` works: paths are absolute, NFC and case-sensitive, a file is `{ bytes, digest }`, where `digest` is
+`sha256:<hex>` of the bytes: the `ETag` is made of it, so it has to change with the content and be plain ASCII, or the
+answer is a `500`), or a function
 returning one, read per request (what `serve --watch` does with each good rebuild). The handler
 (`src/site-handler.ts`, over `src/site-core.ts`) and everything it imports are free of `node:` modules (a test fails
 when one appears) and of `Buffer`, so it runs in a browser with no bundler shims.
@@ -1903,8 +1912,8 @@ when one appears) and of `Buffer`, so it runs in a browser with no bundler shims
 `SiteReply`, `CachePreview`, `RoutingProfile` and `HtmlHandling`. Nothing else: the helpers (byte ranges, rewriting,
 gzip members, page texts, host profiles, near misses) and the hooks the Node server needs (`log`, `warn`,
 `injectReload`, the access-log `note`) live in `src/site-core.ts`, which is not a package entry point.
-`createSiteResponder` takes the request target exactly as received (`{ method, target, headers }`, so `/a/../b` is
-still a `400`) and returns `{ response, bytes }`; `createSiteHandler` takes a `Request`, whose URL the platform has
+`createSiteResponder` takes the request target exactly as received (`{ method, target, headers }`, where `headers` is a
+`Headers` object, so `/a/../b` is still a `400`) and returns `{ response, bytes }` (`bytes` is the body length, for a log); `createSiteHandler` takes a `Request`, whose URL the platform has
 already normalized.
 
 **The options** (`SiteHandlerOptions`) are the flags' fields, and a safe default is the absence of each:
@@ -1915,7 +1924,8 @@ already normalized.
 | `base`, `hideBase` | `--base`, `--random-route`. The handler normalizes `base` itself (`repo`, `/repo`, `/repo/` and a URL's path are the same) and **throws** when it cannot: it never serves the whole site at `/` for a prefix it did not understand. A function is read per request and checked once at construction; a later value it cannot normalize answers `500`. |
 | `rewriteBase` | `--rewrite-base`: normalized like the flag, and **throws** for anything but an http(s) URL with a host. |
 | `allowedHosts` | Host names the `Host` header may carry (`localhost`, `*.localhost` and IP addresses always; others by name, `.example.com` for the name and its subdomains, `*` for all). **Unset, the `Host` header is not read at all**: the origin that `rewriteBase` writes into HTML, CSS and XML is the request URL's (scheme included). Set, the header is checked (any other host gets the `403` page the CLI gives) and is then the host written; the scheme is still the URL's. |
-| `profile`, `country`, `cors`, `isolate`, `cache`, `compress`, `mime`, `noindex`, `devNotFound`, `serverId`, `lastModified` | `--host-profile` and `--html-handling` (a `RoutingProfile`), `--country`, `--cors`, `--isolate`, `--max-age` and friends, `--compress`, `--mime`, `X-Robots-Tag`, near-miss 404 pages, `x-sitefile-server`, `Last-Modified` |
+| `profile`, `country`, `cors`, `cache`, `compress`, `mime`, `noindex`, `devNotFound`, `serverId`, `lastModified` | `--host-profile` and `--html-handling` (a `RoutingProfile`), `--country`, `--cors`, `--max-age` and friends, `--compress`, `--mime`, `X-Robots-Tag`, near-miss 404 pages, `x-sitefile-server`, `Last-Modified` |
+| `isolate` | `--isolate`, but **not a boolean**: the value is the `Cross-Origin-Embedder-Policy` to send, `'require-corp'` (what `--isolate` alone means) or `'credentialless'` (`--coep credentialless`). The type allows nothing else and the value is not checked at run time: from plain JavaScript, `isolate: true` is written into the header as it is and the answer is a `500` (johnhenry/sitefile#366). |
 | `content` | file bytes read on demand, for a zip served in place |
 | `proxy` | proxy rules, below. Without it every proxy rule is a `502`. |
 
@@ -2022,7 +2032,7 @@ Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to ch
 
 ```
 sitefile up   [-f file] [--env-file path] [--allow-outside] [--profile name] [--strict] [--export compose] [--time secs] [name…]
-sitefile down [-f file] [--time secs] [name…]
+sitefile down [-f file] [--env-file path] [--time secs] [name…]
 sitefile ps   [-f file] [--env-file path] [--allow-outside] [--json] [name…]
 ```
 
@@ -2117,11 +2127,17 @@ Started notes (b07e…) serving /work/notes at http://127.0.0.1:52145/
 Left for a container engine: db (image postgres:16)
 ```
 
+To try it: `docs:1` has to be in the local store first (`sitefile build ./docs -t docs:1`, with a recipe in
+`./docs`; without the image, `docs` has no label and is left for a container engine like `db`), `./app` holds a
+recipe and `./notes` is a folder of files. `sitefile ps -f compose.yaml` shows what
+`up` would do without starting anything, and `sitefile down -f compose.yaml` stops the three servers.
+`docker compose -f compose.yaml config` accepts the same file.
+
 | Compose | Meaning here |
 | --- | --- |
 | `services.<name>` | the server's name (as `serve -d --name`; the same rules as in a servers file) |
 | `image` | the image to serve, from the local store. `up` does not pull: `sitefile pull` it first |
-| `build` | a context with a recipe, as a path or `{ context, dockerfile, target, args }` (`dockerfile` is the recipe file, relative to the context; `args` are build args, a mapping or a list of `NAME=value`, a bare `NAME` or a null value taken from the environment). The server is the one `serve -d --watch <context>` starts: built in memory, rebuilt when the context changes, with live reload. Nothing is stored or tagged |
+| `build` | a context with a recipe, as a path or `{ context, dockerfile, target, args }` (`dockerfile` is the recipe file, relative to the context; `args` are build args, a mapping or a list of `NAME=value`, a bare `NAME` or a null value taken from the environment). The server is the one `serve -d --watch <context>` starts: built in memory, rebuilt when the context changes, with live reload. Nothing is stored or tagged, and an `image` written beside `build` is not used as a tag |
 | `ports` | one entry, `[host:][published:]target` or `{ published, host_ip }`. The server listens on `published` on `host`, by default `127.0.0.1` (Compose's default is every interface; write `0.0.0.0:8081:80` for that). A target alone (`"80"`, `80`) or an empty published port means a free port. The target port means nothing for a site. Ranges, `/udp` and more than one entry are `E_DATA` |
 | `volumes` | one bind mount of a folder (or archive file), `./folder:/path[:ro]` or `{ type: bind, source: ./folder, target }`: the folder is what is served, relative to the Compose file, and the path inside the container means nothing. Named and anonymous volumes and more than one entry are `E_DATA` on a site |
 | `labels` | a mapping or a list of `name=value`. `dev.sitefile.site`, and the serve options below; other labels are not read (a host application can read them from the same file); another name under `dev.sitefile.` is `E_DATA` |
@@ -2170,16 +2186,22 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   site at all prints only that line. Such a service is read no further than its name, labels, profiles and
   dependencies, so its ports and volumes can be anything. `up --strict` makes it an error before anything
   starts: `error[E_DATA]: compose.yaml: --strict: not a site: db (image postgres:16)`. `ps` lists these
-  services too, with the status `left for a container engine`.
+  services too, with the status `left for a container engine`. `--strict` covers only this: keys that are
+  not read (next point) stay a warning under it.
 - **Keys that are not read are reported once, by name**, on standard error by `up` and `ps`:
   `warning: compose.yaml: ignored (no meaning for a site): restart, environment, build.cache_from`. That covers
   the keys of site services and unknown top-level keys. `name`, `version`, the top-level `volumes`,
-  `networks`, `configs` and `secrets`, and `x-` extension fields are not reported.
+  `networks`, `configs` and `secrets`, and `x-` extension fields are not reported, and neither is any key of
+  a service that is not a site. The warnings go to standard error; the `Left for a container engine` line goes
+  to standard output.
 - Errors are `E_DATA` naming the file and the service, and nothing starts. Idempotence, `down`, `ps` and the
-  project are as for a servers file; a changed label, port or build argument replaces the server. `down`
-  removes every server the file started, whatever its profile.
+  project are as for a servers file; a changed label, port or build argument replaces the server. Profiles
+  select for `up` only: `ps` lists every service and `down` removes every server the file started, whatever
+  its profile. Labels are not copied into the server record or `ps --json`: a host application reads them
+  from the Compose file.
 - `sitefile up --export compose [-f sitefile.servers.yaml]` prints the servers file as a Compose file and
-  starts nothing. A path becomes a folder service as above: `image: "nginx:alpine"` and the folder under
+  starts nothing. It takes a servers file only: a file that is already a Compose file is a usage error
+  (`--export compose: 'compose.yaml' is already a Compose file`). A path becomes a folder service as above: `image: "nginx:alpine"` and the folder under
   `volumes`, mounted read-only at `/usr/share/nginx/html`; anything else becomes an `image`. `publish` becomes
   one `ports` entry (for a folder its target is 80, the stock image's port; a free port is written `host::80`);
   every service carries `dev.sitefile.site: "true"`, and `spa` its label. Paths stay relative, so save the output
@@ -2214,7 +2236,9 @@ services:
   folder it is in; its values are interpolated with the environment, then the including file's variables, then
   its own env file (`.env` in its project directory unless `env_file` names others). Its services come before
   the including file's, in include order, and `depends_on` may name services across files. A service name
-  defined twice is `E_DATA`. Several files in one `path` (an override in Compose) are not supported.
+  defined twice is `E_DATA`. Several files in one `path` (an override in Compose) are not supported, and
+  neither are remote includes (Git or OCI references): `include` takes local paths. A key in an entry other
+  than `path`, `project_directory` and `env_file` is `E_DATA`, so a typo is not silent.
 - **`extends`** is a service name of the same file, or `{ service, file }`. The service gets the keys of the
   one it extends, then its own: mappings merge key by key (`labels`, `build` and its `args`; a `labels` list of
   `name=value` counts as a mapping), sequences append (`ports`, `profiles`, `depends_on` lists, …; an entry
@@ -2222,7 +2246,11 @@ services:
   same container path), and anything else is replaced. A base may extend another service. The relative paths
   of a base from a file in another folder (`build`, `volumes`) are made absolute, so they keep meaning what
   they meant there. Remember that a site has one `ports` entry and one folder: a service that extends a base
-  with `ports` and writes its own gets two, which is `E_DATA` (give the base none, or the same one).
+  with `ports` and writes its own gets two, which is `E_DATA` (give the base none, or the same one). A
+  `depends_on` list and a `depends_on` mapping do not merge: the extending service's value replaces the
+  base's. `extends` reaches the services the named file defines itself (or those of the same file), not the
+  ones that file gets through its own `include`. A key in `extends` other than `service` and `file` is
+  `E_DATA`.
 - **Paths stay inside the project directory**, the folder of the Compose file given to the command: an included
   file, its `project_directory` and `env_file`, and an `extends.file`, also after symbolic links are followed.
   Anything else is refused before it is read:
@@ -2284,7 +2312,9 @@ it, before anything is made of them (keys are not, and neither is a servers file
   Errors name the value by its path (`services.docs.ports[0]`).
 - **Where variables come from**: the environment first, then `.env` in the Compose file's directory.
   `--env-file <path>` (repeatable; a later file wins; relative to the current directory) names other files, and
-  `.env` is then not read. A named file that cannot be read is `E_NOT_FOUND`.
+  `.env` is then not read. A named file that cannot be read is `E_NOT_FOUND` (with the Rust binary; Node
+  stops the TypeScript CLI first, see [RUST.md](RUST.md#known-differences)). With a servers file, `--env-file`
+  is a usage error, as `--profile` is: `--env-file needs a Compose file; 'sitefile.servers.yaml' is a servers file`.
 - **An env file** holds `NAME=value` lines, blank lines and `#` comments, with an optional `export ` before the
   name. A value is unquoted (trimmed; ` #` begins a comment), `'single-quoted'` (taken as written) or
   `"double-quoted"` (escapes `\n`, `\r`, `\t`, `\"`, `\\`, `\$`). Unquoted and double-quoted values are

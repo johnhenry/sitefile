@@ -582,7 +582,10 @@ line and column.
   strings). Anchors and aliases (`&name`, `*name`: an alias is a copy of the
   anchored value and must come after it) and merge keys (`<<: *name` or
   `<<: [*a, *b]`: the keys of those mappings, unless the mapping writes them
-  itself; shallow) are read, here and in frontmatter. What the aliases of one
+  itself; shallow) are read, here and in frontmatter. An anchor named twice
+  is the later value from there on; two `<<` keys in one mapping are a
+  duplicate key (write `<<: [*a, *b]`); a quoted `"<<"` is an ordinary key.
+  What the aliases of one
   file stand for is limited to 100,000 nodes and 64 levels (`E_DATA`). Not
   supported: tags (`!!str`), an anchor or alias on a key, multiple documents,
   complex keys. An empty document is `null`.
@@ -1871,7 +1874,7 @@ checked:
   bomb is stopped at the limit, never fully inflated; zip entries are never
   inflated beyond their declared size. The download cap still applies first.
 
-### Host files: EXPORT … FOR <host>
+### Host files: EXPORT … FOR `<host>`
 
 `EXPORT <path> … FOR netlify|cloudflare|vercel|firebase|azure|github-pages|s3` (the last clause; the host
 name is case-insensitive, any other word is `E_SYNTAX`) writes the REDIRECT and HEADER rules,

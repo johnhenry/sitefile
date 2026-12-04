@@ -145,7 +145,9 @@ to find in the other:
 | `language::{ast, scanner, parser, validate}`, `planner`, `build_args` | `language/*`, `planner.ts`, `build-args.ts` |
 | `render`, `markdown`, `frontmatter`, `yaml`, `csv`, `documents` | same names |
 | `resources::*` | `resources/*` |
-| `export::{exporter, archive_writers, wbn, oci, attest, formats}`, `store`, `refs`, `server`, `servers` | `exporter.ts`, `archive-writers.ts`, `wbn.ts`, `oci.ts`, `attest.ts`, `export-formats.ts`, `store.ts`, `ref.ts`, `server.ts`, `servers.ts` |
+| `export::{exporter, archive_writers, wbn, oci, attest, formats}`, `store`, `refs`, `server`, `servers` | `exporter.ts`, `archive-writers.ts`, `wbn.ts`, `oci.ts`, `attest.ts`, `export-formats.ts`, `store.ts`, `ref.ts`, `server.ts` (the listener) with `site-core.ts` and `site-handler.ts` (the site handler; in Rust both are in `server`), `servers.ts` |
+| `bucket` (buckets, and following one while it is served) | `bucket.ts`, `bucket-follow.ts` |
+| `servers_file`, `compose_file`, `compose_env`, `compose_include` (`up`, `down`, `ps`: the servers file and the Compose reader) | `servers-file.ts`, `compose-file.ts`, `compose-env.ts`, `compose-include.ts` |
 | `site` (SITEMAP, FEED, `_redirects`/`_headers` writers); the rules section of `server` | `site.ts`; `serve-rules.ts` |
 | `links` (the HTML/CSS reference scanner), `fingerprint` (FINGERPRINT), `checklinks` (CHECKLINKS) | `links.ts`, `fingerprint.ts`, `checklinks.ts` |
 | `plugins::{host, wasm, exec, cache}`, `registry`, `registry_cache`, `base_image` | `plugins/*`, `registry*.ts` (`registry-cache.ts`), `base-image.ts` |
@@ -343,13 +345,20 @@ paths").
   restores it, answers requests from the bucket and from a prefix of it with the site handler alone
   (`serve bucket:… --respond-stdin`, headers sorted), and requires that `build` of a recipe that copies the same files
   and `bucket snapshot` print the same image ID (`expect`).
+  Compose cases (`compose-*`, `err-compose-*`, `servers-anchors`; docs/CLI.md, "A Compose file") are step cases too:
+  `up`, `ps` and `down` on the same files with both CLIs. With `"stderr": true` a step also compares the `warning:`
+  and `note:` lines, not only the `error` line. The standard output of an `up` that starts servers holds random IDs
+  and ports and is not compared there; `test/compose.test.ts` asserts it for TypeScript.
     Compressed outputs (zip, tar.gz, OCI archives, gzip and uncompressed
   layers) are compared byte for byte, and OCI images by manifest digest
   (and, with `--provenance` / `--sbom`, by the digest of every attestation).
   Every case currently passes (`npm run conformance` prints the counts); the network cases need `openssl`.
 - **Differential fixtures** generated from the TypeScript code and checked by
   the Rust unit tests without Node: Markdown (1721 cases), YAML, frontmatter,
-  CSV and templates (10 500), plugin cache keys, and byte-exact wbn, tar,
+  CSV and templates (10 500), YAML documents with anchors, aliases and merge keys (3 000,
+  `rust/tests/fixtures/data/yaml-anchors.json`), the Compose reader (`rust/tests/fixtures/compose/cases.json`:
+  refused files and services) and Compose interpolation and env files (`rust/tests/fixtures/compose/env.json`),
+  plugin cache keys, and byte-exact wbn, tar,
   zip and OCI config/index fixtures, and 30 deflate/gzip streams
   (`rust/tests/fixtures/deflate`). The fixture generators are next to
   them (`rust/tests/fixtures/*/generate.mjs`).
@@ -467,11 +476,13 @@ protocol v2, not by running the `git` program:
 
 ## Known differences
 
-- **`--env-file` naming a file that does not exist** (`up`, `ps`). Node itself looks at an `--env-file` option
+- **`--env-file` naming a file that does not exist** (`up`, `ps`, `down`). Node itself looks at an `--env-file` option
   anywhere on its command line, also after the script, and stops before sitefile runs when the file is
-  missing: the TypeScript CLI prints `node: <path>: not found` and exits 9. The Rust binary reports
-  `error[E_NOT_FOUND]: cannot read env file '<path>'` and exits 1 (the library function of the TypeScript
-  side, `composeEnvironment`, gives the same error). A file that exists is read by sitefile's own reader in
+  missing: the TypeScript CLI prints `node: <path>: not found` and exits 9, whatever the command. The Rust binary
+  reports `error[E_NOT_FOUND]: cannot read env file '<path>'` and exits 1 for `up` and `ps` (the library function
+  of the TypeScript side, `composeEnvironment`, gives the same error); `down` accepts the option without reading
+  it, so the Rust binary stops the servers and exits 0; and with a servers file the Rust binary gives the usage
+  error (`--env-file needs a Compose file`, exit 2). A file that exists is read by sitefile's own reader in
   both, with the same result; Node 26 does not load it into the environment when it comes after the script.
 - **The default Node for JavaScript plugins.** Without `--node` or
   `SITEFILE_NODE`, the TypeScript CLI runs plugins on the Node that runs

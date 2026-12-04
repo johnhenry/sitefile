@@ -32,9 +32,13 @@ This writes `examples/hello/dist/index.html` (with the title substituted) and
 - [Status](#status)
 - [CLI](#cli)
 - [Variants: `sitefile bake`](#variants-sitefile-bake)
+- [Recipe file name](#recipe-file-name)
 - [Watch mode](#watch-mode)
 - [Profiling a build](#profiling-a-build)
 - [Images and servers](#images-and-servers)
+- [Several servers and Compose files](#several-servers-and-compose-files)
+- [Serving without a socket: the site handler](#serving-without-a-socket-the-site-handler)
+- [With Docker](#with-docker)
 - [Export formats](#export-formats)
 - [Rust implementation](#rust-implementation)
 - [Editor support](#editor-support)
@@ -61,8 +65,9 @@ editors. Each [GitHub Release](https://github.com/johnhenry/sitefile/releases)
 after v0.0.5 carries `sitefile-<version>-<target>.tar.gz` for
 `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`
 and `aarch64-unknown-linux-gnu` (each holds `sitefile`, `LICENSE` and
-`README.md`), the VS Code extension `sitefile-vscode-<version>.vsix`, and
-`SHA256SUMS`. Download, verify, and put the binary on `PATH`:
+`README.md`), recent ones also `sitefile-<version>-x86_64-pc-windows-msvc.zip`
+(with `sitefile.exe`), the VS Code extension
+`sitefile-vscode-<extension version>.vsix`, and `SHA256SUMS`. Download, verify, and put the binary on `PATH`:
 
 ```bash
 v=0.0.6 t=aarch64-apple-darwin     # the release you want; a target from the list above
@@ -77,8 +82,8 @@ Or with the GitHub CLI: `gh release download v$v -R johnhenry/sitefile -p
 '*aarch64-apple-darwin*' -p SHA256SUMS`. The macOS binaries are not signed or
 notarized: if Gatekeeper blocks a downloaded one, run
 `xattr -d com.apple.quarantine sitefile`. The Linux binaries link glibc
-(built on Ubuntu 22.04, glibc 2.35). There is no Windows build yet: the Rust
-port uses Unix file APIs.
+(built on Ubuntu 22.04, glibc 2.35). On Windows some things differ (detached
+servers are not supported, for one): see [docs/RUST.md](docs/RUST.md#windows).
 
 ### From source
 
@@ -94,14 +99,27 @@ the vendored Brotli encoder are C).
 name, and `0.0.0` is its first version.
 
 The library API is the same engine the CLI uses (`import { … } from
-"@johnhenry/sitefile"`); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+"@johnhenry/sitefile"`). `src/index.ts` is all of it: the language
+(`parseSitefile`, `validate`, `parseProgram`, `plan`), the build (`build`,
+`buildToDirectory`, `planBuild`, `loadProgram`, `exportDirectory`, `Tree`,
+`makeFile`, `BuildMemo`, `Profiler`, `extractArchive`), the recipe name list
+(`setRecipeNames`, `recipeNames`, `resolveRecipe`, `DEFAULT_RECIPE_NAMES`),
+network settings (`networkFromEnv`, `mergeNetwork`, `networkProblem`,
+`hostMatches`, `DEFAULT_FETCH_POLICY`, `DEFAULT_ARCHIVE_LIMITS`), errors
+(`SitefileError`, `isSitefileError`, `formatSpan`, `errorJson`, the `needs…`
+helpers) and the [site handler](#serving-without-a-socket-the-site-handler)
+(`createSiteHandler`, `createSiteResponder`), with their types. The types in
+the package are the reference for signatures; the invariants behind them are in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Status
 
 Milestones **M0** (local vertical slice), **M1** (remote inputs) and **M2**
 (trees and stages: multi-stage builds, `COPY --from`, archive imports,
-`.sitefileignore`; see `examples/multistage`) are implemented and tested; see [docs/TASKS.md](docs/TASKS.md). Requires Node.js 22+,
-no runtime dependencies.
+`.sitefileignore`; see `examples/multistage`) are implemented and tested, and so is most of what the later
+milestones planned (data imports, plugins, the image store, registries, a BuildKit frontend): see
+[docs/MILESTONES.md](docs/MILESTONES.md) for where each stands and [CHANGELOG.md](CHANGELOG.md) for each release.
+Requires Node.js 26 or later, no runtime dependencies.
 
 | Instruction | Supported |
 | --- | --- |
@@ -203,7 +221,8 @@ build used, `--cache-from <ref>` reuses them (see [docs/CLI.md](docs/CLI.md#regi
 ## CLI
 
 ```
-sitefile build [context] [-o dist] [--format directory|zip|tar|tgz|wbn] [--base-url URL] [--compression gzip|none]
+sitefile build [context] [-o dist] [--format directory|zip|tar|tgz|wbn|oci|car|html|mhtml|warc|swbn|wacz|epub]
+               [--base-url URL] [--compression gzip|none]
                [--build-arg K=V | --build-arg K] [--build-arg-file vars.json|.yaml|.env] [--force]
                [--frozen-lockfile | --update-lock] [--strict-pins] [--allow-http] [--allow-private-network]
                [--allow-hardlinks] [--allow-exec name[=/abs/path]]... [--allow-plugin name]... [--allow-plugins]
@@ -220,6 +239,7 @@ sitefile bake [targets...] [-f sitefile.bake.yaml] [--print [--json]] [-j n]   #
 
 # images and servers (see below and docs/CLI.md)
 sitefile build [context] -t name[:tag]        # also store the build as an image
+sitefile build [context] -t name[:tag] --platform linux/amd64,linux/arm64   # one image index for both platforms
 sitefile images | image inspect|diff|prune | tag | rmi | save
 sitefile cache info | cache prune [--older-than days]   # TRANSFORM result cache
 sitefile cache du                                       # cache sizes; SITEFILE_CACHE_MAX bounds them (default 1G)
@@ -227,8 +247,9 @@ sitefile serve [-d] [--name n] [-p [host:]port] [--spa] <image|./dir|site.zip|bu
 sitefile bucket create|ls|rm <name> | put|get|rm <name>/<path> | snapshot <name> -t <tag> | restore <tag> <name>   # mutable named file trees
 sitefile serve --watch [-p [host:]port] [--spa] [context]   # build in memory, serve, live reload
 sitefile servers [-a] | server stop|rm [-f]|restart|logs [-f] <name>
-sitefile up | down | ps [-f sitefile.servers.yaml]   # several servers from one file, like docker compose
-sitefile up -f compose.yaml [service…]              # or from a Compose file (anchors, ${VAR}, .env): sites come up, the rest is left for a container engine
+sitefile up | down | ps [-f sitefile.servers.yaml] [name…]   # several servers from one file, like docker compose
+sitefile up -f compose.yaml [--profile name] [--strict] [--env-file path] [service…]   # or from a Compose file: sites come up, the rest is left for a container engine
+sitefile up --export compose                        # print a servers file as a Compose file
 ```
 
 `--target <stage>` (like `docker build --target`) stops after a named stage and exports that stage's whole
@@ -318,9 +339,100 @@ correct MIME types and no directory listings; it serves `/404.html` for missing 
 `/about.html`, and honours the site's `_redirects` and `_headers` (exact paths and `/*` splats). `EXPORT / AS oci` (or `build -o site.oci.tar`) writes the
 same OCI image without the store; on its own it contains files only, but `EXPORT / AS oci BASE nginx:alpine
 AT /usr/share/nginx/html` (or `--base`) builds a runnable image on top of a pulled base, and `sitefile push` / `pull`
-move images to and from any OCI registry. `--provenance` and `--sbom` attach a SLSA provenance statement and a
+move images to and from any OCI registry. An image is labelled `linux/amd64` unless `--platform` says otherwise;
+`--platform linux/amd64,linux/arm64` writes one image index over a manifest per platform, with the site layer
+shared, so one tag runs natively on both ([docs/CLI.md](docs/CLI.md#multi-platform-images)). `--provenance` and `--sbom` attach a SLSA provenance statement and a
 CycloneDX file list to the image as OCI 1.1 referrers (deterministic, pushed with it; the image ID does not change). See
 [docs/CLI.md](docs/CLI.md).
+
+## Several servers and Compose files
+
+`sitefile up` starts several detached servers from one file, `sitefile ps` lists them and `sitefile down` stops
+them. The file is a servers file (`sitefile.servers.yaml`):
+
+```yaml
+servers:
+  docs:
+    source: ./docs/dist       # a directory, an archive file, an image, or bucket:<name>
+    publish: 8081             # [host:]port (default: 127.0.0.1 and a free port)
+  app:
+    source: app:1             # an image from the local store
+    spa: true
+```
+
+or a **Compose file**. sitefile reads the part of Compose that means something for a site (`image`, `build`,
+`ports`, `volumes`, `labels`, `profiles`, `depends_on`, with anchors, `${VAR}` interpolation, `.env`, `include`
+and `extends`), serves the services that are sites, and names the ones it leaves, so one file can describe a
+project that has both sites and containers:
+
+```yaml
+# compose.yaml
+services:
+  docs:
+    image: nginx:alpine                   # what docker compose runs; sitefile serves the folder itself
+    volumes: ["./docs:/usr/share/nginx/html:ro"]
+    ports: ["8081:80"]
+    labels:
+      dev.sitefile.site: "true"           # this service is a site
+  db:
+    image: postgres:16                    # not a site
+```
+
+```
+$ sitefile up -f compose.yaml
+Started docs (3f2a…) serving /work/docs at http://127.0.0.1:8081/
+Left for a container engine: db (image postgres:16)
+$ sitefile down -f compose.yaml
+```
+
+A service is a site when its `dev.sitefile.site` label says so, or when its image is a site image of the local
+store, its `build` context holds a recipe, or it has only a folder under `volumes`. `up --strict` makes a
+service that is not a site an error, `up --profile <name>` selects Compose profiles, and
+`up --export compose` prints a servers file as a Compose file. When both files are in a directory, the servers
+file is the one read without `-f`. See [docs/CLI.md](docs/CLI.md#several-servers-up-down-ps).
+
+## Serving without a socket: the site handler
+
+What `serve` answers for a request (clean URLs, `/404.html`, `_redirects`, `_headers`, ETags, ranges, `--spa`)
+is also a function, for places where there is no port to listen on: a service worker, Deno, Bun or an edge
+runtime, another HTTP server, or a test.
+
+```ts
+import { createSiteHandler } from '@johnhenry/sitefile/site-handler';   // no node: module in its graph
+
+const bytes = new TextEncoder().encode('<h1>Hi</h1>');
+const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+const digest = 'sha256:' + [...hash].map((b) => b.toString(16).padStart(2, '0')).join('');   // the ETag is made of it
+const files = new Map([['/index.html', { bytes, digest }]]);
+const tree = {                                                           // a SiteTree: any object with these four
+  get: (path) => files.get(path),
+  isFile: (path) => files.has(path),
+  isDirectory: (path) => path === '/',
+  entries: () => files.entries(),
+};
+const handler = createSiteHandler(tree, { spa: true });                  // (request: Request) => Promise<Response>
+const response = await handler(new Request('https://site.test/'));
+```
+
+The handler has no listener, no authentication and no access log: `sitefile serve` adds those around it. The Rust
+crate has the same function as `sitefile::server::handle_site_request`. Options, the proxy policy and what stays
+outside are in [docs/CLI.md](docs/CLI.md#the-site-handler).
+
+## With Docker
+
+sitefile builds OCI images, so it fits next to Docker rather than replacing it: `EXPORT / AS oci BASE
+nginx:alpine` gives an image Docker runs, a files-only image is a `COPY --from=` stage for a Dockerfile, and both
+tools share registries and credentials. Since 0.0.10 there is also a BuildKit frontend, so a machine with Docker
+and no sitefile builds a recipe whose first line is `# syntax=ghcr.io/johnhenry/sitefile-frontend:<version>`:
+
+```bash
+docker build -f Stockerfile -t mysite .
+```
+
+The image BuildKit writes holds the same files as the CLI's but not the same layer bytes or image ID; the
+frontend's export mode gives the CLI's bytes. Pulling the frontend without a login needs its `ghcr.io` package to
+be public; until it is, build the frontend image from a checkout. See
+[docs/DOCKER.md](docs/DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend).
 
 ## Export formats
 
@@ -385,7 +497,10 @@ stopgap in VS Code.
 - [docs/PLUGINS.md](docs/PLUGINS.md) — writing renderer plugins, and the sandbox
 - [docs/DOCKER.md](docs/DOCKER.md) — sitefile next to Docker: site images Docker runs, Dockerfile stages, shared registries, and `docker build` of a recipe with only Docker installed (the BuildKit frontend)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — invariants and module layout
-- [docs/design/attachments.md](docs/design/attachments.md) — design note: serve-time attachments or the gateway pattern (#341)
+- [docs/design/attachments.md](docs/design/attachments.md) — design note: serve-time attachments or the gateway pattern (#341); a decision, not a feature that exists
+- [frontend/README.md](frontend/README.md) — the BuildKit frontend's source
+- [examples/README.md](examples/README.md) — what each example shows
+- [CHANGELOG.md](CHANGELOG.md) — every release
 - [docs/MILESTONES.md](docs/MILESTONES.md), [docs/TASKS.md](docs/TASKS.md)
 - [AGENTS.md](AGENTS.md) — the verification loop and rules for anyone (human or agent) changing this repo
 
@@ -538,8 +653,10 @@ tools are code, and run only when you name them on the command line.
   you whether the first version you locked was the one you meant. Use
   `INTEGRITY`, `@sha256:` and `--strict-pins` for builds that must be
   reproducible.
-- **Web Bundles are unsigned.** `EXPORT … AS wbn` writes an unsigned b2 bundle;
-  signing (for example for an Isolated Web App) happens outside sitefile.
+- **Web Bundles are unsigned unless you sign them.** `EXPORT … AS wbn` writes an
+  unsigned b2 bundle. `EXPORT … AS swbn KEY <secret-id>` writes a Signed Web
+  Bundle (for an Isolated Web App) with the Ed25519 key you pass as a
+  `--secret`; keeping that key is yours.
 - **Which hosts an open build contacts.** The default network mode is `open`:
   a Sitefile you did not write may make the build contact any public HTTPS
   host its author chose (telling it your IP address and when you build),
@@ -574,7 +691,10 @@ a `.wbn` Web Bundle.
 Checked on 2026-11-07 against the npm releases (`@johnhenry/sitefile` 0.0.0,
 `@johnhenry/fileable` 0.1.1, `@johnhenry/packfile` 0.2.0) and each
 repository's `main`. "Fixed on main, in the next release" means merged but
-not published: the npm versions still behave as the rest of that row says.
+not published at that date: the npm versions named still behave as the rest of
+that row says. The sitefile fixes marked that way have since been released
+(#143 and #144 in 0.0.1, #141 in 0.0.4); the fileable and packfile rows have
+not been checked again since.
 
 | From | To | How | Status |
 | --- | --- | --- | --- |

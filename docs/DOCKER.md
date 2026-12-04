@@ -92,7 +92,9 @@ linux/arm64`, or Docker warns about the mismatch. To cover both with one tag, pa
 
 A common split: the app is a Docker image, and the static assets are a Sitefile image. You serve them through an nginx
 sidecar, or export them as a folder (`EXPORT / AS directory`) and upload that to a CDN. Docker Compose can run both
-side by side in development.
+side by side in development, and one Compose file can describe both: `sitefile up -f compose.yaml` serves the
+services that are sites and names the ones it leaves for a container engine, while `docker compose` runs the same
+file ([CLI.md](CLI.md#a-compose-file)).
 
 ## 6. docker build, with only Docker installed (the BuildKit frontend)
 
@@ -102,7 +104,12 @@ build, so a machine that has Docker and nothing else builds a Sitefile.
 
 `<frontend image>` below is `ghcr.io/johnhenry/sitefile-frontend:<version>` (or `:latest`), published for
 `linux/amd64` and `linux/arm64` with each release, or an image you build yourself
-([How the image is built](#how-the-image-is-built)).
+([How the image is built](#how-the-image-is-built)). The first published version is 0.0.10: earlier releases
+have no frontend image. `<version>` is a sitefile version, and a published version tag is never replaced;
+`:latest` moves with each release, so name a version in a `# syntax=` line you want to stay the same. Pulling
+needs no login only while the package is public: `ghcr.io` creates a package as private at its first push, and
+its visibility is set by hand in the package's settings. If `docker build` cannot pull the frontend (typically
+`denied` or `unauthorized` from `ghcr.io`), the package is not public yet; build the image yourself, as below.
 
 ```
 # syntax=<frontend image>
@@ -115,6 +122,9 @@ EXPORT / AS oci
 docker build -f Stockerfile -t mysite .
 docker buildx build -f Stockerfile -t ghcr.io/me/site:1.4 --platform linux/amd64,linux/arm64 --push .
 ```
+
+`COPY . /` copies the whole context, the recipe file included (the image then holds `/srv/www/Stockerfile`):
+fine for a first try, but a real site copies its own folder (`COPY ./public/ /`).
 
 A recipe needs no `# syntax=` line when the build names the frontend:
 `docker build --build-arg BUILDKIT_SYNTAX=<frontend image> -f Sitefile -t mysite .` builds any recipe unchanged
@@ -168,7 +178,10 @@ format, or the one `SITEFILE_FRONTEND_FORMAT` names (the CLI's `--format`). A di
 directory itself; every other format is one file, `site.<extension>` (`site.zip`, `site.tar`, `site.tar.gz`,
 `site.wbn`, `site.swbn`, `site.oci.tar`, `site.car`, `site.html`, `site.mhtml`, `site.warc`, `site.wacz`,
 `site.epub`). In an export, `--platform` and `--label` are the CLI's flags of the same name, and a `BASE` is pulled
-by sitefile, which then needs the network (below).
+by sitefile, which then needs the network (below). Without `SITEFILE_FRONTEND_NAME` the image title of an export
+is `site`, so the archive is the CLI's byte for byte only when the name is given. The tests run the `directory`,
+`oci` and `swbn` exports; the other formats take the same path with another file name and have not been run
+through the frontend.
 
 ### Build arguments
 
@@ -218,12 +231,15 @@ step. A secret the recipe needs and the build lacks is sitefile's own error (`E_
 
 `frontend/Dockerfile` builds it from a checkout, with nothing on the host but Docker: one stage compiles the Rust
 binary (cross-compiled for the other architecture, never emulated), one compiles `frontend/main.go` (the gateway
-client BuildKit talks to, about 650 lines of Go), and the result is those two programs on `node:26-bookworm-slim`.
+client BuildKit talks to, about 650 lines of Go) and runs its unit tests, and the result is those two programs on
+`node:26-bookworm-slim` (Node is there so that JavaScript plugins can run when a build allows them). The base
+images are named by tag (`rust:1-bookworm`, `golang:1.26-bookworm`, `node:26-bookworm-slim`), not pinned by digest.
 
 ```bash
 docker buildx build -f frontend/Dockerfile --platform linux/amd64,linux/arm64 -t <registry>/sitefile-frontend:<version> --push .
 ```
 
-`.github/workflows/release-frontend.yml` runs that command for each release, after the npm publish, and then
-builds `examples/hello` through the image it pushed. `test/frontend.test.ts` does it for one platform against a throwaway local registry and builder, and runs
+`.github/workflows/release-frontend.yml` runs that command for each release, after the npm publish (it pushes
+`:<version>` and `:latest`, and skips a version the registry already has), and then builds `examples/hello`
+through the image it pushed. `test/frontend.test.ts` does it for one platform against a throwaway local registry and builder, and runs
 `docker build` through the result; it runs with `npm test` when Docker with buildx is there.

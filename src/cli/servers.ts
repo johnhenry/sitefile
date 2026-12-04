@@ -195,7 +195,6 @@ const run: Command = {
     '--name <n>        name for the server (-d only; default site-<6 hex>)',
     '-p, --publish <[host:]port>  address to bind (default 127.0.0.1, a free port)',
     '-d, --detach      run in the background and print the server ID',
-    '--spa             serve /index.html for unknown paths without a file extension',
     '--cors            Access-Control-Allow-Origin: * on every response and OPTIONS preflights (204)',
     '--isolate         cross-origin isolation headers (COOP same-origin, COEP, CORP same-origin) on every response',
     '--coep <require-corp|credentialless>  the Cross-Origin-Embedder-Policy of --isolate (default require-corp)',

@@ -558,7 +558,7 @@ pub const UP: Command = Command {
     name: "up",
     summary: "start the servers of a servers file or Compose file (detached; idempotent)",
     usage: "up [-f file] [--env-file path] [--allow-outside] [--profile name] [--strict] [--export compose] [--time secs] [name…]",
-    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file; include and extends are followed (inside the file's directory, unless --allow-outside).\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
+    description: "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile server rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file; include and extends are followed (inside the file's directory, unless --allow-outside).\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
     flags: UP_FLAGS,
     options: UP_OPTS,
     run: run_up,
@@ -567,7 +567,7 @@ pub const UP: Command = Command {
 pub const DOWN: Command = Command {
     name: "down",
     summary: "stop and remove the servers a servers file or Compose file started",
-    usage: "down [-f file] [--time secs] [name…]",
+    usage: "down [-f file] [--env-file path] [--time secs] [name…]",
     description: "Stop (SIGTERM, then SIGKILL after --time seconds) and remove every server that \"sitefile up\" started from the\nservers file or Compose file, also ones no longer listed in it (and whatever their profile). Servers started\notherwise are not touched. With names, only those servers. A Compose file is read for its names only: its\nvariables are not looked up.",
     flags: DOWN_FLAGS,
     options: DOWN_OPTS,
