@@ -121,13 +121,15 @@ A recipe needs no `# syntax=` line when the build names the frontend:
 
 ### What the frontend does
 
-Two steps, both the `sitefile` binary from the frontend image, in a container with no network:
+Two steps, both the `sitefile` binary from the frontend image, each in a container with no network (the second
+gets one only when the build asks, below). They run on the builder's own platform whatever platform the image is
+for:
 
 1. `sitefile validate --json`: the plan. The frontend reads the EXPORT's format, `BASE` and `AT`, and the secret ids
    the recipe names.
 2. `sitefile build` on the build context. BuildKit sees this as one step and caches it as one: when nothing in the
    context, the recipe or the build arguments changed, it does not run. When it does run, sitefile's own cache (a
-   BuildKit cache mount) does the incremental work.
+   BuildKit cache mount, shared by the builds of one builder) does the incremental work.
 
 The result is an image: the site's files under `AT` (`/srv/www` without one), on the `BASE` image when the recipe
 names one and on nothing otherwise. BuildKit pulls the `BASE` (its registry credentials, mirrors and cache), once
