@@ -93,6 +93,17 @@ jobs:
               echo "::error::No release $tag"; exit 1
             fi
           fi
+          # A release from before the frontend existed has no frontend/ to build.
+          # After a push to main that is the usual case until the next release,
+          # so it is not an error there.
+          if [ "$build" = true ] && ! gh api "repos/$REPO/contents/frontend/Dockerfile?ref=$tag" >/dev/null 2>&1; then
+            if [ "$EVENT" = workflow_run ]; then
+              echo "::notice::Release $tag has no frontend/Dockerfile (it predates the frontend); nothing to build."
+              build=false
+            else
+              echo "::error::Release $tag has no frontend/Dockerfile"; exit 1
+            fi
+          fi
           {
             echo "tag=$tag"
             echo "version=${tag#v}"
