@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Compose files: `include` and `extends`** (johnhenry/sitefile#359 step 4, PR #PRNUM). `include` takes a list
+- **Compose files: `include` and `extends`** (johnhenry/sitefile#359 step 4, PR #364). `include` takes a list
   of paths or of `{ path, project_directory, env_file }`: an included file is read as a Compose file of its own
   (its paths relative to its project directory, its values interpolated with its own env file after the
   including file's variables), and its services join the including file's. `extends` takes a service name or
