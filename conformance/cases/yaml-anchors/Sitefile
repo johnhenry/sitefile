@@ -1,0 +1,7 @@
+# YAML anchors, aliases and merge keys in imported data and in frontmatter (issue #359).
+FROM scratch
+IMPORT site FROM ./site.yaml AS yaml
+IMPORT pages FROM ./pages AS markdown
+RENDER --escape=html ./index.html TO /index.html
+RENDER --escape=html ./page.html TO /${page.slug}/index.html FOR page IN pages
+EXPORT /

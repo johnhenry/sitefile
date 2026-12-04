@@ -186,13 +186,13 @@ test('indentation errors', () => {
 });
 
 test('unsupported features', () => {
-  fails('a: &x 1\n', 1, 4, /anchors/);
-  fails('a: *x\n', 1, 4, /anchors/);
-  fails('a: !!str 1\n', 1, 4, /tags/);
-  fails('&x a: 1\n', 1, 1, /anchors/);
-  fails('a: [&x 1]\n', 1, 5, /anchors/);
-  fails('<<: {a: 1}\n', 1, 1, /merge/);
-  fails('a: {<<: 1}\n', 1, 5, /merge/);
+  // Tags stay refused; anchors, aliases and merge keys are read (issue #359; tests below).
+  fails('a: !!str 1\n', 1, 4, /^tags are not supported$/);
+  fails('a: !custom {x: 1}\n', 1, 4, /^tags are not supported$/);
+  fails('!!map a: 1\n', 1, 1, /^tags are not supported$/);
+  fails('a: [!!int 1]\n', 1, 5, /^tags are not supported$/);
+  fails('a: {!t k: 1}\n', 1, 5, /^tags are not supported$/);
+  fails('a: &x !!str 1\n', 1, 7, /^tags are not supported$/);
   fails('? a\n: b\n', 1, 1, /complex/);
   fails('a: 1\n---\nb: 2\n', 2, 1, /multiple documents/);
   fails('---\na: 1\n---\nb: 2\n', 3, 1, /multiple documents/);
@@ -239,5 +239,114 @@ test('firstLine offsets error lines', () => {
 
 test('columns inside sequences of mappings', () => {
   fails('- a: 1\n  b: "open\n', 2, 6, /unterminated quoted/);
-  fails('x:\n  - a: &z 1\n', 2, 8, /anchors/);
+  fails('x:\n  - a: *z\n', 2, 8, /unknown anchor 'z'/);
+});
+
+test('anchors and aliases: scalars, collections, blocks below, flow, redefinition (issue #359)', () => {
+  assert.deepEqual(y('a: &x 1\nb: *x\nc: [*x, *x]\n'), { a: 1, b: 1, c: [1, 1] });
+  assert.deepEqual(y('a: &x "q" # c\nb: *x # c\n'), { a: 'q', b: 'q' });
+  assert.deepEqual(y('a: &x [1, {k: v}]\nb: *x\n'), { a: [1, { k: 'v' }], b: [1, { k: 'v' }] });
+  assert.deepEqual(y('a: &x |\n  text\nb: *x\n'), { a: 'text\n', b: 'text\n' });
+  // The anchored node on the lines below: a mapping, a list at the key's indentation, nothing.
+  assert.deepEqual(y('base: &b\n  k: 1\n  l: [2]\ncopy: *b\n'), { base: { k: 1, l: [2] }, copy: { k: 1, l: [2] } });
+  assert.deepEqual(y('base: &b # c\n- 1\n- 2\ncopy: *b\n'), { base: [1, 2], copy: [1, 2] });
+  assert.deepEqual(y('base: &b\ncopy: *b\n'), { base: null, copy: null });
+  // In a list: on the item's line, alone before the item, and an alias as an item.
+  assert.deepEqual(y('- &a x\n- &b\n  k: 1\n- &c\n  - 1\n- *a\n- *b\n- *c\n'), ['x', { k: 1 }, [1], 'x', { k: 1 }, [1]]);
+  // In flow collections; an anchor before a closing bracket or comma anchors null.
+  assert.deepEqual(y('a: [&x 1, *x, &y {k: *x}, *y, &n , *n]\n'), { a: [1, 1, { k: 1 }, { k: 1 }, null, null] });
+  assert.deepEqual(y('a: {p: &x [1], q: *x, r: &e }\nb: *e\n'), { a: { p: [1], q: [1], r: null }, b: null });
+  // An anchor on a line of its own, also at the top of the document.
+  assert.deepEqual(y('&top\na: &x\n  k: 1\nb: *x\n'), { a: { k: 1 }, b: { k: 1 } });
+  assert.deepEqual(y('a:\n  &x\n  k: 1\nb: *x\nc: 2\n'), { a: { k: 1 }, b: { k: 1 }, c: 2 });
+  assert.deepEqual(y('&x [1, 2]\n'), [1, 2]);
+  // A name runs to a space or a flow indicator; a later anchor of the same name replaces the earlier one.
+  assert.deepEqual(y('a: &x-1.b/c 1\nb: *x-1.b/c\n'), { a: 1, b: 1 });
+  assert.deepEqual(y('a: &x 1\nb: *x\nc: &x 2\nd: *x\n'), { a: 1, b: 1, c: 2, d: 2 });
+  // An alias is a copy: changing one does not change the other.
+  const v = y('a: &x {k: [1]}\nb: *x\n') as { a: { k: number[] }; b: { k: number[] } };
+  v.b.k.push(2);
+  assert.deepEqual(v.a, { k: [1] });
+  // Not an anchor or alias: inside a plain scalar, quoted, or in a block scalar.
+  assert.deepEqual(y('a: x &y *z\nb: "*x"\nc: \'&x\'\nd: |\n  *x &y\n'), { a: 'x &y *z', b: '*x', c: '&x', d: '*x &y\n' });
+});
+
+test('merge keys: one mapping or a list, explicit keys win, order, shallow (issue #359)', () => {
+  const doc = 'x-base: &base\n  image: a:1\n  labels:\n    k: v\nsvc:\n  <<: *base\n  ports: [80]\n';
+  assert.deepEqual(y(doc), { 'x-base': { image: 'a:1', labels: { k: 'v' } }, svc: { image: 'a:1', labels: { k: 'v' }, ports: [80] } });
+  // A key written in the mapping wins, before or after the merge key; the merged keys take the place of `<<`.
+  const m = y('b: &b {p: 1, q: 2, r: 3}\nm:\n  q: mine\n  <<: *b\n  r: mine\n  z: 0\n') as { m: Record<string, unknown> };
+  assert.deepEqual(m.m, { q: 'mine', p: 1, r: 'mine', z: 0 });
+  assert.deepEqual(Object.keys(m.m), ['q', 'p', 'r', 'z']);
+  // A list of mappings: the first that has a key gives it.
+  assert.deepEqual(y('a: &a {k: a, only-a: 1}\nb: &b {k: b, only-b: 2}\nm:\n  <<: [*a, *b]\nn: {<<: [*b, *a], k: n}\n'), {
+    a: { k: 'a', 'only-a': 1 },
+    b: { k: 'b', 'only-b': 2 },
+    m: { k: 'a', 'only-a': 1, 'only-b': 2 },
+    n: { k: 'n', 'only-b': 2, 'only-a': 1 },
+  });
+  assert.deepEqual(y('m:\n  <<:\n    - {a: 1}\n    - {a: 2, b: 2}\n  c: 3\n'), { m: { a: 1, b: 2, c: 3 } });
+  // An inline mapping, and merging is shallow: a nested mapping is replaced, not merged.
+  assert.deepEqual(y('m: {<<: {a: 1}, b: 2}\n'), { m: { a: 1, b: 2 } });
+  assert.deepEqual(y('b: &b {labels: {x: 1, y: 2}}\nm:\n  <<: *b\n  labels: {z: 3}\n'), { b: { labels: { x: 1, y: 2 } }, m: { labels: { z: 3 } } });
+  // A quoted "<<" is an ordinary key.
+  assert.deepEqual(y('"<<": 1\n\'<<\': 2\n'.split('\n')[0] + '\n'), { '<<': 1 });
+  fails('<<: 1\n', 1, 1, /a merge key \(<<\) takes a mapping or a list of mappings/);
+  fails('a:\n  <<: [1]\n', 2, 3, /merge key/);
+  fails('a:\n  <<:\n', 2, 3, /merge key/);
+  fails('a: {k: 1, <<: x}\n', 1, 11, /merge key/);
+  fails('a:\n  <<: {a: 1}\n  <<: {b: 2}\n', 3, 3, /duplicate key '<<'/);
+  fails('a: {<<: {a: 1}, <<: {b: 2}}\n', 1, 17, /duplicate key '<<'/);
+});
+
+test('anchor and alias errors', () => {
+  fails('a: *x\n', 1, 4, /^unknown anchor 'x' \(an alias \*name needs &name before it; quote a value that starts with '\*'\)$/);
+  fails('a: [*x]\n', 1, 5, /unknown anchor 'x'/);
+  // An alias must come after its anchor: a value cannot contain itself.
+  fails('a: &x [*x]\n', 1, 8, /unknown anchor 'x'/);
+  fails('a: &x\n  b: *x\n', 2, 6, /unknown anchor 'x'/);
+  fails('a: & 1\n', 1, 4, /^an anchor needs a name$/);
+  fails('a: &\n', 1, 4, /an anchor needs a name/);
+  fails('- &\n', 1, 3, /an anchor needs a name/);
+  fails('a: *\n', 1, 4, /^an alias needs a name$/);
+  fails('a: [&, 1]\n', 1, 5, /an anchor needs a name/);
+  fails('a: [* ]\n', 1, 5, /an alias needs a name/);
+  fails('a: &x 1\nb: *x y\n', 2, 7, /unexpected text after value: 'y'/);
+  fails('a: &x 1\nb: [*x y]\n', 2, 8, /^unexpected text after an alias$/);
+  fails('a: &x 1\nb: &y *x\n', 2, 7, /^an alias cannot have an anchor$/);
+  fails('a: &x &y 1\n', 1, 7, /^a value takes one anchor$/);
+  fails('a: [&x &y 1]\n', 1, 8, /a value takes one anchor/);
+  fails('a: [&x *x]\n', 1, 8, /an alias cannot have an anchor/);
+  // On a key: not supported.
+  fails('&x a: 1\n', 1, 1, /^an anchor or alias on a mapping key is not supported$/);
+  fails('a: &x 1\n*x : 2\n', 2, 1, /an anchor or alias on a mapping key/);
+  fails('- &x a: 1\n', 1, 3, /an anchor or alias on a mapping key/);
+  fails('a: {&x k: 1}\n', 1, 5, /an anchor or alias on a mapping key/);
+  fails('a: {*x : 1}\n', 1, 5, /an anchor or alias on a mapping key/);
+});
+
+test('aliases are bounded: a billion laughs is an error naming the limit, and so is nesting through aliases', () => {
+  // The classic shape: each level is ten copies of the level below (10^9 leaves if expanded).
+  const laughs = ['a: &a ["lol","lol","lol","lol","lol","lol","lol","lol","lol","lol"]'];
+  for (const [prev, name] of [['a', 'b'], ['b', 'c'], ['c', 'd'], ['d', 'e'], ['e', 'f'], ['f', 'g'], ['g', 'h'], ['h', 'i']] as const) {
+    laughs.push(`${name}: &${name} [${Array.from({ length: 10 }, () => `*${prev}`).join(',')}]`);
+  }
+  const started = Date.now();
+  // The aliases of b, c and d stand for 110 + 1,110 + 11,110 nodes; each *d adds 11,111, so the eighth one on
+  // line 5 passes 100,000.
+  fails(laughs.join('\n') + '\n', 5, 8 + 7 * 3, /^aliases expand to more than 100000 nodes$/);
+  assert.ok(Date.now() - started < 5000);
+  // The same through merge keys and block style.
+  const merged = ['l0: &l0 {k0: v}'];
+  for (let i = 1; i < 40; i++) merged.push(`l${i}: &l${i}`, `  a: *l${i - 1}`, `  b: *l${i - 1}`);
+  assert.throws(() => y(merged.join('\n') + '\n'), (e: unknown) => isSitefileError(e, 'E_DATA') && /aliases expand to more than 100000 nodes/.test(e.detail));
+  // Under the limit: 9,000 aliases of a small list.
+  const many = `a: &a [1, 2]\nb: [${Array.from({ length: 9000 }, () => '*a').join(', ')}]\n`;
+  assert.equal((y(many) as { b: unknown[] }).b.length, 9000);
+  // Depth: an alias may not put a value deeper than the 64 levels.
+  const nest = ['l0: &l0 [x]'];
+  for (let i = 1; i < 70; i++) nest.push(`l${i}: &l${i} [*l${i - 1}]`);
+  // l62 is 63 lists deep and sits in the top mapping: 64 levels. l63 would be 65.
+  assert.ok(y(nest.slice(0, 63).join('\n') + '\n'));
+  fails(nest.join('\n') + '\n', 64, 12, /^nesting is deeper than 64 levels$/);
 });

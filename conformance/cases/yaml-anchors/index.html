@@ -1,0 +1,6 @@
+<ul>
+${#each site.nav as link}<li><a href="${link.url}">${link.title}</a></li>
+${/each}</ul>
+<p>${site.sections.one.title}: ${site.sections.one.layout} ${site.sections.one.author.name} ${site.sections.one.tags.1}</p>
+<p>${site.sections.two.title}: ${site.sections.two.layout} ${site.sections.two.author.name} ${site.sections.two.author.links.0}</p>
+<p>${#each site.list as l}${l.0}${l.1} ${/each}</p>

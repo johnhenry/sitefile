@@ -19,6 +19,37 @@
 - **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
   the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe
   gives them. Both implementations.
+- **Compose files: YAML anchors and merge keys, `${VAR}` interpolation with `.env`, and service names on the
+  command line** (johnhenry/sitefile#359 steps 1 to 3, PR #361):
+  - **The YAML reader reads anchors, aliases and `<<` merge keys** (`&name`, `*name`, `<<: *name`,
+    `<<: [*a, *b]`), in both implementations, so they work wherever YAML is read: Compose files (the usual `x-`
+    block of shared settings), servers files, `sitefile.bake.yaml`, frontmatter and `IMPORT … AS yaml`. This
+    only accepts input that was refused before. An alias is a copy and must come after its anchor; a key
+    written in a mapping wins over a merged one; merging is shallow. What the aliases of one file stand for is
+    limited to 100,000 nodes and 64 levels, so a "billion laughs" file is
+    `error[E_DATA]: …: aliases expand to more than 100000 nodes`. Tags (`!!str`, `!custom`) stay refused, now
+    with `tags are not supported`; an anchor or alias on a mapping key is refused too. The messages
+    `anchors, aliases and tags are not supported` and `merge keys are not supported` are gone.
+  - **Interpolation in Compose files**, as Compose does it: `$VAR`, `${VAR}`, `${VAR:-default}`,
+    `${VAR-default}`, `${VAR:?message}`, `${VAR?message}`, `${VAR:+other}`, `${VAR+other}` and `$$`, in every
+    string value (not in keys, and not in a servers file). Variables come from the environment first, then
+    from `.env` beside the Compose file; `--env-file <path>` (repeatable) names other files. A variable that is
+    not set and has no default is an empty string and one `warning:` line naming it; an invalid `$` or a
+    required variable that is missing is `E_DATA` naming the value's path. `COMPOSE_PROFILES` may come from the
+    env file. `down` reads names only and looks up no variable.
+  - **`up [name…]`, `down [name…]`, `ps [name…]`** for servers files and Compose files. `up` of a Compose
+    service also starts what it depends on (a named service whatever its profile); an unknown name is
+    `E_NOT_FOUND` listing the known ones. Start order now follows `depends_on` through services that are not
+    sites as well.
+  - Both implementations (`src/yaml.ts`, `src/compose-env.ts`, `rust/src/yaml.rs`, `rust/src/compose_env.rs`,
+    `up` in each). Differential fixtures that both sides check: `rust/tests/fixtures/data/yaml-anchors.json`
+    (3,000 generated documents) and `rust/tests/fixtures/compose/env.json` (1,390 strings and 988 env files);
+    `yaml.json` and `frontmatter.json` regenerated. Conformance cases `compose-anchors-env`, `compose-dotenv`,
+    `servers-anchors`, `yaml-anchors` and ten `err-compose-*`. One difference is listed in docs/RUST.md: with
+    the Node CLI, a missing `--env-file` is refused by Node itself. `include` and `extends` are a separate
+    change. Rust API: `servers_file::load_project_file` takes two more arguments and `ComposeFile` has two more
+    fields.
+
 - **A folder service in a Compose file is a valid Compose project** (johnhenry/sitefile#358, PR #360): Compose
   requires an `image` or a `build` for every service, and a folder written with a bind mount alone made
   `docker compose` refuse the whole file. `sitefile up --export compose` now writes a folder as

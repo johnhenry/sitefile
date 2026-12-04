@@ -1,0 +1,22 @@
+defaults: &defaults
+  layout: plain
+  tags: &tags [a, b]
+  author: &author
+    name: Ada
+    links: [x, y]
+nav:
+  - &home {title: Home, url: /}
+  - title: Docs
+    url: /docs/
+  - *home
+sections:
+  one:
+    <<: *defaults
+    title: One
+  two:
+    title: Two
+    <<: [{layout: wide}, *defaults]
+    author:
+      <<: *author
+      name: Grace
+list: [*tags, *tags]

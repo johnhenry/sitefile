@@ -1,0 +1,46 @@
+{
+  "steps": [
+    [
+      "up",
+      "-f",
+      "${CTX}/compose.yaml"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/compose.yaml",
+      "--json"
+    ],
+    {
+      "args": [
+        "up",
+        "-f",
+        "${CTX}/compose.yaml"
+      ],
+      "env": {
+        "COMPOSE_PROFILES": "none"
+      }
+    },
+    [
+      "down",
+      "-f",
+      "${CTX}/compose.yaml"
+    ]
+  ],
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\([0-9a-f]{12}\\)",
+      "(ID)"
+    ],
+    [
+      "\\b[0-9a-f]{12}\\b",
+      "ID"
+    ],
+    [
+      "127\\.0\\.0\\.1:\\d+",
+      "127.0.0.1:PORT"
+    ]
+  ]
+}

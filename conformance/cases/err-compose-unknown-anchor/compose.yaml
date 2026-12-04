@@ -1,0 +1,4 @@
+services:
+  docs:
+    <<: *site
+    volumes: ["./docs:/site:ro"]

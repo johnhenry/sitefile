@@ -1,0 +1,9 @@
+# Anchors and merge keys work wherever YAML is read (issue #359).
+servers:
+  docs: &base
+    source: ./docs
+    spa: true
+  app:
+    <<: *base
+    source: ./app
+  again: *base
