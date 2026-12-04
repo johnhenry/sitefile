@@ -4,9 +4,10 @@ use super::args::{flag, string, string_s, strings, OptSpec, Parsed};
 use super::common::{err, out, pretty_json, require_args, table, usage, Command};
 use super::servers::grace_of;
 use crate::compose_file::{
-    compose_build_context, compose_build_names_file, compose_describe, compose_from_servers,
-    compose_has_build, compose_has_volumes, compose_order, compose_site, profile_selected,
-    ComposeFile, ComposeService, ComposeSite, ExportedServer,
+    compose_build_context, compose_build_names_file, compose_describe, compose_folder_only,
+    compose_from_servers, compose_has_build, compose_has_volumes, compose_order, compose_site,
+    profile_selected, ComposeFile, ComposeService, ComposeSite, ExportedServer,
+    COMPOSE_FOLDER_IMAGE,
 };
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::server::format_url;
@@ -80,6 +81,9 @@ struct Plan {
     skipped: Vec<String>,
     /// Compose keys that are not read, each once, in file order.
     ignored: Vec<String>,
+    /// Compose site services that serve a folder and name no image or build, which a container
+    /// engine refuses.
+    folder_only: Vec<String>,
 }
 
 /// The servers file or Compose file and its real path (the `project` its servers are recorded with).
@@ -323,6 +327,7 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
                     .collect(),
                 skipped: Vec::new(),
                 ignored: Vec::new(),
+                folder_only: Vec::new(),
             })
         }
         ProjectFile::Compose(file) => file,
@@ -331,6 +336,7 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
     let mut sites = Vec::new();
     let mut skipped = Vec::new();
     let mut ignored = file.ignored.clone();
+    let mut folder_only = Vec::new();
     for s in &file.services {
         if !is_site(store, file, s) {
             rows.push(Entry {
@@ -350,6 +356,9 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
             if !ignored.contains(k) {
                 ignored.push(k.clone());
             }
+        }
+        if compose_folder_only(s, &site) {
+            folder_only.push(s.name.clone());
         }
         let shown = site
             .folder
@@ -378,6 +387,7 @@ fn plan_of(store: &Store, f: &ProjectFile) -> Result<Plan> {
         sites,
         skipped,
         ignored,
+        folder_only,
     })
 }
 
@@ -388,6 +398,18 @@ fn warn_ignored(plan: &Plan) {
             "warning: {}: ignored (no meaning for a site): {}\n",
             plan.label,
             plan.ignored.join(", ")
+        ));
+    }
+}
+
+/// The `note:` line of `up` for folder services a container engine would refuse (issue #358): one
+/// line naming them and the fix. sitefile serves them all the same.
+fn note_folder_only(plan: &Plan) {
+    if !plan.folder_only.is_empty() {
+        err(&format!(
+            "note: {}: docker compose would reject this file: no image or build for {} (add \"image: {COMPOSE_FOLDER_IMAGE}\" beside the folder; sitefile serves the folder and never pulls the image)\n",
+            plan.label,
+            plan.folder_only.join(", ")
         ));
     }
 }
@@ -611,6 +633,8 @@ fn run_up(v: &Parsed) -> Result<i32> {
             ));
         }
     }
+    // Once everything resolved, so that a run that starts nothing prints its error alone.
+    note_folder_only(&file);
     let mut failed = false;
     let mut not_started: Vec<String> = Vec::new();
     for (w, site) in &wanted {

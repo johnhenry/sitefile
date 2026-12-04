@@ -1,6 +1,7 @@
 // sitefile up / down / ps on a Compose file (issue #344).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { composeFromServers, composeOrder, composeSite, isComposeDefinition, parseComposeDefinition, profileSelected, type ComposeSite } from '../src/compose-file.js';
@@ -36,6 +37,10 @@ async function project(yaml: string, name = 'compose.yaml'): Promise<string> {
   await fs.writeFile(path.join(dir, name), yaml);
   return dir;
 }
+
+/** The line `up` adds for folder services with no image or build (issue #358). */
+const folderNote = (names: string): string =>
+  `note: compose.yaml: docker compose would reject this file: no image or build for ${names} (add "image: nginx:alpine" beside the folder; sitefile serves the folder and never pulls the image)\n`;
 
 const urlOf = (stdout: string, name: string): string => {
   const m = new RegExp(`${name} \\([0-9a-f]{12}\\)[^\\n]* at (http://\\S+)`).exec(stdout);
@@ -129,15 +134,17 @@ test('--export compose: the text, and it reads back as the same servers', () => 
     [
       'services:',
       '  docs:',
+      '    image: "nginx:alpine"',
       '    volumes:',
-      '      - "./docs/dist:/site:ro"',
+      '      - "./docs/dist:/usr/share/nginx/html:ro"',
       '    ports:',
-      '      - "127.0.0.1:8081:8081"',
+      '      - "127.0.0.1:8081:80"',
       '    labels:',
       '      dev.sitefile.site: "true"',
       '  app:',
+      '    image: "nginx:alpine"',
       '    volumes:',
-      '      - "./dist/:/site:ro"',
+      '      - "./dist/:/usr/share/nginx/html:ro"',
       '    labels:',
       '      dev.sitefile.site: "true"',
       '      dev.sitefile.serve.spa: "true"',
@@ -148,10 +155,11 @@ test('--export compose: the text, and it reads back as the same servers', () => 
       '    labels:',
       '      dev.sitefile.site: "true"',
       '  "on":',
+      '    image: "nginx:alpine"',
       '    volumes:',
       '      - type: bind',
       '        source: "/srv/a:b"',
-      '        target: /site',
+      '        target: /usr/share/nginx/html',
       '        read_only: true',
       '    ports:',
       '      - "0.0.0.0:80:80"',
@@ -188,7 +196,8 @@ test('up -f compose.yaml: two site services come up; a database service is left 
   ]);
   r = await runCli(h, ['up', '-f', 'compose.yaml'], dir);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, '');
+  // A folder with no image is served as before (issue #358), with one line saying a container engine would refuse the file.
+  assert.equal(r.stderr, folderNote('app'));
   assert.match(r.stdout, new RegExp(`^Started docs \\([0-9a-f]{12}\\) serving site:1 at http://127\\.0\\.0\\.1:\\d+/\\nStarted app \\([0-9a-f]{12}\\) serving ${path.join(dir, 'app').replace(/[./]/g, '\\$&')} at http://127\\.0\\.0\\.1:\\d+/\\n$`));
   assert.match(await (await fetch(urlOf(r.stdout, 'docs'))).text(), /Home/);
   assert.equal(await (await fetch(urlOf(r.stdout, 'app'))).text(), 'app page');
@@ -196,7 +205,7 @@ test('up -f compose.yaml: two site services come up; a database service is left 
   await fs.writeFile(path.join(dir, 'compose.yaml'), `${two}  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: example\n    ports: ["5432:5432", "5433:5433"]\n    volumes:\n      - dbdata:/var/lib/postgresql/data\nvolumes:\n  dbdata: {}\n`);
   r = await runCli(h, ['up', '-f', 'compose.yaml'], dir);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, '');
+  assert.equal(r.stderr, folderNote('app'));
   assert.match(r.stdout, /^docs \([0-9a-f]{12}\) is up to date at \S+\napp \([0-9a-f]{12}\) is up to date at \S+\nLeft for a container engine: db \(image postgres:16\)\n$/);
   r = await runCli(h, ['ps', '-f', 'compose.yaml', '--json'], dir);
   assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.site, x.status, x.listed]), [
@@ -216,6 +225,73 @@ test('up -f compose.yaml: two site services come up; a database service is left 
   assert.equal(r.code, 0, r.stderr);
   assert.match(r.stdout, /^Removed docs \([0-9a-f]{12}\)\nRemoved app \([0-9a-f]{12}\)\n$/);
 });
+
+test('a folder service with a stock image is a valid Compose project: sitefile serves the bind mount, the database is left (issue #358)', async () => {
+  const h = await home();
+  const ctx = await makeSite();
+  assert.equal((await runCli(h, ['build', ctx, '-t', 'site:1', '--no-lockfile'])).code, 0);
+  const dir = await project(
+    [
+      'services:',
+      '  docs:', // a folder site, as up --export compose writes one
+      '    image: nginx:alpine',
+      '    volumes: ["./docs:/usr/share/nginx/html:ro"]',
+      '    ports: ["127.0.0.1::80"]',
+      '    labels:',
+      '      dev.sitefile.site: "true"',
+      '  theme:', // an image site
+      '    image: site:1',
+      '    labels:',
+      '      dev.sitefile.site: "true"',
+      '  db:',
+      '    image: postgres:16',
+      '',
+    ].join('\n'),
+  );
+  // Before anything runs, ps shows the folder as the source, not the image.
+  let r = await runCli(h, ['ps', '--json'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.site, x.status]), [
+    ['docs', './docs', 'not created'],
+    ['theme', 'site:1', 'not created'],
+    ['db', 'postgres:16', 'left for a container engine'],
+  ]);
+  r = await runCli(h, ['up'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  // Nothing to say: the file is one a container engine accepts, and nginx:alpine is not looked up or pulled.
+  assert.equal(r.stderr, '');
+  assert.match(r.stdout, new RegExp(`^Started docs \\([0-9a-f]{12}\\) serving ${path.join(dir, 'docs').replace(/[./]/g, '\\$&')} at \\S+\\nStarted theme \\([0-9a-f]{12}\\) serving site:1 at \\S+\\nLeft for a container engine: db \\(image postgres:16\\)\\n$`));
+  assert.equal(await (await fetch(urlOf(r.stdout, 'docs'))).text(), 'docs page');
+  assert.match(await (await fetch(urlOf(r.stdout, 'theme'))).text(), /Home/);
+  r = await runCli(h, ['ps', '--json'], dir);
+  assert.deepEqual((JSON.parse(r.stdout) as Row[]).map((x) => [x.name, x.site, x.status]), [
+    ['docs', path.join(dir, 'docs'), 'running'],
+    ['theme', 'site:1', 'running'],
+    ['db', 'postgres:16', 'left for a container engine'],
+  ]);
+  assert.equal((await runCli(h, ['down'], dir)).code, 0);
+  // `docker compose config` only parses the file (nothing is pulled or created). Checked where the plugin is installed.
+  const compose = (file: string): Promise<{ code: number; stderr: string } | undefined> =>
+    new Promise((resolve) => {
+      execFile('docker', ['compose', 'version'], (missing) => {
+        if (missing) return resolve(undefined);
+        execFile('docker', ['compose', '-f', file, 'config', '--quiet'], { cwd: dir }, (e, _out, stderr) => resolve({ code: e ? 1 : 0, stderr }));
+      });
+    });
+  const accepted = await compose('compose.yaml');
+  if (accepted) assert.equal(accepted.code, 0, accepted.stderr);
+  // The old way to write a folder (no image) is what a container engine refuses, and what the note is about.
+  await fs.writeFile(path.join(dir, 'old.yaml'), 'services:\n  docs:\n    volumes: ["./docs:/site:ro"]\n');
+  const refused = await compose('old.yaml');
+  if (refused) assert.match(refused.stderr, /neither an image nor a build/);
+  // The export of a servers file is accepted too.
+  await fs.writeFile(path.join(dir, 'sitefile.servers.yaml'), 'servers:\n  docs:\n    source: ./docs\n    publish: 127.0.0.1:0\n  theme:\n    source: site:1\n  "on":\n    source: ./app/\n    publish: 0.0.0.0:8099\n    spa: true\n');
+  r = await runCli(h, ['up', '-f', 'sitefile.servers.yaml', '--export', 'compose'], dir);
+  assert.equal(r.code, 0, r.stderr);
+  await fs.writeFile(path.join(dir, 'exported.yaml'), r.stdout);
+  const exported = await compose('exported.yaml');
+  if (exported) assert.equal(exported.code, 0, exported.stderr);
+});
+
 
 test('a Compose file: which services are sites, labels, ports, ignored keys once by name', async () => {
   const h = await home();
@@ -302,7 +378,7 @@ test('a Compose file: build is built and served, depends_on orders the start, pr
   );
   let r = await runCli(h, ['up'], dir);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stderr, 'warning: compose.yaml: ignored (no meaning for a site): build.cache_from\n');
+  assert.equal(r.stderr, 'warning: compose.yaml: ignored (no meaning for a site): build.cache_from\n' + folderNote('app, docs'));
   assert.deepEqual([...r.stdout.matchAll(/^Started (\w+) /gm)].map((m) => m[1]), ['docs', 'built', 'app']);
   assert.match(await (await fetch(urlOf(r.stdout, 'built') + 'about/')).text(), /About/);
   // The profile adds its service; the others are left alone.
@@ -328,7 +404,7 @@ test('a Compose file: build is built and served, depends_on orders the start, pr
   await fs.writeFile(path.join(dir, 'docs'), 'not an archive');
   r = await runCli(h, ['up'], dir);
   assert.equal(r.code, 1);
-  assert.match(r.stderr, /^error\[\w+\]: docs: [^\n]+\nerror\[E_SERVER\]: app: not started: it depends on docs, which did not start\n$/);
+  assert.match(r.stderr, /^note: [^\n]+ no image or build for app, docs [^\n]+\nerror\[\w+\]: docs: [^\n]+\nerror\[E_SERVER\]: app: not started: it depends on docs, which did not start\n$/);
   assert.equal(r.stdout, '');
 });
 
@@ -369,7 +445,7 @@ test('the servers file wins over compose.yaml; --export compose writes one that 
   assert.match(r.stderr, /^error: --profile needs a Compose file; 'sitefile\.servers\.yaml' is a servers file\n/);
   r = await runCli(h, ['up', '--export', 'compose'], dir);
   assert.equal(r.code, 0, r.stderr);
-  assert.equal(r.stdout, 'services:\n  docs:\n    volumes:\n      - "./docs:/site:ro"\n    ports:\n      - "127.0.0.1::80"\n    labels:\n      dev.sitefile.site: "true"\n  app:\n    volumes:\n      - "./app/:/site:ro"\n    labels:\n      dev.sitefile.site: "true"\n      dev.sitefile.serve.spa: "true"\n');
+  assert.equal(r.stdout, 'services:\n  docs:\n    image: "nginx:alpine"\n    volumes:\n      - "./docs:/usr/share/nginx/html:ro"\n    ports:\n      - "127.0.0.1::80"\n    labels:\n      dev.sitefile.site: "true"\n  app:\n    image: "nginx:alpine"\n    volumes:\n      - "./app/:/usr/share/nginx/html:ro"\n    labels:\n      dev.sitefile.site: "true"\n      dev.sitefile.serve.spa: "true"\n');
   await fs.writeFile(path.join(dir, 'exported.yaml'), r.stdout);
   r = await runCli(h, ['up', '-f', 'exported.yaml'], dir);
   assert.equal(r.code, 0, r.stderr);
