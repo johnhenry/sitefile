@@ -2015,9 +2015,9 @@ Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to ch
 ### Several servers: `up`, `down`, `ps`
 
 ```
-sitefile up   [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]
+sitefile up   [-f file] [--env-file path] [--allow-outside] [--profile name] [--strict] [--export compose] [--time secs] [name…]
 sitefile down [-f file] [--time secs] [name…]
-sitefile ps   [-f file] [--env-file path] [--json] [name…]
+sitefile ps   [-f file] [--env-file path] [--allow-outside] [--json] [name…]
 ```
 
 A **servers file** describes several detached servers, like a Compose file. Without `-f`, the first of
@@ -2179,9 +2179,57 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   every service carries `dev.sitefile.site: "true"`, and `spa` its label. Paths stay relative, so save the output
   next to the servers file. `up` reads the result back as the same servers, and `docker compose config` accepts
   it. A `source: bucket:<name>` is written as an `image`, which a Compose file does not serve (below).
-- Not read: `include`, `extends` and `env_file` (`env_file` sets a container's environment and means nothing
-  for a site), and YAML tags (`!!str`, `!custom`: `E_DATA` naming the line). A bucket as a volume source is left
-  for a follow-up.
+- Not read: `env_file` (it sets a container's environment and means nothing for a site), and YAML tags
+  (`!!str`, `!custom`: `E_DATA` naming the line). A bucket as a volume source is left for a follow-up.
+
+**`include` and `extends`** (johnhenry/sitefile#359) are followed, for the keys sitefile reads:
+
+```yaml
+include:
+  - ./docs/compose.yaml                   # its services join this file's
+  - path: parts/api.yaml
+    project_directory: ./api              # what its relative paths are resolved against (default: its folder)
+    env_file: ./api/dev.env               # its variables (default: .env in its project directory)
+services:
+  base:
+    image: nginx:alpine
+    labels:
+      dev.sitefile.site: "true"
+    profiles: [never]
+  app:
+    extends: base                         # or { service: base, file: ./common.yaml }
+    volumes: ["./app:/usr/share/nginx/html:ro"]
+    profiles: [app]
+```
+
+- **`include`** is a list of paths, or of mappings with `path` and optionally `project_directory` and `env_file`
+  (a path or a list). An included file is read as a Compose file of its own: its relative paths (`build`,
+  `volumes`, its own `include` and `extends.file`) are resolved against its project directory, by default the
+  folder it is in; its values are interpolated with the environment, then the including file's variables, then
+  its own env file (`.env` in its project directory unless `env_file` names others). Its services come before
+  the including file's, in include order, and `depends_on` may name services across files. A service name
+  defined twice is `E_DATA`. Several files in one `path` (an override in Compose) are not supported.
+- **`extends`** is a service name of the same file, or `{ service, file }`. The service gets the keys of the
+  one it extends, then its own: mappings merge key by key (`labels`, `build` and its `args`; a `labels` list of
+  `name=value` counts as a mapping), sequences append (`ports`, `profiles`, `depends_on` lists, …; an entry
+  equal to one that is already there is not repeated, and a `volumes` entry replaces the base's entry with the
+  same container path), and anything else is replaced. A base may extend another service. The relative paths
+  of a base from a file in another folder (`build`, `volumes`) are made absolute, so they keep meaning what
+  they meant there. Remember that a site has one `ports` entry and one folder: a service that extends a base
+  with `ports` and writes its own gets two, which is `E_DATA` (give the base none, or the same one).
+- **Paths stay inside the project directory**, the folder of the Compose file given to the command: an included
+  file, its `project_directory` and `env_file`, and an `extends.file`, also after symbolic links are followed.
+  Anything else is refused before it is read:
+  `error[E_PATH_ESCAPE]: compose.yaml: include '../shared/compose.yaml' is outside the project directory (pass --allow-outside to allow it)`.
+  `--allow-outside` (`up`, `ps`) lifts that.
+- Includes nest at most 16 files deep (`include is nested deeper than 16 files`). A file that includes itself,
+  directly or through others, is `include '…' forms a cycle`, and so is a chain of `extends`
+  (`extends forms a cycle: a -> b -> a`). A file that cannot be read is
+  `error[E_NOT_FOUND]: compose.yaml: include './parts/nope.yaml' cannot be read`.
+- In messages, an included file is named as it was written in `include`.
+- `down` reads the names of the Compose file's own services and checks nothing in it: it follows no `include`
+  and no `extends`, and removes every server the file started, the ones from included files as well. So a
+  file whose parts are gone, or that `up` would refuse, can still be used to stop what it started.
 
 **Anchors, aliases and merge keys** (johnhenry/sitefile#359) are read, so a file can share settings through an
 `x-` block as Compose files usually do:

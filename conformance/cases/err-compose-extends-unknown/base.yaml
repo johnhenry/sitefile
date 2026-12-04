@@ -1,0 +1,3 @@
+services:
+  s:
+    volumes: ["./site:/site:ro"]

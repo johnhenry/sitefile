@@ -69,15 +69,35 @@ function fail(label: string, detail: string): never {
 
 const within = (root: string, p: string): boolean => p === root || p.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
+/** The real path of `p`, or for one that does not exist, of the nearest folder that does with the rest added. */
+async function realOf(p: string): Promise<string> {
+  try {
+    return await fs.realpath(p);
+  } catch {
+    const parent = path.dirname(p);
+    return parent === p ? p : path.join(await realOf(parent), path.basename(p));
+  }
+}
+
 /** `written` (relative to `dir`) as an absolute path, refused when it leaves the project directory. */
 async function resolveInside(ctx: Context, label: string, what: string, dir: string, written: string): Promise<string> {
   const abs = path.resolve(dir, written);
   if (ctx.options.allowOutside) return abs;
-  const real = await fs.realpath(abs).catch(() => abs);
+  const real = await realOf(abs);
   if (!within(ctx.root, abs) || !within(ctx.realRoot, real)) {
     throw new SitefileError('E_PATH_ESCAPE', `${label}: ${what} '${written}' is outside the project directory (pass --allow-outside to allow it)`);
   }
   return abs;
+}
+
+/** The data of an included or extended file; one that cannot be read is `E_NOT_FOUND` naming where it was asked for. */
+async function readFile(ctx: Context, label: string, what: string, written: string, abs: string): Promise<unknown> {
+  try {
+    return await ctx.options.read(abs);
+  } catch (e) {
+    if (e instanceof SitefileError && e.code === 'E_NOT_FOUND') throw new SitefileError('E_NOT_FOUND', `${label}: ${what} '${written}' cannot be read`, undefined, { cause: e });
+    throw e;
+  }
 }
 
 const sameValue = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
@@ -177,10 +197,10 @@ async function extended(ctx: Context, label: string, dir: string, value: Raw, lo
     } else {
       if (typeof file !== 'string' || file === '') fail(label, `${where}: extends.file must be a path`);
       const abs = await resolveInside(ctx, label, 'extends.file', dir, file as string);
-      const real = await fs.realpath(abs).catch(() => abs);
+      const real = await realOf(abs);
       if (files.includes(real)) fail(label, `${where}: extends.file '${file as string}' forms a cycle`);
       if (files.length >= MAX_INCLUDE_DEPTH) fail(label, `${where}: extends.file is nested deeper than ${MAX_INCLUDE_DEPTH} files`);
-      const other = interpolated(file as string, await ctx.options.read(abs), lookup, ctx.options.state);
+      const other = interpolated(file as string, await readFile(ctx, label, 'extends.file', file as string, abs), lookup, ctx.options.state);
       const baseDir = path.dirname(abs);
       const services = await extended(ctx, file as string, baseDir, other, lookup, [...files, real]);
       const found = services.get(baseName);
@@ -237,7 +257,7 @@ async function load(ctx: Context, label: string, dir: string, value: unknown, lo
   const dirs = new Map<string, string>();
   for (const inc of includesOf(label, doc['include'])) {
     const abs = await resolveInside(ctx, label, 'include', dir, inc.path);
-    const real = await fs.realpath(abs).catch(() => abs);
+    const real = await realOf(abs);
     if (files.includes(real)) fail(label, `include '${inc.path}' forms a cycle`);
     if (files.length >= MAX_INCLUDE_DEPTH) fail(label, `include is nested deeper than ${MAX_INCLUDE_DEPTH} files`);
     const childDir = inc.projectDirectory === undefined ? path.dirname(abs) : await resolveInside(ctx, label, 'include.project_directory', dir, inc.projectDirectory);
@@ -245,7 +265,7 @@ async function load(ctx: Context, label: string, dir: string, value: unknown, lo
     for (const f of inc.envFiles) envFiles.push(await resolveInside(ctx, label, 'include.env_file', dir, f));
     // The including file's variables come before the included file's own.
     const childLookup = await composeEnvironment(childDir, `${inc.path.slice(0, inc.path.lastIndexOf('/') + 1)}.env`, envFiles, ctx.options.state, lookup);
-    const child = await load(ctx, inc.path, childDir, await ctx.options.read(abs), childLookup, [...files, real]);
+    const child = await load(ctx, inc.path, childDir, await readFile(ctx, label, 'include', inc.path, abs), childLookup, [...files, real]);
     for (const [name, service] of child.services) {
       if (services.has(name)) fail(label, `include '${inc.path}': service '${name}' is already defined by another included file`);
       services.set(name, service);
@@ -265,8 +285,8 @@ async function load(ctx: Context, label: string, dir: string, value: unknown, lo
  */
 export async function loadComposeDocument(file: string, dir: string, value: unknown, options: IncludeOptions): Promise<ComposeDocument> {
   const lookup = await composeEnvironment(dir, `${file.slice(0, file.lastIndexOf('/') + 1)}.env`, options.envFiles, options.state);
-  const ctx: Context = { options, root: dir, realRoot: await fs.realpath(dir).catch(() => dir) };
-  const real = await fs.realpath(path.resolve(file)).catch(() => path.resolve(file));
+  const ctx: Context = { options, root: dir, realRoot: await realOf(dir) };
+  const real = await realOf(path.resolve(file));
   const top = await load(ctx, file, dir, value, lookup, [real]);
   const out = new Map<string, unknown>(Object.entries(top.value).filter(([k]) => k !== 'include'));
   if (top.services.size > 0 || isMapping(top.value['services'])) out.set('services', Object.fromEntries(top.services));

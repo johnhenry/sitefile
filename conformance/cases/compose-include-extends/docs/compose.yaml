@@ -1,0 +1,8 @@
+include:
+  - ./more/compose.yaml
+services:
+  docs:
+    volumes: ["./public:/site:ro"]
+    ports: ["127.0.0.1:${SF_DOCS_PORT:?set SF_DOCS_PORT in docs/.env}:80"]
+    labels:
+      com.example.tag: "${SF_TAG}"

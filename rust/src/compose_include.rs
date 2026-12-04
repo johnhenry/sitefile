@@ -79,8 +79,16 @@ fn is_relative(s: &str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../")
 }
 
+/// The real path of `p`, or for one that does not exist, of the nearest folder that does with the
+/// rest added.
 fn real_path(p: &Path) -> PathBuf {
-    crate::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    match crate::platform::canonicalize(p) {
+        Ok(real) => real,
+        Err(_) => match (p.parent(), p.file_name()) {
+            (Some(parent), Some(name)) => real_path(parent).join(name),
+            _ => p.to_path_buf(),
+        },
+    }
 }
 
 /// `written` (relative to `dir`) as an absolute path, refused when it leaves the project directory.
@@ -102,6 +110,21 @@ fn resolve_inside(
         ));
     }
     Ok(abs)
+}
+
+/// The data of an included or extended file; one that cannot be read is `E_NOT_FOUND` naming where
+/// it was asked for.
+fn read_file(ctx: &Context, label: &str, what: &str, written: &str, abs: &Path) -> Result<Value> {
+    (ctx.options.read)(&abs.display().to_string()).map_err(|e| {
+        if e.code == E_NOT_FOUND {
+            SitefileError::plain(
+                E_NOT_FOUND,
+                format!("{label}: {what} '{written}' cannot be read"),
+            )
+        } else {
+            e
+        }
+    })
 }
 
 /// A `labels` list of `name=value` as a mapping.
@@ -342,7 +365,7 @@ impl Extender<'_, '_> {
                         ),
                     );
                 }
-                let data = (self.ctx.options.read)(&abs.display().to_string())?;
+                let data = read_file(self.ctx, label, "extends.file", file, &abs)?;
                 let other = interpolated(file, &data, self.env, state)?;
                 let base_dir = abs.parent().unwrap_or(Path::new("/")).to_path_buf();
                 let mut files = self.files.to_vec();
@@ -534,7 +557,7 @@ fn load(
         );
         let child_env =
             compose_environment_in(env.layer(), &child_dir, &default_label, &env_files, state)?;
-        let data = (ctx.options.read)(&abs.display().to_string())?;
+        let data = read_file(ctx, label, "include", &inc.path, &abs)?;
         let mut child_files = files.to_vec();
         child_files.push(real);
         let child = load(
@@ -638,4 +661,145 @@ pub fn load_compose_document(
         dirs: top.dirs,
         env,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[allow(unused_imports)]
+    use crate::error::ErrorCode::*;
+    use crate::servers_file::{load_project_file, ProjectFile};
+    use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    fn project(name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sitefile-include-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (rel, text) in files {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        crate::platform::canonicalize(&dir).unwrap()
+    }
+
+    fn load(dir: &Path, allow_outside: bool) -> crate::error::Result<ProjectFile> {
+        load_project_file(
+            &dir.join("compose.yaml").display().to_string(),
+            &[],
+            true,
+            allow_outside,
+        )
+    }
+
+    /// The same file as "extends: mappings merge, …" in test/compose.test.ts.
+    #[test]
+    fn extends_merges_mappings_appends_sequences_and_replaces_the_rest() {
+        let dir = project(
+            "extends",
+            &[(
+                "compose.yaml",
+                "services:\n  base:\n    image: base:1\n    build: { context: ./ctx, args: { A: \"1\", B: \"2\" } }\n    labels: [\"one=1\", \"two=2\"]\n    profiles: [a, b]\n    ports: [\"8080:80\"]\n    volumes: [\"./base:/site:ro\", \"./data:/data\"]\n    depends_on: [other]\n  mid:\n    extends: base\n    image: mid:1\n    build: { args: { B: \"3\", C: \"4\" }, target: site }\n    labels: { two: \"II\", three: \"3\" }\n    profiles: [b, c]\n    volumes: [\"./mid:/site\"]\n  top:\n    extends: { service: mid }\n    ports: [\"8080:80\", \"8081:80\"]\n    depends_on: [base]\n  other:\n    image: other:1\n",
+            )],
+        );
+        let ProjectFile::Compose(file) = load(&dir, false).unwrap() else {
+            panic!("not a Compose file");
+        };
+        let raw = |name: &str| {
+            serde_json::Value::Object(
+                file.services
+                    .iter()
+                    .find(|s| s.name == name)
+                    .unwrap()
+                    .raw
+                    .clone(),
+            )
+        };
+        assert_eq!(
+            raw("mid"),
+            json!({
+                "image": "mid:1",
+                "build": { "context": "./ctx", "args": { "A": "1", "B": "3", "C": "4" }, "target": "site" },
+                "labels": { "one": "1", "two": "II", "three": "3" },
+                "profiles": ["a", "b", "c"],
+                "ports": ["8080:80"],
+                "volumes": ["./data:/data", "./mid:/site"],
+                "depends_on": ["other"],
+            })
+        );
+        assert_eq!(raw("top")["ports"], json!(["8080:80", "8081:80"]));
+        assert_eq!(raw("top")["depends_on"], json!(["other", "base"]));
+        assert!(raw("top").get("extends").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // The paths are written into YAML double-quoted strings, which a Windows path's backslashes
+    // would not survive.
+    #[cfg(unix)]
+    #[test]
+    fn included_services_keep_their_folder_and_paths_stay_inside_the_project() {
+        let outside = project(
+            "outside",
+            &[(
+                "compose.yaml",
+                "services:\n  far:\n    volumes: [\"./site:/site:ro\"]\n",
+            )],
+        );
+        let dir = project(
+            "inside",
+            &[
+                ("compose.yaml", "include: [./docs/compose.yaml]\nservices:\n  app:\n    image: a:1\n"),
+                ("docs/compose.yaml", "services:\n  docs:\n    volumes: [\"./public:/site:ro\"]\n    labels:\n      tag: \"${SF_T_TAG}\"\n"),
+                ("docs/.env", "SF_T_TAG=from-docs\n"),
+            ],
+        );
+        let ProjectFile::Compose(file) = load(&dir, false).unwrap() else {
+            panic!("not a Compose file");
+        };
+        let names: Vec<(&str, PathBuf)> = file
+            .services
+            .iter()
+            .map(|s| (s.name.as_str(), s.dir.clone()))
+            .collect();
+        assert_eq!(names, [("docs", dir.join("docs")), ("app", dir.clone())]);
+        assert_eq!(file.services[0].raw["labels"]["tag"], json!("from-docs"));
+        assert!(file.unset.is_empty());
+        let escapes = |yaml: String| {
+            std::fs::write(dir.join("compose.yaml"), yaml).unwrap();
+            let e = load(&dir, false).unwrap_err();
+            assert_eq!(e.code, E_PATH_ESCAPE, "{}", e.detail);
+            assert!(e
+                .detail
+                .ends_with("is outside the project directory (pass --allow-outside to allow it)"));
+        };
+        let far = outside.join("compose.yaml").display().to_string();
+        escapes(format!("include: [\"{far}\"]\nservices: {{}}\n"));
+        escapes("include: [../elsewhere.yaml]\nservices: {}\n".to_string());
+        escapes(
+            "include:\n  - path: ./docs/compose.yaml\n    project_directory: ..\nservices: {}\n"
+                .to_string(),
+        );
+        escapes(format!(
+            "services:\n  a:\n    extends: {{ service: far, file: \"{far}\" }}\n"
+        ));
+        std::os::unix::fs::symlink(&far, dir.join("link.yaml")).unwrap();
+        escapes("include: [./link.yaml]\nservices: {}\n".to_string());
+        // --allow-outside: the included service keeps its own folder, and the extended one's
+        // relative path is made absolute there.
+        std::fs::write(
+            dir.join("compose.yaml"),
+            format!("include: [\"{far}\"]\nservices:\n  near:\n    extends: {{ service: far, file: \"{far}\" }}\n"),
+        )
+        .unwrap();
+        let ProjectFile::Compose(file) = load(&dir, true).unwrap() else {
+            panic!("not a Compose file");
+        };
+        assert_eq!(file.services[0].dir, outside);
+        assert_eq!(
+            file.services[1].raw["volumes"],
+            json!([format!("{}:/site:ro", outside.join("site").display())])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
 }

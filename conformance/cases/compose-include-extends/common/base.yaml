@@ -1,0 +1,8 @@
+services:
+  plain:
+    image: nginx:alpine
+    volumes: ["./public:/usr/share/nginx/html:ro"]
+  site:
+    extends: plain
+    labels:
+      dev.sitefile.site: "true"
