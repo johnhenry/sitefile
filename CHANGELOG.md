@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Compose files: YAML anchors and merge keys, `${VAR}` interpolation with `.env`, and service names on the
-  command line** (johnhenry/sitefile#359 steps 1 to 3, PR #PRNUM):
+  command line** (johnhenry/sitefile#359 steps 1 to 3, PR #361):
   - **The YAML reader reads anchors, aliases and `<<` merge keys** (`&name`, `*name`, `<<: *name`,
     `<<: [*a, *b]`), in both implementations, so they work wherever YAML is read: Compose files (the usual `x-`
     block of shared settings), servers files, `sitefile.bake.yaml`, frontmatter and `IMPORT … AS yaml`. This
