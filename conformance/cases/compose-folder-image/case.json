@@ -1,0 +1,21 @@
+{
+  "steps": [
+    ["build", "${CTX}/theme", "-t", "theme:1", "--no-lockfile"],
+    ["ps", "-f", "${CTX}/compose.yaml"],
+    ["up", "-f", "${CTX}/compose.yaml"],
+    ["ps", "-f", "${CTX}/compose.yaml", "--json"],
+    ["up", "-f", "${CTX}/compose.yaml"],
+    ["down", "-f", "${CTX}/compose.yaml"],
+    ["up", "-f", "${CTX}/old.yaml"],
+    ["ps", "-f", "${CTX}/old.yaml", "--json"],
+    ["down", "-f", "${CTX}/old.yaml"],
+    ["up", "-f", "${CTX}/sitefile.servers.yaml", "--export", "compose"]
+  ],
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    ["\\([0-9a-f]{12}\\)", "(ID)"],
+    ["\\b[0-9a-f]{12}\\b", "ID"],
+    ["127\\.0\\.0\\.1:\\d+", "127.0.0.1:PORT"]
+  ]
+}

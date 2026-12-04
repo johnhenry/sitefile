@@ -1,0 +1,3 @@
+# sitefile=1
+COPY ./public/ /
+EXPORT / AS directory

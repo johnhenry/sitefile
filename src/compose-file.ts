@@ -14,7 +14,10 @@ import { SitefileError } from './errors.js';
  *   app:
  *     build: ./app                        # a context with a recipe: built, served and rebuilt on change
  *   notes:
- *     volumes: ["./notes:/site:ro"]       # a folder (or archive file) served as it is
+ *     image: nginx:alpine                 # what a container engine would run; never pulled here
+ *     volumes: ["./notes:/usr/share/nginx/html:ro"]   # a folder (or archive file) served as it is
+ *     labels:
+ *       dev.sitefile.site: "true"
  *   db:
  *     image: postgres:16                  # not a site: left for a container engine
  * ```
@@ -37,6 +40,16 @@ export const COMPOSE_LABELS = {
   /** `true` or `morph`, `full`, `false`, as `serve --reload […]`. */
   reload: 'dev.sitefile.serve.reload',
 } as const;
+
+/**
+ * What `up --export compose` writes beside a folder's bind mount so that the file is a valid Compose project
+ * for a container engine (issue #358): a stock static file server and its web root. sitefile serves the bind
+ * mount itself and never pulls or runs the image.
+ */
+export const COMPOSE_FOLDER_IMAGE = 'nginx:alpine';
+export const COMPOSE_FOLDER_TARGET = '/usr/share/nginx/html';
+/** The port the stock image listens on. */
+export const COMPOSE_FOLDER_PORT = 80;
 
 const LABEL_NAMES: readonly string[] = [COMPOSE_LABELS.site, COMPOSE_LABELS.spa, COMPOSE_LABELS.isolate, COMPOSE_LABELS.reload];
 const LABEL_PREFIX = 'dev.sitefile.';
@@ -395,6 +408,14 @@ export function composeSite(file: ComposeFile, s: ComposeService): ComposeSite {
   return { name: s.name, image: s.image, build, folder, publish, spa, isolate, reload, ignored };
 }
 
+/**
+ * Whether a site service is one a container engine would refuse: it serves a folder and names neither an
+ * `image` nor a `build` (`docker compose` rejects the whole file for that; issue #358).
+ */
+export function composeFolderOnly(s: ComposeService, site: ComposeSite): boolean {
+  return site.folder !== undefined && site.image === undefined && (s.raw['build'] === undefined || s.raw['build'] === null);
+}
+
 /** A YAML key or scalar: plain when that is unambiguous, else double-quoted. */
 function yamlName(s: string): string {
   return /^[A-Za-z_][A-Za-z0-9_-]*$/.test(s) && !/^(true|false|null|yes|no|on|off|y|n)$/i.test(s) ? s : JSON.stringify(s);
@@ -410,22 +431,27 @@ export interface ExportedServer {
 
 /**
  * The servers of a servers file as a Compose file (`sitefile up --export compose`): a path is a folder under
- * `volumes` (mounted read-only at `/site`, a path no site reads), anything else an `image`; `publish` becomes
- * one `ports` entry with the same published and target port; every service carries `dev.sitefile.site`.
+ * `volumes`, mounted read-only at the web root of a stock static file server named as the `image`
+ * ({@link COMPOSE_FOLDER_IMAGE}; a container engine needs one, sitefile serves the folder itself and never
+ * pulls it); anything else is an `image`. `publish` becomes one `ports` entry (the target is the stock
+ * image's port for a folder, the published port otherwise); every service carries `dev.sitefile.site`.
  */
 export function composeFromServers(servers: readonly ExportedServer[]): string {
   const lines = ['services:'];
   for (const s of servers) {
     lines.push(`  ${yamlName(s.name)}:`);
-    if (/^(\.\.?|~.*|\.\.?\/.*|\/.*|.*\/)$/.test(s.source)) {
+    const folder = /^(\.\.?|~.*|\.\.?\/.*|\/.*|.*\/)$/.test(s.source);
+    if (folder) {
       // `dist/` and `~x` are relative to the file, as `./dist/` and `./~x` are.
       const source = isPath(s.source) ? s.source : `./${s.source}`;
-      if (source.includes(':')) lines.push('    volumes:', '      - type: bind', `        source: ${JSON.stringify(source)}`, '        target: /site', '        read_only: true');
-      else lines.push('    volumes:', `      - ${JSON.stringify(`${source}:/site:ro`)}`);
+      lines.push(`    image: ${JSON.stringify(COMPOSE_FOLDER_IMAGE)}`);
+      if (source.includes(':')) lines.push('    volumes:', '      - type: bind', `        source: ${JSON.stringify(source)}`, `        target: ${COMPOSE_FOLDER_TARGET}`, '        read_only: true');
+      else lines.push('    volumes:', `      - ${JSON.stringify(`${source}:${COMPOSE_FOLDER_TARGET}:ro`)}`);
     } else lines.push(`    image: ${JSON.stringify(s.source)}`);
     if (s.bind !== undefined) {
       const host = s.bind.host.includes(':') ? `[${s.bind.host}]` : s.bind.host;
-      lines.push('    ports:', `      - ${JSON.stringify(s.bind.port === 0 ? `${host}::80` : `${host}:${s.bind.port}:${s.bind.port}`)}`);
+      const target = folder ? COMPOSE_FOLDER_PORT : s.bind.port;
+      lines.push('    ports:', `      - ${JSON.stringify(s.bind.port === 0 ? `${host}::${COMPOSE_FOLDER_PORT}` : `${host}:${s.bind.port}:${target}`)}`);
     }
     lines.push('    labels:', `      ${COMPOSE_LABELS.site}: "true"`);
     if (s.spa) lines.push(`      ${COMPOSE_LABELS.spa}: "true"`);

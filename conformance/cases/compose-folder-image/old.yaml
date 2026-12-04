@@ -1,0 +1,4 @@
+# The form before issue #358: a folder with no image. Still served; a container engine refuses the file.
+services:
+  notes:
+    volumes: ["./notes:/site:ro"]
