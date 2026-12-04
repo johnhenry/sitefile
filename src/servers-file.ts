@@ -3,7 +3,7 @@ import path from 'node:path';
 import { SitefileError } from './errors.js';
 import type { InterpolationState } from './compose-env.js';
 import { loadComposeDocument } from './compose-include.js';
-import { COMPOSE_FILES, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
+import { COMPOSE_FILES, composeNamesOnly, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
 import { parseYaml } from './yaml.js';
 
 /**
@@ -122,8 +122,8 @@ export interface ProjectOptions {
   /** `--env-file` paths, for a Compose file's variables (none: `.env` beside the file). */
   readonly envFiles?: readonly string[];
   /**
-   * false: a Compose file's values are taken as written and its `include` and `extends` are not followed
-   * (`down`, which reads only names). Default true.
+   * false: a Compose file is read for the names of its own services only, and nothing in it is checked,
+   * interpolated or followed (`down`). Default true.
    */
   readonly interpolate?: boolean;
   /** `--allow-outside`: `include` and `extends.file` may name files outside the Compose file's directory. */
@@ -140,7 +140,7 @@ export async function loadProjectFile(file: string, options: ProjectOptions = {}
   const value = await readDefinition(file);
   const dir = path.dirname(path.resolve(file));
   if (!isComposeDefinition(value)) return { kind: 'servers', file: parseServersDefinition(value, file, dir) };
-  if (options.interpolate === false) return { kind: 'compose', file: parseComposeDefinition(value, file, dir) };
+  if (options.interpolate === false) return { kind: 'compose', file: composeNamesOnly(value, file, dir) };
   const state: InterpolationState = { unset: [] };
   const doc = await loadComposeDocument(file, dir, value, { envFiles: options.envFiles ?? [], allowOutside: options.allowOutside ?? false, state, read: readDefinition });
   return { kind: 'compose', file: { ...parseComposeDefinition(doc.value, file, dir, doc.dirs), unset: state.unset, composeProfiles: doc.lookup('COMPOSE_PROFILES') } };

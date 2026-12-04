@@ -78,6 +78,9 @@ const BUILD_KEYS: [&str; 4] = ["context", "dockerfile", "target", "args"];
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComposeService {
     pub name: String,
+    /// The directory its relative paths are resolved against: the file's, or an included file's
+    /// project directory.
+    pub dir: PathBuf,
     /// The service as written.
     pub raw: Map<String, Value>,
     /// `image` as written.
@@ -134,6 +137,8 @@ pub struct ComposeBuild {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComposeSite {
     pub name: String,
+    /// The directory `folder` and `build.context` are relative to.
+    pub dir: PathBuf,
     pub image: Option<String>,
     pub build: Option<ComposeBuild>,
     /// The folder (or archive file) under `volumes`, as written, relative to the file.
@@ -237,6 +242,49 @@ fn names_of(raw: Option<&Value>) -> Option<Vec<String>> {
 
 /// Check the shape of a parsed Compose file.
 pub fn parse_compose_definition(value: &Value, label: &str, dir: &Path) -> Result<ComposeFile> {
+    parse_compose_definition_in(value, label, dir, &[])
+}
+
+/// A Compose file read for the names of its services only, with nothing checked (`down`): a file
+/// that `up` would refuse, or whose included files are gone, can still be used to stop what it
+/// started.
+pub fn compose_names_only(value: &Value, label: &str, dir: &Path) -> ComposeFile {
+    let services = value
+        .get("services")
+        .and_then(Value::as_object)
+        .map(|raw| {
+            raw.keys()
+                .map(|name| ComposeService {
+                    name: name.clone(),
+                    dir: dir.to_path_buf(),
+                    raw: Map::new(),
+                    image: None,
+                    site: None,
+                    labels: Vec::new(),
+                    profiles: Vec::new(),
+                    depends_on: Vec::new(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ComposeFile {
+        label: label.to_string(),
+        dir: dir.to_path_buf(),
+        services,
+        ignored: Vec::new(),
+        unset: Vec::new(),
+        compose_profiles: None,
+    }
+}
+
+/// [`parse_compose_definition`]; `dirs` gives the directory of the services that came from an
+/// included file (`compose_include.rs`).
+pub fn parse_compose_definition_in(
+    value: &Value,
+    label: &str,
+    dir: &Path,
+    dirs: &[(String, PathBuf)],
+) -> Result<ComposeFile> {
     let Value::Object(top) = value else {
         return fail(
             label,
@@ -284,6 +332,11 @@ pub fn parse_compose_definition(value: &Value, label: &str, dir: &Path) -> Resul
         };
         let mut service = ComposeService {
             name: name.clone(),
+            dir: dirs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, d)| d.clone())
+                .unwrap_or_else(|| dir.to_path_buf()),
             raw: m.clone(),
             image,
             site: None,
@@ -820,6 +873,7 @@ pub fn compose_site(file: &ComposeFile, s: &ComposeService) -> Result<ComposeSit
     }
     Ok(ComposeSite {
         name: s.name.clone(),
+        dir: s.dir.clone(),
         image: s.image.clone(),
         build,
         folder,

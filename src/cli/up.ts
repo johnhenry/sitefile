@@ -111,7 +111,7 @@ async function isSiteImage(store: Store, ref: string): Promise<boolean> {
  * `image` when it is a site image of the local store (nothing is pulled to find out), and a service with
  * neither when it lists a volume.
  */
-async function isSite(store: Store, file: ComposeFile, s: ComposeService): Promise<boolean> {
+async function isSite(store: Store, s: ComposeService): Promise<boolean> {
   if (s.site !== undefined) return s.site;
   if (s.raw['build'] !== undefined && s.raw['build'] !== null) {
     const context = composeBuildContext(s);
@@ -122,7 +122,7 @@ async function isSite(store: Store, file: ComposeFile, s: ComposeService): Promi
 }
 
 /** What a site service serves: its folder, else its build (built in memory, rebuilt on change), else its image. */
-async function composeServe(store: Store, file: ComposeFile, site: ComposeSite): Promise<Serve> {
+async function composeServe(store: Store, site: ComposeSite): Promise<Serve> {
   const options = { spa: site.spa, ...(site.isolate ? { isolate: site.isolate } : {}), ...(site.reload ? { reload: site.reload } : {}) };
   if (site.folder !== undefined) return { ...(await resolveSource(store, path.resolve(site.dir, site.folder))), ...options };
   if (site.build) {
@@ -168,7 +168,7 @@ async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
   const ignored = [...file.ignored];
   const folderOnly: string[] = [];
   for (const s of file.services) {
-    if (!(await isSite(store, file, s))) {
+    if (!(await isSite(store, s))) {
       rows.push({ name: s.name, shown: s.image ?? composeBuildContext(s) ?? '', site: false });
       skipped.push({ name: s.name, shown: `${s.name} (${composeDescribe(s)})` });
       continue;
@@ -178,7 +178,7 @@ async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
     if (composeFolderOnly(s, site)) folderOnly.push(s.name);
     const shown = site.folder ?? site.build?.context ?? (site.image as string);
     rows.push({ name: s.name, shown, site: true });
-    sites.push({ name: s.name, shown, publish: site.publish, profiles: s.profiles, dependsOn: s.dependsOn, resolve: () => composeServe(store, file, site) });
+    sites.push({ name: s.name, shown, publish: site.publish, profiles: s.profiles, dependsOn: s.dependsOn, resolve: () => composeServe(store, site) });
   }
   return { label: file.label, what: 'service', compose: file, rows, sites, skipped, ignored, folderOnly };
 }

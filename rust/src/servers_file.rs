@@ -10,10 +10,12 @@
 //!     spa: true               # as serve --spa (default false)
 //! ```
 
-use crate::compose_env::{compose_environment, interpolate_value, InterpolationState};
+use crate::compose_env::InterpolationState;
 use crate::compose_file::{
-    is_compose_definition, parse_compose_definition, ComposeFile, COMPOSE_FILES,
+    compose_names_only, is_compose_definition, parse_compose_definition_in, ComposeFile,
+    COMPOSE_FILES,
 };
+use crate::compose_include::{load_compose_document, IncludeOptions};
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::values::js_string_of;
 use crate::yaml::parse_yaml;
@@ -213,12 +215,15 @@ pub enum ProjectFile {
 /// A Compose file's string values are interpolated (`${VAR}`, issue #359; `compose_env.rs`) with
 /// the variables of the environment and of `env_files` (the `--env-file` paths; none: `.env` beside
 /// the file): an invalid `$` or a required variable that is missing is `E_DATA` naming the file and
-/// the value's path. With `interpolate` false they are taken as written (`down`, which reads only
-/// names). A servers file's values are always taken as written.
+/// the value's path, and its `include` and `extends` are followed (`compose_include.rs`; with
+/// `allow_outside` also to files outside its directory). With `interpolate` false the file is read
+/// for the names of its own services only, and nothing in it is checked, interpolated or followed
+/// (`down`). A servers file's values are always taken as written.
 pub fn load_project_file(
     file: &str,
     env_files: &[String],
     interpolate: bool,
+    allow_outside: bool,
 ) -> Result<ProjectFile> {
     let value = read_definition(file)?;
     let dir = dir_of(file);
@@ -228,19 +233,18 @@ pub fn load_project_file(
         )?));
     }
     if !interpolate {
-        return Ok(ProjectFile::Compose(parse_compose_definition(
-            &value, file, &dir,
-        )?));
+        return Ok(ProjectFile::Compose(compose_names_only(&value, file, &dir)));
     }
     let mut state = InterpolationState::default();
-    // The default env file is named as the Compose file is: `.env` in the same directory.
-    let default_label = format!("{}.env", &file[..file.rfind('/').map_or(0, |i| i + 1)]);
-    let env = compose_environment(&dir, &default_label, env_files, &mut state)?;
-    let resolved = interpolate_value(&value, &env, &mut state, "")
-        .map_err(|(at, detail)| SitefileError::plain(E_DATA, format!("{file}: {at}: {detail}")))?;
-    let mut compose = parse_compose_definition(&resolved, file, &dir)?;
+    let options = IncludeOptions {
+        env_files,
+        allow_outside,
+        read: &read_definition,
+    };
+    let doc = load_compose_document(file, &dir, &value, &options, &mut state)?;
+    let mut compose = parse_compose_definition_in(&doc.value, file, &dir, &doc.dirs)?;
     compose.unset = state.unset;
-    compose.compose_profiles = env.get("COMPOSE_PROFILES");
+    compose.compose_profiles = doc.env.get("COMPOSE_PROFILES");
     Ok(ProjectFile::Compose(compose))
 }
 

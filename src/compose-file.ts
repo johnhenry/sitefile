@@ -199,6 +199,16 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
   return { label, dir, services, ignored, unset: [], composeProfiles: undefined };
 }
 
+/**
+ * A Compose file read for the names of its services only, with nothing checked (`down`): a file that `up`
+ * would refuse, or whose included files are gone, can still be used to stop what it started.
+ */
+export function composeNamesOnly(value: unknown, label: string, dir: string): ComposeFile {
+  const raw = isMapping(value) ? value['services'] : undefined;
+  const services = Object.keys(isMapping(raw) ? raw : {}).map((name): ComposeService => ({ name, dir, raw: {}, image: undefined, site: undefined, labels: new Map(), profiles: [], dependsOn: [] }));
+  return { label, dir, services, ignored: [], unset: [], composeProfiles: undefined };
+}
+
 /** The first dependency cycle, as `a, b, a`, searching services in file order and dependencies as written. */
 function findCycle(services: readonly ComposeService[]): string[] | undefined {
   const done = new Set<string>();
