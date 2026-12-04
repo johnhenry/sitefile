@@ -294,6 +294,7 @@ the lockfile changed. `build` and `inspect` accept `--vendor-dir <dir>` to read 
 ```bash
 sitefile vendor                          # once, online
 sitefile build --frozen-lockfile         # later: no network needed, no --allow-* flags
+```
 
 ## Checking pins: `outdated`
 
@@ -316,6 +317,7 @@ base    BASE  docker.io/library/nginx:1.25-alpine  05b54105b541  lockfile   05b5
 
 Digests are shortened to 12 hex digits (`--json` has them in full); an `error` row is followed by a
 `name: error[CODE]: message` line. The exit code is 0 whatever the statuses are.
+
 ### Build target: `--target <stage>`
 
 Like `docker build --target`, `--target <stage>` builds up to a **named** stage (`FROM … AS name` or

@@ -13,8 +13,10 @@ on:
 
 jobs:
   # TypeScript reference implementation: typecheck, the node:test suite
-  # (including the packfile interop test and, on ubuntu-latest, the three
-  # container-engine tests, which need Docker), and the npm tarball's file list.
+  # (including the packfile interop test and, on ubuntu-latest, the eight
+  # container-engine tests, which need Docker: three in test/engine.test.ts and
+  # the five of test/frontend.test.ts, which also need buildx), the examples,
+  # and the npm tarball's file list.
   test:
     uses: johnhenry/workflows/.github/workflows/ci.yml@v1
     with:
