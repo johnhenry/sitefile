@@ -196,10 +196,11 @@ export function parseEnvFile(text: string, file: string, lookup: Lookup, state: 
 /**
  * The variables of a Compose file: the process environment first, then the env files. `envFiles` are the
  * `--env-file` paths (a later one wins; a missing one is `E_NOT_FOUND`); with none, `.env` in `dir` (the
- * Compose file's directory) when it exists, named `defaultLabel` in messages.
+ * Compose file's directory) when it exists, named `defaultLabel` in messages. `base` is what comes before
+ * the env files: the process environment, or for an included file the including file's variables.
  */
-export async function composeEnvironment(dir: string, defaultLabel: string, envFiles: readonly string[], state: InterpolationState, env: NodeJS.ProcessEnv = process.env): Promise<Lookup> {
-  const fromProcess: Lookup = (name) => env[name];
+export async function composeEnvironment(dir: string, defaultLabel: string, envFiles: readonly string[], state: InterpolationState, base: Lookup | NodeJS.ProcessEnv = process.env): Promise<Lookup> {
+  const fromProcess: Lookup = typeof base === 'function' ? base : (name) => base[name];
   const vars = new Map<string, string>();
   if (envFiles.length === 0) {
     const text = await readFile(path.join(dir, '.env'), 'utf8').catch(() => undefined);

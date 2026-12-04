@@ -74,7 +74,7 @@ interface Plan {
 async function open(v: Record<string, unknown>, interpolate = true): Promise<{ file: ProjectFile; project: string }> {
   const name = await findServersFile(str(v.file as string | undefined));
   const envFiles = strs(v['env-file'] as string | string[] | undefined);
-  const file = await loadProjectFile(name, { envFiles, interpolate });
+  const file = await loadProjectFile(name, { envFiles, interpolate, allowOutside: v['allow-outside'] === true });
   if (file.kind === 'servers' && envFiles.length > 0) usage(`--env-file needs a Compose file; '${file.file.label}' is a servers file`);
   // One line for each variable that is not set and has no default, before anything is made of the values.
   if (file.kind === 'compose') for (const unset of file.file.unset) warn(`${file.file.label}: the variable ${unset} is not set: an empty string is used`);
@@ -115,7 +115,7 @@ async function isSite(store: Store, file: ComposeFile, s: ComposeService): Promi
   if (s.site !== undefined) return s.site;
   if (s.raw['build'] !== undefined && s.raw['build'] !== null) {
     const context = composeBuildContext(s);
-    return context !== undefined && !composeBuildNamesFile(s) && findRecipeName(path.resolve(file.dir, context)) !== undefined;
+    return context !== undefined && !composeBuildNamesFile(s) && findRecipeName(path.resolve(s.dir, context)) !== undefined;
   }
   if (s.image !== undefined) return isSiteImage(store, s.image);
   return composeHasVolumes(s);
@@ -124,10 +124,10 @@ async function isSite(store: Store, file: ComposeFile, s: ComposeService): Promi
 /** What a site service serves: its folder, else its build (built in memory, rebuilt on change), else its image. */
 async function composeServe(store: Store, file: ComposeFile, site: ComposeSite): Promise<Serve> {
   const options = { spa: site.spa, ...(site.isolate ? { isolate: site.isolate } : {}), ...(site.reload ? { reload: site.reload } : {}) };
-  if (site.folder !== undefined) return { ...(await resolveSource(store, path.resolve(file.dir, site.folder))), ...options };
+  if (site.folder !== undefined) return { ...(await resolveSource(store, path.resolve(site.dir, site.folder))), ...options };
   if (site.build) {
     const b = site.build;
-    const dir = path.resolve(file.dir, b.context);
+    const dir = path.resolve(site.dir, b.context);
     if (!(await fs.stat(dir).then((st) => st.isDirectory(), () => false))) throw new SitefileError('E_NOT_FOUND', `build context '${b.context}' is not a directory`);
     const sitefile = b.recipe !== undefined ? path.resolve(dir, b.recipe) : undefined;
     if (sitefile === undefined) resolveRecipe(dir);
@@ -225,23 +225,25 @@ function sameConfig(cur: ServerState, w: DetachedServe): boolean {
 }
 
 const FILE_FLAG = '-f, --file <path>   servers file or Compose file (default: sitefile.servers.yaml, .yml or .json, else compose.yaml, here)';
+const OUTSIDE_FLAG = '--allow-outside     include and extends of a Compose file may name files outside its directory';
 const ENV_FILE_FLAG = '--env-file <path>   variables for a Compose file, instead of .env beside it (repeatable; the environment wins)';
 
 const up: Command = {
   name: 'up',
   summary: 'start the servers of a servers file or Compose file (detached; idempotent)',
-  usage: 'up [-f file] [--env-file path] [--profile name] [--strict] [--export compose] [--time secs] [name…]',
+  usage: 'up [-f file] [--env-file path] [--allow-outside] [--profile name] [--strict] [--export compose] [--time secs] [name…]',
   description:
-    "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file.\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
+    "Start every server of the servers file in the background, as serve -d would, named by its key. Running again\nis safe: a server that is running with the same source, address and options is left alone, an exited one is\nrestarted, and one whose entry changed is replaced. Every source is checked before anything starts. A server\nwith the same name that this file did not start is refused (remove it with \"sitefile rm <name>\").\n\nThe file may be a Compose file (a services key): image, build, ports, labels, profiles, depends_on and volumes\nare read. A service that is not a site is left for a container engine and named in one line (an error with\n--strict). A service is a site when its dev.sitefile.site label says so; without the label, when its image is\na site image of the local store, its build context holds a recipe, or it has only a folder under volumes.\n${VAR}, ${VAR:-default} and the other Compose forms are replaced in its values, from the environment and then\nfrom .env beside the file; include and extends are followed (inside the file's directory, unless --allow-outside).\n\nWith names, only those servers are started; in a Compose file, also the services they depend on.",
   flags: [
     FILE_FLAG,
     ENV_FILE_FLAG,
+    OUTSIDE_FLAG,
     '--profile <name>    also start Compose services with this profile (repeatable; * for all; also COMPOSE_PROFILES)',
     '--strict            a Compose service that is not a site is an error',
     '--export compose    print the servers file as a Compose file and start nothing',
     '--time <secs>       grace period before SIGKILL when a server is replaced (default 5)',
   ],
-  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, time: { type: 'string' }, profile: { type: 'string', multiple: true }, strict: { type: 'boolean' }, export: { type: 'string' } },
+  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, 'allow-outside': { type: 'boolean' }, time: { type: 'string' }, profile: { type: 'string', multiple: true }, strict: { type: 'boolean' }, export: { type: 'string' } },
   async run(v, pos) {
     const grace = graceOf(v);
     const format = str(v.export);
@@ -383,11 +385,11 @@ const down: Command = {
 const ps: Command = {
   name: 'ps',
   summary: 'list the servers of a servers file or Compose file',
-  usage: 'ps [-f file] [--env-file path] [--json] [name…]',
+  usage: 'ps [-f file] [--env-file path] [--allow-outside] [--json] [name…]',
   description:
     'List the servers of the servers file in file order: running, exited, or not created (never started by "sitefile up"),\nthen servers it started that are no longer listed in it. For a Compose file, a service that is not a site is listed\nas left for a container engine. With names, only those rows.',
-  flags: [FILE_FLAG, ENV_FILE_FLAG, '--json              machine-readable output'],
-  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, json: { type: 'boolean' } },
+  flags: [FILE_FLAG, ENV_FILE_FLAG, OUTSIDE_FLAG, '--json              machine-readable output'],
+  options: { file: { type: 'string', short: 'f' }, 'env-file': { type: 'string', multiple: true }, 'allow-outside': { type: 'boolean' }, json: { type: 'boolean' } },
   async run(v, pos) {
     const { file: read, project } = await open(v);
     const store = await Store.open();
