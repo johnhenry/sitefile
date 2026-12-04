@@ -383,11 +383,12 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 		return llb.Local(name, append([]llb.LocalOption{llb.SessionID(bo.SessionID), llb.SharedKeyHint(name), llb.WithCustomName("[sitefile] load " + what)}, more...)...)
 	}
 	src := local(contextName, "the build context")
-	recipe := local(recipeName, "the recipe "+o.filename, llb.FollowPaths([]string{o.filename}))
+	// The recipe and the lockfile next to it (the CLI looks for Sitefile.lock there).
+	recipe := local(recipeName, "the recipe "+o.filename, llb.FollowPaths([]string{o.filename, "Sitefile.lock"}))
 	tools := llb.Image(image, llb.WithCustomName("[sitefile] the frontend image "+image))
 
-	// run is one step: the CLI, from this image, on the context. The context mount is writable
-	// but thrown away (Sitefile.lock is read; a new one is not kept).
+	// run is one step: the CLI, from this image, on the context. The context and recipe mounts
+	// are writable but thrown away (Sitefile.lock is read; a new one is not kept).
 	run := func(s step, name string, more ...llb.RunOption) (llb.State, error) {
 		conf, err := json.Marshal(s)
 		if err != nil {
@@ -399,7 +400,7 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 			llb.AddEnv("SITEFILE_HOME", "/var/cache/sitefile"),
 			llb.AddEnv("HOME", "/tmp"),
 			llb.AddMount(s.Context, src),
-			llb.AddMount("/recipe", recipe, llb.Readonly),
+			llb.AddMount("/recipe", recipe),
 			llb.AddMount("/var/cache/sitefile", llb.Scratch(), llb.AsPersistentCacheDir("sitefile-home", llb.CacheMountShared)),
 			llb.AddMount("/tmp", llb.Scratch(), llb.Tmpfs()),
 			llb.WithCustomName("[sitefile] " + name),
@@ -568,6 +569,8 @@ func build(ctx context.Context, c client.Client) (*client.Result, error) {
 			}
 			labels[labelBaseName] = base
 			labels[labelBaseDigest] = digest.String()
+			annotations[labelBaseName] = base
+			annotations[labelBaseDigest] = digest.String()
 			st = llb.Image(base, llb.Platform(pl), llb.WithCustomName("[sitefile] BASE "+base))
 		} else {
 			img["created"] = when.Format(time.RFC3339)
