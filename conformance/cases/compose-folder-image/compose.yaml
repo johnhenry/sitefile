@@ -1,0 +1,19 @@
+# A folder site, an image site and a database in one file that a container engine accepts too (issue #358).
+# sitefile serves ./docs itself and never pulls nginx:alpine.
+services:
+  docs:
+    image: nginx:alpine
+    volumes:
+      - ./docs:/usr/share/nginx/html:ro
+    ports:
+      - "127.0.0.1::80"
+    labels:
+      dev.sitefile.site: "true"
+  theme:
+    image: theme:1
+    labels:
+      dev.sitefile.site: "true"
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: example

@@ -2085,8 +2085,9 @@ services:
     build: ./app                          # a context with a Sitefile: built, served, rebuilt on change
     depends_on: [docs]                    # started after docs
   notes:
-    image: nginx                          # what a container engine would run; sitefile serves the folder
+    image: nginx:alpine                   # what a container engine would run; sitefile serves the folder
     volumes: ["./notes:/usr/share/nginx/html:ro"]
+    ports: ["8082:80"]
     labels:
       dev.sitefile.site: "true"
   db:
@@ -2114,6 +2115,26 @@ Left for a container engine: db (image postgres:16)
 
 The source of a site is its folder under `volumes` when it has one, else its `build`, else its `image`.
 
+**A folder service** is written with a stock static-server image beside the bind mount and the
+`dev.sitefile.site` label, as `notes` is above (johnhenry/sitefile#358). Compose requires every service to have
+an `image` or a `build`, so this is what makes one file work for both tools: `docker compose` runs
+`nginx:alpine` with the folder mounted read-only at its web root (`/usr/share/nginx/html`, container port 80),
+and `sitefile up` sees the label and the bind mount, serves the folder itself, and ignores the image: it is
+never looked up, pulled or run, and `ps` shows the folder as the site (`./notes` before the server exists, its
+real path after). The label is needed because `nginx:alpine` is not a site image. The two servers are not the
+same server: the stock image does not read `_redirects` or `_headers`, has no `--spa` fallback, and cannot
+serve an archive file, all of which sitefile does. When the folder holds a recipe, `build: ./notes` is the other
+form that is valid for both, with no image to name: sitefile builds and serves the recipe's output (a container
+engine would need a `Dockerfile` there to build anything).
+
+A folder with no `image` and no `build` (`volumes: ["./notes:/site:ro"]` alone) is still a site and is served
+as before. `docker compose` refuses the whole file for it (`service "notes" has neither an image nor a build
+context specified`), so `up` says so once on standard error, after everything resolved, and carries on:
+
+```
+note: compose.yaml: docker compose would reject this file: no image or build for notes (add "image: nginx:alpine" beside the folder; sitefile serves the folder and never pulls the image)
+```
+
 Labels, with the prefix of the image annotations (`dev.sitefile.*`):
 
 | Label | Values | As |
@@ -2127,8 +2148,8 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   is a site when its `image` is a site image of the local store (its manifest has the site layer the
   `dev.sitefile.*` annotations describe; nothing is pulled to find out), when its `build` context holds a
   recipe (and `build.dockerfile` names no other file), or when it has neither `image` nor `build` and lists a
-  volume. So an image that is not in the store yet needs the label to count, and `image: nginx` with a folder
-  mounted needs it too.
+  volume. So an image that is not in the store yet needs the label to count, and `image: nginx:alpine` with a
+  folder mounted needs it too.
 - **Everything else is left for a container engine.** `up` prints one line after the servers,
   `Left for a container engine: db (image postgres:16), worker (build ./worker)`, and exits 0; a file with no
   site at all prints only that line. Such a service is read no further than its name, labels, profiles and
@@ -2143,11 +2164,12 @@ Labels, with the prefix of the image annotations (`dev.sitefile.*`):
   project are as for a servers file; a changed label, port or build argument replaces the server. `down`
   removes every server the file started, whatever its profile.
 - `sitefile up --export compose [-f sitefile.servers.yaml]` prints the servers file as a Compose file and
-  starts nothing. A path becomes a folder under `volumes` (mounted read-only at `/site`), anything else an
-  `image`; `publish` becomes one `ports` entry; every service carries `dev.sitefile.site: "true"`, and `spa`
-  its label. Paths stay relative, so save the output next to the servers file. `up` reads the result back as
-  the same servers. It has no `image` for a folder, which `docker compose` requires. A `source: bucket:<name>`
-  is written as an `image`, which a Compose file does not serve (below).
+  starts nothing. A path becomes a folder service as above: `image: "nginx:alpine"` and the folder under
+  `volumes`, mounted read-only at `/usr/share/nginx/html`; anything else becomes an `image`. `publish` becomes
+  one `ports` entry (for a folder its target is 80, the stock image's port; a free port is written `host::80`);
+  every service carries `dev.sitefile.site: "true"`, and `spa` its label. Paths stay relative, so save the output
+  next to the servers file. `up` reads the result back as the same servers, and `docker compose config` accepts
+  it. A `source: bucket:<name>` is written as an `image`, which a Compose file does not serve (below).
 - Not read: anchors, aliases and `<<` merge keys (the YAML reader has none; such a file is `E_DATA` naming
   the line), variable interpolation (`${VAR}`), `include`, `extends`, `env_file`, and service names on the
   command line. A bucket as a volume source is left for a follow-up.

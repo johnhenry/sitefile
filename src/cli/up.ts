@@ -239,7 +239,6 @@ const up: Command = {
     const file = await planOf(store, read);
     if (v.strict && file.skipped.length > 0) throw new SitefileError('E_DATA', `${file.label}: --strict: not a site: ${file.skipped.join(', ')}`);
     warnIgnored(file);
-    noteFolderOnly(file);
     const compose = file.compose;
     const selected = compose ? file.sites.filter((s) => profileSelected(compose.services.find((x) => x.name === s.name)!, profiles)) : file.sites;
     const order = compose ? composeOrder(compose, selected.map((s) => s.name)) : selected.map((s) => s.name);
@@ -262,6 +261,8 @@ const up: Command = {
       const other = all.find((s) => s.name === w.name && s.project !== project);
       if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile rm ${w.name}"`);
     }
+    // Once everything resolved, so that a run that starts nothing prints its error alone.
+    noteFolderOnly(file);
     let failed = false;
     const notStarted: string[] = [];
     for (const w of wanted) {

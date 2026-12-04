@@ -1,0 +1,10 @@
+servers:
+  docs:
+    source: ./docs
+    publish: 127.0.0.1:8081
+  notes:
+    source: notes/
+    spa: true
+  theme:
+    source: theme:1
+    publish: 8082
