@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Docs: an audit of the documentation against the code (PR #PRNUM). No behaviour changes. Corrected: docs/CLI.md
+- Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said
   there was no Windows build and named Node 22; `up --help` (and two error messages, johnhenry/sitefile#367)
