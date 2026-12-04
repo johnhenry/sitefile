@@ -113,7 +113,7 @@ test('serverId, cache and mime: a value that would reach a header as it is throw
   assert.throws(() => createSiteHandler(t, { rewriteBase: {} } as never), usage('rewriteBase expects the production URL such as https://example.com/, got an object'));
 
   // Options of the wrong shape: each answered 500 to requests (lastModified: a Date, a number, a string), or for
-  // profile quietly stopped reading _redirects; all are refused when the handler is created.
+  // profile was accepted without complaint; all are refused when the handler is created.
   const fetch = async () => ({ bytes: enc('up') });
   const fullProfile = { htmlHandling: 'auto', redirectStatus: 301, siteFiles: true, notFound: 'nearest', slashHtml: 'redirect' };
   const shapes: [Record<string, unknown>, string][] = [
