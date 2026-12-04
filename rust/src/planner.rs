@@ -2911,7 +2911,10 @@ mod tests {
         let text = serde_json::to_string(&v).unwrap();
         assert!(text.starts_with(r#"{"file":"Sitefile","vars":{"N":3,"F":1.5},"imports":[{"name":"d","uri":"./d.json","location":{"kind":"local","path":"d.json"},"as":"json","span":{"file":"Sitefile","line":4,"column":1}}],"stages":[{"name":"s","base":{"kind":"scratch"},"operations":[{"kind":"COPY","source":{"kind":"import","name":"d","path":"/","span":{"file":"Sitefile","line":5,"column":18}},"dest":"/d.json","destIsDir":false,"overwrite":true,"#), "{text}");
         assert!(text.contains(r#"{"kind":"RENDER","template":{"kind":"inline","text":"x\n","delimiter":"T","bodyLine":7,"span":{"file":"Sitefile","line":6,"column":8}},"dest":"/a","escape":"none","overwrite":false,"#), "{text}");
-        assert!(text.ends_with(r#""export":"/"}"#), "{text}");
+        assert!(
+            text.ends_with(r#""export":"/","exportAs":{"format":"directory"}}"#),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2933,7 +2936,7 @@ mod tests {
         assert_eq!(t.target.as_deref(), Some("a"));
         assert!(serde_json::to_string(&t.validate_json())
             .unwrap()
-            .ends_with(r#""export":"/","target":"a"}"#));
+            .ends_with(r#""export":"/","exportAs":{"format":"zip"},"target":"a"}"#));
         assert_eq!(target_plan(p.clone(), "b").unwrap().stages.len(), 2);
         let e = target_plan(p, "c").unwrap_err();
         assert_eq!(
