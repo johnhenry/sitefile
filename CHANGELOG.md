@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **A BuildKit frontend: `docker build` builds a recipe with only Docker installed** (part of
-  johnhenry/sitefile#343, PR #PRNUM): `frontend/` is an image a build file names in a first-line
+  johnhenry/sitefile#343, PR #362): `frontend/` is an image a build file names in a first-line
   `# syntax=<image>` comment (or a build with `--build-arg BUILDKIT_SYNTAX=<image>`); BuildKit pulls it and it runs
   the `sitefile` binary on the build context, first `validate --json` and then `build`, in steps with no network.
   The result is an image of the site's files (on the recipe's `BASE`, under its `AT`), with the CLI's
@@ -16,7 +16,7 @@
   published yet**, so for now it is built from a checkout (`frontend/Dockerfile`, for `linux/amd64` and
   `linux/arm64`). The gateway client is a small Go program, confined to `frontend/` and built only inside Docker;
   it never reads a recipe. See [docs/DOCKER.md](docs/DOCKER.md#6-docker-build-with-only-docker-installed-the-buildkit-frontend).
-- **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #PRNUM): `exportAs` holds
+- **`validate --json` reports how the EXPORT is written** (johnhenry/sitefile#343, PR #362): `exportAs` holds
   the `format`, and the `base` (`BASE`), `root` (`AT`) and `key` (the secret id of `AS swbn KEY`) when the recipe
   gives them. Both implementations.
 - **`sitefile up -f compose.yaml`: `up`, `down` and `ps` read a Compose file** (johnhenry/sitefile#344, PR #357): the
