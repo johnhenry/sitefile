@@ -3,7 +3,7 @@ import path from 'node:path';
 import { SitefileError } from '../errors.js';
 import { formatUrl } from '../server.js';
 import { collectBuildArgs } from '../build-args.js';
-import { composeBuildContext, composeBuildNamesFile, composeDescribe, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
+import { COMPOSE_FOLDER_IMAGE, composeBuildContext, composeBuildNamesFile, composeDescribe, composeFolderOnly, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
 import { siteLayerIndices } from '../oci.js';
 import { findRecipeName, isFileSync, resolveRecipe } from '../recipe.js';
 import { isRunning, ServerRegistry, type ServerState, type WatchBuild } from '../servers.js';
@@ -62,6 +62,8 @@ interface Plan {
   readonly skipped: readonly string[];
   /** Compose keys that are not read, each once, in file order. */
   readonly ignored: readonly string[];
+  /** Compose site services that serve a folder and name no image or build, which a container engine refuses. */
+  readonly folderOnly: readonly string[];
 }
 
 /** The servers file or Compose file and its real path (the `project` its servers are recorded with). */
@@ -139,13 +141,14 @@ async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
   if (f.kind === 'servers') {
     const file = f.file;
     const sites = file.servers.map((s): Site => ({ name: s.name, shown: s.source, publish: s.publish, profiles: [], dependsOn: [], resolve: async () => ({ ...(await fileSource(store, file.dir, s.source)), spa: s.spa }) }));
-    return { label: file.label, what: 'server', compose: undefined, rows: sites.map((s) => ({ name: s.name, shown: s.shown, site: true })), sites, skipped: [], ignored: [] };
+    return { label: file.label, what: 'server', compose: undefined, rows: sites.map((s) => ({ name: s.name, shown: s.shown, site: true })), sites, skipped: [], ignored: [], folderOnly: [] };
   }
   const file = f.file;
   const rows: Array<{ name: string; shown: string; site: boolean }> = [];
   const sites: Site[] = [];
   const skipped: string[] = [];
   const ignored = [...file.ignored];
+  const folderOnly: string[] = [];
   for (const s of file.services) {
     if (!(await isSite(store, file, s))) {
       rows.push({ name: s.name, shown: s.image ?? composeBuildContext(s) ?? '', site: false });
@@ -154,16 +157,28 @@ async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
     }
     const site = composeSite(file, s);
     for (const k of site.ignored) if (!ignored.includes(k)) ignored.push(k);
+    if (composeFolderOnly(s, site)) folderOnly.push(s.name);
     const shown = site.folder ?? site.build?.context ?? (site.image as string);
     rows.push({ name: s.name, shown, site: true });
     sites.push({ name: s.name, shown, publish: site.publish, profiles: s.profiles, dependsOn: s.dependsOn, resolve: () => composeServe(store, file, site) });
   }
-  return { label: file.label, what: 'service', compose: file, rows, sites, skipped, ignored };
+  return { label: file.label, what: 'service', compose: file, rows, sites, skipped, ignored, folderOnly };
 }
 
 /** The `warning:` line for Compose keys that are not read: each key once, by name. */
 function warnIgnored(plan: Plan): void {
   if (plan.ignored.length > 0) warn(`${plan.label}: ignored (no meaning for a site): ${plan.ignored.join(', ')}`);
+}
+
+/**
+ * The `note:` line of `up` for folder services a container engine would refuse (issue #358): one line naming
+ * them and the fix. sitefile serves them all the same.
+ */
+function noteFolderOnly(plan: Plan): void {
+  if (plan.folderOnly.length === 0) return;
+  process.stderr.write(
+    `note: ${plan.label}: docker compose would reject this file: no image or build for ${plan.folderOnly.join(', ')} (add "image: ${COMPOSE_FOLDER_IMAGE}" beside the folder; sitefile serves the folder and never pulls the image)\n`,
+  );
 }
 
 /** `--profile` values and `COMPOSE_PROFILES` (comma-separated). */
@@ -224,6 +239,7 @@ const up: Command = {
     const file = await planOf(store, read);
     if (v.strict && file.skipped.length > 0) throw new SitefileError('E_DATA', `${file.label}: --strict: not a site: ${file.skipped.join(', ')}`);
     warnIgnored(file);
+    noteFolderOnly(file);
     const compose = file.compose;
     const selected = compose ? file.sites.filter((s) => profileSelected(compose.services.find((x) => x.name === s.name)!, profiles)) : file.sites;
     const order = compose ? composeOrder(compose, selected.map((s) => s.name)) : selected.map((s) => s.name);
