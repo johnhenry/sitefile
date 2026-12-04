@@ -288,7 +288,7 @@ const up: Command = {
     const all = await reg.all();
     for (const w of wanted) {
       const other = all.find((s) => s.name === w.name && s.project !== project);
-      if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile rm ${w.name}"`);
+      if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile server rm ${w.name}"`);
     }
     // Once everything resolved, so that a run that starts nothing prints its error alone.
     noteFolderOnly(file);

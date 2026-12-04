@@ -1,0 +1,7 @@
+{
+  "steps": [
+    ["serve", "-d", "--name", "app", "${CTX}/app"],
+    ["up", "-f", "${CTX}/sitefile.servers.yaml"]
+  ],
+  "expectError": [[1, "error[E_SERVER]: ${TMP}/ctx/sitefile.servers.yaml: a server named 'app' already exists and was not started from this file; remove it with \"sitefile server rm app\""]]
+}

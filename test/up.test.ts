@@ -160,7 +160,7 @@ test('up refuses a name it did not start, and starts nothing when an entry is ba
   assert.equal((await runCli(h, ['serve', '-d', '--name', 'app', path.join(dir, 'app')])).code, 0);
   let r = await runCli(h, ['up'], dir);
   assert.equal(r.code, 1);
-  assert.equal(r.stderr, `error[E_SERVER]: sitefile.servers.yaml: a server named 'app' already exists and was not started from this file; remove it with "sitefile rm app"\n`);
+  assert.equal(r.stderr, `error[E_SERVER]: sitefile.servers.yaml: a server named 'app' already exists and was not started from this file; remove it with "sitefile server rm app"\n`);
   assert.deepEqual((await psJson(h, dir)).map((x) => x.status), ['not created', 'not created']);
   // A missing directory, a bad publish: nothing starts.
   for (const [yaml, err] of [

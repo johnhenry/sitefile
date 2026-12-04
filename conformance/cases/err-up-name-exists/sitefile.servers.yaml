@@ -1,0 +1,5 @@
+servers:
+  docs:
+    source: ./docs
+  app:
+    source: ./app

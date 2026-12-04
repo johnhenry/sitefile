@@ -734,7 +734,10 @@ test('serve -d / servers / server logs|stop|restart|rm lifecycle with a real por
   // names are unique
   r = await runCli(home, ['serve', '-d', '--name', 'web', 'life']);
   assert.equal(r.code, 1);
-  assert.match(r.stderr, /error\[E_SERVER\].*already exists/);
+  // the command it names exists (johnhenry/sitefile#367: it said "sitefile rm web")
+  assert.equal(r.stderr, `error[E_SERVER]: a server named 'web' already exists; remove it with "sitefile server rm web"\n`);
+  assert.equal((await runCli(home, ['server', 'rm', '--help'])).code, 0);
+  assert.equal((await runCli(home, ['rm', 'web'])).stderr, "error: unknown command 'rm'\nRun 'sitefile --help' for usage.\n");
 
   // logs: one line per request
   r = await runCli(home, ['server', 'logs', 'web']);

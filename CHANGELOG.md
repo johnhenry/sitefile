@@ -16,6 +16,12 @@
   entry that is not a content type, and a handler used without it answers `500` and never writes the value (a
   line break in one used to start another header). The command line could not pass any of these: `--coep`,
   `--mime` and the Compose label were checked already.
+- **Error messages name `sitefile server rm`** (johnhenry/sitefile#367, PR #372): `serve -d --name` on a name that is taken
+  and `up` on a name it did not start said `remove it with "sitefile rm <name>"`, a command that does not exist.
+  Both now say `sitefile server rm <name>`, in both implementations. Every other command a message, a hint or the
+  documentation names was run with `--help` in both; the one more that does not exist, `sitefile login` in
+  docs/LANGUAGE.md, now names `$SITEFILE_REGISTRY_AUTH` and `docker login`. Conformance step cases can pin an
+  error line (`expectError`), since a message both implementations get wrong in the same way compares equal.
 - Docs: an audit of the documentation against the code (PR #370). No behaviour changes. Corrected: docs/CLI.md
   had an unclosed code fence that hid the `outdated` and `--target` headings (their links went nowhere), and
   the `EXPORT … FOR <host>` heading in docs/LANGUAGE.md did not have the anchor its links use; the README said

@@ -740,7 +740,7 @@ fn run_up(v: &Parsed) -> Result<i32> {
             return Err(SitefileError::plain(
                 E_SERVER,
                 format!(
-                    "{}: a server named '{name}' already exists and was not started from this file; remove it with \"sitefile rm {name}\"",
+                    "{}: a server named '{name}' already exists and was not started from this file; remove it with \"sitefile server rm {name}\"",
                     file.label
                 ),
             ));

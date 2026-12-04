@@ -7,6 +7,9 @@
 //            Step exit codes and `error[CODE]: …` lines must match.
 //   expect   [[step index, text], …]: that step's stdout must be exactly this text in both
 //            implementations (needs "stdout": true)
+//   expectError  [[step index, text], …]: that step's `error…` line (scrubbed) must be exactly this text in
+//            both implementations: for messages that name a command or a kind of file, which two
+//            implementations could get wrong in the same way
 //   scrub    [[regex, replacement], …] applied to every step's stdout and error line
 //            before they are compared (what legitimately differs: a Last-Modified time)
 //   outputs  [[path, kind], …] under ${OUT} compared after the steps succeed
@@ -139,6 +142,7 @@ export async function runNetworkCase(c, ctx) {
   const stepsSame = JSON.stringify(a.steps.map((s) => [s.code, s.error, s.stdout, s.stderr])) === JSON.stringify(b.steps.map((s) => [s.code, s.error, s.stdout, s.stderr]));
   // `expect`: [[step index, exact stdout], …] each implementation's step must print.
   const unexpected = (c.expect ?? []).flatMap(([i, text]) => ['ts', 'rust'].filter((impl) => r[impl].steps[i]?.stdout !== text).map((impl) => `${impl} step ${i} printed ${JSON.stringify(r[impl].steps[i]?.stdout)}, expected ${JSON.stringify(text)}`));
+  unexpected.push(...(c.expectError ?? []).flatMap(([i, text]) => ['ts', 'rust'].filter((impl) => r[impl].steps[i]?.error !== text).map((impl) => `${impl} step ${i} failed with ${JSON.stringify(r[impl].steps[i]?.error)}, expected ${JSON.stringify(text)}`)));
   const pass = unexpected.length === 0 && !b.spawnError && stepsSame && a.output?.digest === b.output?.digest && (!c.lock || a.lock === b.lock) && a.manifests === b.manifests && !(a.manifests ?? "").includes("=null");
   const detail = [];
   if (!pass) {

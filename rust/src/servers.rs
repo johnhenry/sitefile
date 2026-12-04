@@ -459,7 +459,7 @@ impl ServerRegistry {
                 return Err(SitefileError::plain(
                     E_SERVER,
                     format!(
-                        "a server named '{n}' already exists; remove it with \"sitefile rm {n}\""
+                        "a server named '{n}' already exists; remove it with \"sitefile server rm {n}\""
                     ),
                 ));
             }

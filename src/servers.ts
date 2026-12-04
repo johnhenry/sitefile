@@ -224,7 +224,7 @@ export class ServerRegistry {
     const all = await this.all();
     if (name !== undefined) {
       if (!NAME_RE.test(name)) throw new SitefileError('E_USAGE', `invalid server name '${name}' (letters, digits, '_', '.', '-')`);
-      if (all.some((s) => s.name === name)) throw new SitefileError('E_SERVER', `a server named '${name}' already exists; remove it with "sitefile rm ${name}"`);
+      if (all.some((s) => s.name === name)) throw new SitefileError('E_SERVER', `a server named '${name}' already exists; remove it with "sitefile server rm ${name}"`);
     }
     const id = randomBytes(6).toString('hex');
     return { id, name: name ?? `site-${id.slice(0, 6)}` };
