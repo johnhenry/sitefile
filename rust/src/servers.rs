@@ -325,6 +325,19 @@ pub struct ServerState {
     pub navigate_to_changed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_service_workers: bool,
+    /// `--attach` (#374): the attachments, in order, with module paths made absolute. Kept with
+    /// their `config` (this file is private, mode 0600); `servers --json` leaves the config out.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "crate::attach::attach_records"
+    )]
+    pub attach: Vec<crate::attach::AttachSpec>,
+    /// `--attach-memory` (MiB) and `--attach-timeout` (ms): the defaults of its attachments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_memory: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_timeout: Option<u64>,
     /// The requested bind address (port 0 = pick a free port).
     pub bind: Bind,
     pub host: String,
@@ -1501,6 +1514,11 @@ pub struct DetachedServe {
     pub build: Option<WatchBuild>,
     /// `-d --watch` page-script flags.
     pub page: WatchPage,
+    /// `--attach` (#374): module paths absolute ([`crate::attach::attach_resolved`]).
+    pub attach: Vec<crate::attach::AttachSpec>,
+    /// `--attach-memory`, `--attach-timeout`.
+    pub attach_memory: Option<usize>,
+    pub attach_timeout: Option<u64>,
     /// The servers file it belongs to (`sitefile up`), by real path.
     pub project: Option<String>,
 }
@@ -1551,6 +1569,9 @@ impl DetachedServe {
             build: None,
             page: WatchPage::default(),
             project: None,
+            attach: Vec::new(),
+            attach_memory: None,
+            attach_timeout: None,
         })
     }
 }
@@ -1657,6 +1678,9 @@ pub fn serve_detached_with(
         no_overlay: serve.watch && serve.page.no_overlay,
         navigate_to_changed: serve.watch && serve.page.navigate_to_changed,
         keep_service_workers: serve.watch && serve.page.keep_service_workers,
+        attach: serve.attach.clone(),
+        attach_memory: serve.attach_memory,
+        attach_timeout: serve.attach_timeout,
         host: serve.bind.host.clone(),
         port: serve.bind.port,
         bind: serve.bind.clone(),
