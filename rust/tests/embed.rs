@@ -538,3 +538,142 @@ fn detached_servers_serve_archive_files_and_reread_them_on_restart() {
     assert!(e.message().contains("notes.txt: not a recognized archive"));
     assert!(reg.all().unwrap().is_empty());
 }
+
+// ------------------------------------------------------------ Compose up, down and ps (#378)
+
+#[cfg(unix)]
+#[test]
+fn compose_files_are_planned_brought_up_listed_and_brought_down_as_data() {
+    use sitefile::compose_file::{is_site, is_site_image};
+    use sitefile::compose_up::{
+        self, project_plan, same_config, SiteKind, UpEvent, UpOptions, UpStatus,
+    };
+    use sitefile::servers_file::{load_project_file, ProjectFile};
+    use std::cell::RefCell;
+    isolate();
+    let t = Tmp::new();
+    t.write("proj/site/index.html", "<p>compose</p>");
+    t.write("proj/notes/index.html", "<p>notes</p>");
+    t.write(
+        "proj/compose.yaml",
+        "name: demo\nservices:\n  web:\n    image: nginx:alpine\n    volumes: [\"./site:/usr/share/nginx/html:ro\"]\n    labels:\n      dev.sitefile.site: \"true\"\n      com.example.team: docs\n  notes:\n    volumes: [\"./notes:/srv\"]\n  db:\n    image: postgres:16\n    depends_on: [web]\n",
+    );
+    let file_path = t.0.join("proj/compose.yaml").display().to_string();
+    let read = load_project_file(&file_path, &[], true, false).unwrap();
+    let ProjectFile::Compose(compose) = &read else {
+        panic!("a Compose file")
+    };
+    // The project's name, and labels sitefile does not know, are kept.
+    assert_eq!(compose.name.as_deref(), Some("demo"));
+    let web = &compose.services[0];
+    assert_eq!(
+        web.label("com.example.team"),
+        Some(&Some("docs".to_string()))
+    );
+    assert_eq!(web.label("missing"), None);
+
+    let reg = ServerRegistry::open(Some(Store::open(t.0.join("home")).unwrap())).unwrap();
+    // The site rule: the label, a folder alone, and an image that is not a site image of the store.
+    assert!(is_site(&reg.store, &compose.services[0]));
+    assert!(is_site(&reg.store, &compose.services[1]));
+    assert!(!is_site(&reg.store, &compose.services[2]));
+    assert!(!is_site_image(&reg.store, "postgres:16"));
+
+    let plan = project_plan(&reg.store, &read).unwrap();
+    assert_eq!(plan.what, "service");
+    assert_eq!(plan.names(), ["web", "notes", "db"]);
+    assert_eq!(
+        plan.rows
+            .iter()
+            .map(|r| r.shown.as_str())
+            .collect::<Vec<_>>(),
+        ["./site", "./notes", "postgres:16"]
+    );
+    assert!(plan.rows[2].site.is_none());
+    assert_eq!(plan.skipped.len(), 1);
+    assert_eq!(plan.skipped[0].shown, "db (image postgres:16)");
+    assert_eq!(plan.folder_only, ["notes"]);
+    let SiteKind::Service(web_site) = &plan.rows[0].site.as_ref().unwrap().kind else {
+        panic!("a service")
+    };
+    let serve = compose_up::compose_serve(&reg.store, web_site).unwrap();
+    assert!(matches!(serve.source, ServerSource::Dir { .. }));
+
+    let project = sitefile::platform::canonicalize(&file_path)
+        .unwrap()
+        .display()
+        .to_string();
+    let options = UpOptions {
+        names: vec!["web".into()],
+        grace: Duration::from_secs(5),
+        worker_exe: Some(Path::new(BIN)),
+        ..Default::default()
+    };
+    // Checks come first: an unknown name, and --strict with a service that is not a site.
+    let bad = UpOptions {
+        names: vec!["nope".into()],
+        ..options.clone()
+    };
+    let e = compose_up::up(&reg, &plan, &project, &bad, &|_| {}).unwrap_err();
+    assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
+    assert!(e
+        .message()
+        .contains("no such service: nope (services: web, notes, db)"));
+    let strict = UpOptions {
+        names: Vec::new(),
+        strict: true,
+        ..options.clone()
+    };
+    let e = compose_up::up(&reg, &plan, &project, &strict, &|_| {}).unwrap_err();
+    assert_eq!(e.code, ErrorCode::E_DATA);
+    assert!(reg.all().unwrap().is_empty(), "nothing started");
+
+    let events = RefCell::new(Vec::new());
+    let report = compose_up::up(&reg, &plan, &project, &options, &|e| {
+        events.borrow_mut().push(match e {
+            UpEvent::Ignored(_) => "ignored".to_string(),
+            UpEvent::FolderOnly(n) => format!("folder-only {}", n.join(",")),
+            UpEvent::Warning { name, .. } => format!("warning {name}"),
+            UpEvent::Service(o) => format!("service {}", o.name),
+        })
+    })
+    .unwrap();
+    assert_eq!(*events.borrow(), ["folder-only notes", "service web"]);
+    assert!(!report.failed());
+    assert_eq!(report.services.len(), 1);
+    let started = report.services[0].server.clone().unwrap();
+    assert!(matches!(report.services[0].status, UpStatus::Started));
+    assert_eq!(started.project.as_deref(), Some(project.as_str()));
+    assert!(get(&started.host, started.port, "/").contains("<p>compose</p>"));
+    assert!(report.skipped.is_empty(), "db was not asked for");
+
+    // Again: up to date, and the configuration is the same.
+    let again = compose_up::up(&reg, &plan, &project, &options, &|_| {}).unwrap();
+    assert!(matches!(again.services[0].status, UpStatus::UpToDate));
+    let mut wanted = serve.clone();
+    wanted.name = Some("web".into());
+    wanted.bind = parse_publish(None).unwrap();
+    wanted.project = Some(project.clone());
+    assert!(same_config(&started, &wanted));
+    wanted.spa = true;
+    assert!(!same_config(&started, &wanted));
+
+    let rows = compose_up::ps(&reg, &plan, &project, &[]).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.name.as_str(), r.status.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("web", "running"),
+            ("notes", "not created"),
+            ("db", "left for a container engine")
+        ]
+    );
+    assert_eq!(rows[0].id.as_deref(), Some(started.id.as_str()));
+
+    let gone = compose_up::down(&reg, &read, &project, &[], Duration::from_secs(5)).unwrap();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].server.name, "web");
+    assert!(gone[0].error.is_none());
+    assert!(reg.all().unwrap().is_empty());
+}

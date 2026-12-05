@@ -775,3 +775,10 @@ test('extends: mappings merge, sequences append, a volume with the same containe
   assert.equal(raw['top']?.['extends'], undefined);
   assert.deepEqual(read.file.services.find((s) => s.name === 'top')?.dependsOn, ['other', 'base']);
 });
+
+test('a Compose file keeps its top-level name when it is a string (#378)', () => {
+  const services = { web: { image: 'docs:1' } };
+  assert.equal(parseComposeDefinition({ name: 'demo', services }, 'compose.yaml', '/p').name, 'demo');
+  assert.equal(parseComposeDefinition({ name: 3, services }, 'compose.yaml', '/p').name, undefined);
+  assert.equal(parseComposeDefinition({ services }, 'compose.yaml', '/p').name, undefined);
+});

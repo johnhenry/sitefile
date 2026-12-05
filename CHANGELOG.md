@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Compose up, down and ps for embedders** (johnhenry/sitefile#378, PR #PRNUM): what `sitefile up`, `down` and
+  `ps` do with a servers file or a Compose file moved from the CLI into the new Rust module `compose_up`, and the
+  CLI prints from it (output unchanged). `compose_file::is_site` (with `is_site_image`) is the one rule for which
+  services are sites; `compose_up::project_plan` gives every entry as data (`ProjectPlan`, `PlanRow`,
+  `SkippedService`, `ignored`, `folder_only`); `compose_up::up` returns one `ServiceOutcome` per site (up to date,
+  restarted, started, recreated, failed, or not started because a dependency failed) and reports progress through
+  `UpEvent`; `compose_up::down` and `compose_up::ps` return `DownOutcome` and `PsRow`; `compose_serve`,
+  `same_config` and the other parts are public. `ComposeFile::name` (TypeScript: `ComposeFile.name`) is the
+  file's top-level `name`, and `ComposeService::label` is public. docs/RUST.md, "Embedding the crate".
 - **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #377; the design is
   docs/design/attachments.md, from #341): `serve --attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]`
   runs an import-free WebAssembly module on every request the site answers, in the order the flags are given. A

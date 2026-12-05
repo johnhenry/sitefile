@@ -1044,6 +1044,19 @@ mod tests {
         parse_compose_definition(value, "c.yaml", Path::new("/d"))
     }
 
+    /// The top-level `name` when it is a string (#378; test/compose.test.ts checks the same).
+    #[test]
+    fn the_project_name_is_kept() {
+        let services = json!({ "web": { "image": "docs:1" } });
+        let name = |v: Value| parse(&v).unwrap().name;
+        assert_eq!(
+            name(json!({ "name": "demo", "services": services })).as_deref(),
+            Some("demo")
+        );
+        assert_eq!(name(json!({ "name": 3, "services": services })), None);
+        assert_eq!(name(json!({ "services": services })), None);
+    }
+
     /// rust/tests/fixtures/compose/cases.json: what src/compose-file.ts makes of each input
     /// (generate.mjs next to it; test/compose.test.ts checks the same file).
     #[test]
