@@ -27,6 +27,25 @@ export type {
   SiteTree,
 } from './site-core.js';
 
+export {
+  ATTACH_MAX_MODULE,
+  ATTACH_MAX_RESULT,
+  ATTACH_MEMORY_MIB,
+  ATTACH_TIMEOUT_MS,
+  AttachmentFailure,
+  createAttachmentChain,
+  type AttachedRequest,
+  type AttachedResponse,
+  type AttachmentChain,
+  type AttachmentChainOptions,
+  type AttachmentDeclaration,
+  type AttachmentLimits,
+  type AttachmentRunner,
+  type HeaderEdit,
+  type RequestPhase,
+  type ResponsePhase,
+} from './attach.js';
+
 /** The options an embedder passes, without anything only an adapter may set (a plain-JavaScript caller cannot smuggle those in). */
 function publicOptions(options: SiteHandlerOptions): SiteHandlerOptions {
   const { injectReload: _reload, warn: _warn, log: _log, operator: _operator, ...rest } = (options ?? {}) as SiteCoreOptions;

@@ -22,6 +22,7 @@ import { encodePath, originForm, safeSegments } from './request-path.js';
 import { deltaFor } from './serve-dictionary.js';
 import { globMatch, headersFor, isRewriteStatus, matchRedirect, matchRule, parseHeaderRules, parseRedirectRules, substituteTarget, type RedirectRequest, type ServeRedirect } from './serve-rules.js';
 
+import { applyHeaderEdits, type AttachedRequest, type AttachmentChain, type HeaderEdit } from './attach.js';
 export { originForm, safeSegments };
 
 /** A file of a served tree: its bytes and `sha256:<hex>` digest (what an ETag is made of). */
@@ -174,6 +175,16 @@ export interface SiteHandlerOptions {
    * deflate stream, sent as `content-encoding: gzip` to clients that accept it.
    */
   readonly content?: SiteContent;
+  /**
+   * Serve-time attachments (`serve --attach`, docs/CLI.md "Attachments"): a chain of import-free WebAssembly
+   * modules, run in order on every request the site answers. The request phase runs after the method check and
+   * {@link base}, before `_redirects`, `_headers` and any file lookup: an attachment may pass, rewrite the path
+   * (the new path is what the rules then match), answer at once, or edit response headers. The response phase runs
+   * on the final status and headers, after `_headers`, the 404 page and every built-in header. A failed call is a
+   * plain `500`, never the file. Make one with `createAttachmentChain` (`./attach.ts`) and a runner; the Node
+   * runner is `loadAttachments` of the package's main entry.
+   */
+  readonly attachments?: AttachmentChain;
 }
 
 /**
@@ -208,6 +219,8 @@ export interface SiteRequest {
    */
   readonly target: string;
   readonly headers: Headers;
+  /** The client's address, when the caller knows it: attachments are told it (`client.address`). Nothing else reads it. */
+  readonly remoteAddress?: string | undefined;
 }
 
 /** The answer to one request, with what an access log wants to know about it. */
@@ -783,6 +796,12 @@ function checkOptionShapes(options: SiteCoreOptions): void {
     if (typeof c !== 'object' || typeof c.read !== 'function') expects('content', 'an object with a read function', typeof c === 'object' ? c.read ?? o.content : o.content);
     if (given(c.deflated) && typeof c.deflated !== 'function') expects('content.deflated', 'a function', c.deflated);
   }
+  if (given(o.attachments)) {
+    const a = o.attachments as { request?: unknown; response?: unknown; length?: unknown };
+    if (typeof a !== 'object' || typeof a.request !== 'function' || typeof a.response !== 'function' || typeof a.length !== 'number') {
+      expects('attachments', 'an attachment chain (createAttachmentChain)', o.attachments);
+    }
+  }
   if (given(o.proxy)) {
     const x = o.proxy as { fetch?: unknown; routes?: unknown; allow?: unknown };
     if (typeof x !== 'object' || Array.isArray(x)) expects('proxy', 'an object with a fetch function', o.proxy);
@@ -1002,18 +1021,62 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
     return out;
   };
 
+  /** What the request phase of the attachments left for the response phase. */
+  interface Attached {
+    request: AttachedRequest;
+    ran: number;
+    after: readonly HeaderEdit[];
+    /** The headers every response carries, with the `"before": true` edits. */
+    base: ReadonlyArray<readonly [string, string]>;
+  }
+  const errorReply = (method: string): SiteCoreReply => {
+    const bytes = utf8.encode(ERROR_PAGE);
+    const headers = new Headers({ ...base, 'content-type': 'text/html; charset=utf-8', 'content-length': String(bytes.byteLength) });
+    return { response: new Response(method === 'HEAD' ? null : (bytes as unknown as ResponseBody), { status: 500, headers }), note: '', bytes: method === 'HEAD' ? 0 : bytes.byteLength };
+  };
+
+  /**
+   * The response phase of the attachments, on the final response: the header edits of the request phase (over
+   * `_headers`), then each attachment that ran, in order. A failure is the plain 500 page, never the response.
+   */
+  const attached = async (reply: SiteCoreReply, method: string, a: Attached): Promise<SiteCoreReply> => {
+    const chain = options.attachments as AttachmentChain;
+    const r = reply.response;
+    const phase = await chain.response(a.request, a.ran, r.status, applyHeaderEdits([...r.headers], a.after), a.base);
+    if (phase.kind === 'failed') {
+      void r.body?.cancel().catch(() => undefined);
+      return errorReply(method);
+    }
+    const headers = new Headers();
+    for (const [n, v] of phase.headers) headers.append(n, v);
+    if (phase.body === undefined) return { response: new Response(r.body, { status: phase.status, headers }), note: reply.note, bytes: reply.bytes };
+    // An attachment replaced the response: the length is the host's to say.
+    void r.body?.cancel().catch(() => undefined);
+    if (![204, 304].includes(phase.status)) headers.set('content-length', String(phase.body.byteLength));
+    const send = method !== 'HEAD' && phase.body.byteLength > 0 ? phase.body : undefined;
+    return { response: new Response(send === undefined ? null : bodyOf(send), { status: phase.status, headers }), note: reply.note, bytes: send?.byteLength ?? 0 };
+  };
+
   const respond = async (req: SiteRequest): Promise<SiteCoreReply> => {
+    const state: { attached?: Attached } = {};
+    const reply = await answer(req, state);
+    return state.attached === undefined ? reply : attached(reply, req.method, state.attached);
+  };
+
+  const answer = async (req: SiteRequest, state: { attached?: Attached }): Promise<SiteCoreReply> => {
     const method = req.method;
     const target = req.target;
     const url = originForm(target);
     const h = (name: string): string | undefined => req.headers.get(name) ?? undefined;
     /** What answered, for the access log (` → /new (_redirects:3)`), when a rule did. */
     let note = '';
+    /** The headers every response carries; attachments may put defaults under them (`"before": true`). */
+    let baseNow: HeaderValues = base;
     const finish = (status: number, headers: HeaderValues, body: Uint8Array | string | undefined): SiteCoreReply => {
       const buf = body === undefined ? undefined : typeof body === 'string' ? utf8.encode(body) : body;
       const send = buf !== undefined && method !== 'HEAD' && status !== 304 && buf.byteLength > 0 ? buf : undefined;
       const out = new Headers();
-      for (const [k, v] of Object.entries({ ...base, ...headers })) {
+      for (const [k, v] of Object.entries({ ...baseNow, ...headers })) {
         if (typeof v === 'string' || typeof v === 'number') out.set(k, String(v));
         else for (const x of v) out.append(k, x);
       }
@@ -1053,7 +1116,7 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
     const search = q === -1 ? '' : url.slice(q, hash === -1 || hash < q ? undefined : hash);
     const allSegs = safeSegments(rawPath);
     if (!allSegs) return page(400, BAD_REQUEST_PAGE);
-    const trailingSlash = rawPath.endsWith('/');
+    let trailingSlash = rawPath.endsWith('/');
     // `--base`: the site lives under `mount`; requests outside it are 404 (or redirected into it).
     const baseSegs = baseOf();
     /** The `--base` prefix of generated `Location`s (`''` without one), percent-encoded. */
@@ -1065,6 +1128,47 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
       if (!inside && allSegs.length === 0 && !options.hideBase) return finish(302, { location: `${mount}/${search}`, 'content-length': 0 }, undefined);
       if (!inside) return page(404, NOT_FOUND_PAGE);
       segs = allSegs.slice(baseSegs.length);
+    }
+    // Attachments, request phase: after the method check and `--base`, before `--proxy` routes, `_redirects`,
+    // `_headers` and any lookup, so a rewrite is what the rules match and no rule can skip an attachment. The
+    // server's own paths (`/__sitefile/...`) are never an attachment's.
+    const chain = options.attachments;
+    if (chain !== undefined && chain.length > 0 && segs[0] !== '__sitefile') {
+      const asked: AttachedRequest = {
+        method,
+        path: '/' + segs.join('/') + (trailingSlash && segs.length > 0 ? '/' : ''),
+        rawPath,
+        query: search.slice(1),
+        headers: [...req.headers],
+        remoteAddress: req.remoteAddress,
+      };
+      const phase = await chain.request(asked);
+      if (phase.kind === 'failed') return page(500, ERROR_PAGE);
+      if (phase.before.length > 0) {
+        const merged: Record<string, string | string[]> = {};
+        for (const [n, v] of applyHeaderEdits(Object.entries(base), phase.before)) {
+          const had = merged[n];
+          merged[n] = had === undefined ? v : [...[had].flat(), v];
+        }
+        baseNow = merged;
+      }
+      const baseList: Array<[string, string]> = [];
+      for (const [n, v] of Object.entries(baseNow)) for (const x of typeof v === 'string' || typeof v === 'number' ? [String(v)] : v) baseList.push([n, x]);
+      baseList.sort((x, y) => (x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0));
+      if (phase.kind === 'respond') {
+        state.attached = { request: asked, ran: phase.ran, after: phase.after, base: baseList };
+        const out: Record<string, string | string[]> = {};
+        for (const [n, v] of phase.response.headers) {
+          const had = out[n];
+          out[n] = had === undefined ? v : [...[had].flat(), v];
+        }
+        // A 204 and a 304 say nothing about a length.
+        const length: Record<string, number> = [204, 304].includes(phase.response.status) ? {} : { 'content-length': phase.response.body.byteLength };
+        return finish(phase.response.status, { ...out, ...length }, phase.response.body);
+      }
+      state.attached = { request: { ...asked, path: phase.path }, ran: phase.ran, after: phase.after, base: baseList };
+      segs = phase.path.split('/').filter((x) => x !== '');
+      trailingSlash = phase.path.endsWith('/') && segs.length > 0;
     }
     const vpath = '/' + segs.join('/');
     // `_headers` patterns match the request path (with its trailing slash).
@@ -1324,9 +1428,7 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
     } catch (e) {
       // A header value the platform refuses, or a bug: one 500, never a crash.
       options.log?.(`error: ${e instanceof SitefileError ? e.message : String(e)}`);
-      const bytes = utf8.encode(ERROR_PAGE);
-      const headers = new Headers({ ...base, 'content-type': 'text/html; charset=utf-8', 'content-length': String(bytes.byteLength) });
-      return { response: new Response(req.method === 'HEAD' ? null : bytes as unknown as ResponseBody, { status: 500, headers }), note: '', bytes: req.method === 'HEAD' ? 0 : bytes.byteLength };
+      return errorReply(req.method);
     }
   };
 }
