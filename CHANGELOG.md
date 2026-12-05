@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-- **`build --help` names every export format under `-o`** (PR #PRNUM): the `-o, --out` line listed the file
+- **`build --help` names every export format under `-o`** (PR #376): the `-o, --out` line listed the file
   formats without `warc`, `swbn` and `wacz`, and said nothing of `oci`, which the `--format` line below it has had
   all along. It now lists them (`warc`, with `*.warc.gz` gzipped; `swbn`; `wacz`) and says what `-o` is for `oci`
   (a `*.tar` file for an OCI archive, else an image layout directory), in both implementations. Nothing but
   the help text changes.
-- **`examples/compose/`** (PR #PRNUM): a Compose file that `sitefile up` runs as it is, with the three kinds of
+- **`examples/compose/`** (PR #376): a Compose file that `sitefile up` runs as it is, with the three kinds of
   service docs/CLI.md describes: `build: .` (the directory's Sitefile, built in memory and rebuilt on change), a
   folder service (`./notes`, a stock image beside a bind mount and the `dev.sitefile.site` label) and a database
   left for a container engine. `npm run examples` starts it, fetches both sites, checks the `spa` label and
