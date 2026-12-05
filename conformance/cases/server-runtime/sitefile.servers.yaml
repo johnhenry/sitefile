@@ -1,0 +1,6 @@
+# 'api' is the name of a record another runtime wrote (home/servers/aaaaaaaaaaaa.json).
+servers:
+  web:
+    source: ./site
+  api:
+    source: ./site

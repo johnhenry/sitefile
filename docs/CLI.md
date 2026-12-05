@@ -1871,13 +1871,32 @@ on disk after the server started answers `500` for the entries that changed (`se
     credentials like any other (`401` without them, and nothing is fetched), and they are not forwarded.
   - A server started with `-d` (or `sitefile up`) has no proxy settings, so its proxy rules all answer `502`;
     `--proxy` and the other proxy flags are a usage error with `-d`.
-- `-d` detaches. A server is tracked by `$SITEFILE_HOME/servers/<id>.json` (`id`, `name`, `image`, `source`, `spa`,
+- `-d` detaches. A server is tracked by `$SITEFILE_HOME/servers/<id>.json` (`id`, `name`, `runtime`, `image`, `source`, `spa`,
   `country` and `strictSiteFiles` when given, requested `bind`, `host`, `port`, `pid`, `started`, `logFile`, `ready`, and `project` for servers `up` started) and `<id>.log`. `serve -d` writes the
   state, spawns a detached `node serve-worker.js <id>` with stdout/stderr on the log, and waits until the worker
   has recorded its pid and port (a failure to start is reported with the worker's error and leaves no entry).
   `servers` never trusts the file alone: **running** means the pid is alive *and* the port answers with this server's
   `x-sitefile-server: <id>` header; anything else shows as **exited**. IDs are 12 hex digits, names are unique
   (auto names look like `site-1a2b3c`).
+- **`runtime`** (johnhenry/sitefile#373) says what kind of worker serves a record. sitefile's own worker writes
+  `"runtime": "site"` (a files-and-rules server), and a record without the field, as older versions wrote it, is
+  read as `site`: nothing is migrated. `servers --json` and `ps --json` include it (`ps --json`: `null` for a row
+  with no record); the tables do not change. A record that names **any other runtime** was written by another
+  kind of worker that keeps its records in the same directory, and sitefile cannot drive it, so:
+  - `servers` lists it, with and without `-a` (sitefile cannot tell whether it runs), after its own servers, by ID:
+    STATUS is `unmanaged (runtime <name>)`, URL is `-`, and `--json` gives exactly
+    `{"id", "name", "runtime", "status": "unmanaged", "site"}`. Only three fields of such a record are read: `name`
+    (shown when it is a valid server name, else the ID), `runtime` (shown when it matches
+    `[a-z][a-z0-9._-]{0,31}`, else `unknown`) and `image` (SITE, when it is a string without control characters).
+    The ID is the file name's. No other field is read or printed.
+  - `server stop`, `server restart`, `server rm` (also `-f`) and `server logs` refuse it, found by name, ID or ID
+    prefix: `error[E_SERVER]: api (aaaaaaaaaaaa) is run by the runtime 'worker', which sitefile does not manage; it
+    was left as it is`. Its record and log are never rewritten or deleted and its process is never signalled;
+    `down` and `bucket rm` do not see it.
+  - Its name is taken: `serve -d --name api` and an `up` whose file has a server `api` are refused (`a server
+    named 'api' already exists, run by the runtime 'worker', which sitefile does not manage; choose another
+    name`), `up` before it starts anything.
+  - The servers file and a Compose file cannot name a runtime: every server they start is a `site`.
 - `stop` sends `SIGTERM`, waits `--time` seconds (default 5), then `SIGKILL`; stopping an exited server is a no-op.
   `rm` refuses a running server unless `-f`. `restart` stops and starts it again with the same name and bind
   address, serving the same image ID (a directory or archive file is re-read). `logs -f` follows the log until Ctrl-C.
@@ -2091,7 +2110,8 @@ servers:
 - `ps` lists the file's servers in file order (`NAME SITE URL STATUS ID`): `running`, `exited`, or `not
   created`. For a server that was never started, SITE is the `source` as written. Servers the file started
   but no longer lists come after the others, with `(not in the file)` added to their status. `--json` gives
-  `[{"name", "site", "url", "status", "id", "listed"}]`.
+  `[{"name", "site", "url", "status", "id", "runtime", "listed"}]` (`runtime` is `"site"`, or `null` like `id`
+  for a row with no record).
 - **Names on the command line** (johnhenry/sitefile#359) limit a command to those entries: `up docs app` starts
   only them (in file order), `down docs` stops and removes only that server, `ps docs` lists only that row. A
   name that is not in the file is `E_NOT_FOUND` and nothing is touched:

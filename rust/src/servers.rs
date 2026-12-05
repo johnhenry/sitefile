@@ -122,11 +122,68 @@ pub struct WatchPage {
     pub keep_service_workers: bool,
 }
 
+/// The runtime of sitefile's own worker: a files-and-rules server (`serve -d`, `up`).
+pub const SITE_RUNTIME: &str = "site";
+
+fn site_runtime() -> String {
+    SITE_RUNTIME.to_string()
+}
+
+/// A record of `$SITEFILE_HOME/servers` whose `runtime` is not sitefile's own:
+/// another kind of worker wrote it and drives it. sitefile lists it and never
+/// stops, restarts or removes it (johnhenry/sitefile#373). Only these fields
+/// of such a record are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignServer {
+    /// From the record's file name.
+    pub id: String,
+    /// The record's `name` when it is a valid server name, else the id.
+    pub name: String,
+    /// The record's `runtime` when it is a short lower-case name
+    /// (`^[a-z][a-z0-9._-]{0,31}$`), else `unknown`.
+    pub runtime: String,
+    /// The record's `image` when it is a string without control characters.
+    pub site: Option<String>,
+}
+
+/// `^[a-z][a-z0-9._-]{0,31}$`
+fn is_runtime(n: &str) -> bool {
+    let b = n.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && b[0].is_ascii_lowercase()
+        && b.iter().all(|&c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'.' | b'-')
+        })
+}
+
+/// Why no command acts on a record of another runtime.
+pub fn unmanaged(s: &ForeignServer) -> String {
+    format!(
+        "{} ({}) is run by the runtime '{}', which sitefile does not manage; it was left as it is",
+        s.name, s.id, s.runtime
+    )
+}
+
+/// Why a name held by a record of another runtime cannot be given to a new server.
+pub fn name_taken(s: &ForeignServer) -> String {
+    format!(
+        "a server named '{}' already exists, run by the runtime '{}', which sitefile does not manage; choose another name",
+        s.name, s.runtime
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerState {
     pub id: String,
     pub name: String,
+    /// What kind of worker serves it. sitefile's own writes `site`
+    /// ([`SITE_RUNTIME`]); a record without the field is read as `site`. A
+    /// record naming any other runtime is never a `ServerState`: see
+    /// [`ServerRegistry::foreign`].
+    #[serde(default = "site_runtime")]
+    pub runtime: String,
     /// What the user asked to serve: the image reference as typed, or the directory.
     pub image: String,
     pub source: ServerSource,
@@ -341,16 +398,81 @@ impl ServerRegistry {
         self.dir.join(format!("{id}.log"))
     }
 
-    /// The state, or `None` when missing or unreadable as JSON.
-    pub fn read(&self, id: &str) -> Result<Option<ServerState>> {
+    /// The record as written: a JSON object, or `None` when missing or not one.
+    fn raw(&self, id: &str) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
         match fs::read(self.state_path(id)?) {
-            Ok(b) => Ok(serde_json::from_slice(&b).ok()),
+            Ok(b) => Ok(match serde_json::from_slice(&b) {
+                Ok(serde_json::Value::Object(m)) => Some(m),
+                _ => None,
+            }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(SitefileError::plain(
                 E_SERVER,
                 format!("cannot read server '{id}': {e}"),
             )),
         }
+    }
+
+    /// A server of sitefile's own runtime (a record without `runtime` is
+    /// one), or `None` when missing, unreadable as JSON, or a record of
+    /// another runtime.
+    pub fn read(&self, id: &str) -> Result<Option<ServerState>> {
+        Ok(self.raw(id)?.and_then(|m| {
+            if m.get("runtime").is_some_and(|r| *r != SITE_RUNTIME) {
+                return None;
+            }
+            serde_json::from_value(serde_json::Value::Object(m)).ok()
+        }))
+    }
+
+    /// The record of another runtime, or `None` (missing, unreadable, or
+    /// sitefile's own).
+    pub fn read_foreign(&self, id: &str) -> Result<Option<ForeignServer>> {
+        Ok(self.raw(id)?.and_then(|m| {
+            let runtime = m.get("runtime").filter(|r| **r != SITE_RUNTIME)?;
+            Some(ForeignServer {
+                id: id.to_string(),
+                name: m
+                    .get("name")
+                    .and_then(|n| n.as_str())
+                    .filter(|n| is_name(n))
+                    .unwrap_or(id)
+                    .to_string(),
+                runtime: runtime
+                    .as_str()
+                    .filter(|r| is_runtime(r))
+                    .unwrap_or("unknown")
+                    .to_string(),
+                site: m
+                    .get("image")
+                    .and_then(|i| i.as_str())
+                    .filter(|i| {
+                        !i.is_empty() && !i.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
+                    })
+                    .map(str::to_string),
+            })
+        }))
+    }
+
+    /// Every record of another runtime, by id.
+    pub fn foreign(&self) -> Result<Vec<ForeignServer>> {
+        let rd = fs::read_dir(&self.dir).map_err(|e| {
+            SitefileError::plain(
+                E_SERVER,
+                format!("cannot read '{}': {e}", self.dir.display()),
+            )
+        })?;
+        let mut out = Vec::new();
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().into_owned();
+            if let Some(id) = name.strip_suffix(".json").filter(|i| is_id(i)) {
+                if let Some(s) = self.read_foreign(id)? {
+                    out.push(s);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     /// `JSON.stringify(state, null, 2) + "\n"`, written atomically.
@@ -396,7 +518,7 @@ impl ServerRegistry {
         Ok(())
     }
 
-    /// Every server, oldest first.
+    /// Every server of sitefile's own runtime, oldest first.
     pub fn all(&self) -> Result<Vec<ServerState>> {
         let rd = fs::read_dir(&self.dir).map_err(|e| {
             SitefileError::plain(
@@ -417,23 +539,54 @@ impl ServerRegistry {
         Ok(out)
     }
 
-    /// Find by exact ID, exact name, or unique ID prefix (3+ characters).
+    /// Find by exact ID, exact name, or unique ID prefix (3+ characters). A
+    /// record of another runtime is found the same way and refused
+    /// (`E_SERVER`): no command that takes a server acts on one.
     pub fn find(&self, key: &str) -> Result<ServerState> {
-        let all = self.all()?;
+        enum Rec {
+            Mine(ServerState),
+            Other(ForeignServer),
+        }
+        impl Rec {
+            fn id(&self) -> &str {
+                match self {
+                    Rec::Mine(s) => &s.id,
+                    Rec::Other(s) => &s.id,
+                }
+            }
+            fn name(&self) -> &str {
+                match self {
+                    Rec::Mine(s) => &s.name,
+                    Rec::Other(s) => &s.name,
+                }
+            }
+            fn mine(&self) -> Result<ServerState> {
+                match self {
+                    Rec::Mine(s) => Ok(s.clone()),
+                    Rec::Other(s) => Err(SitefileError::plain(E_SERVER, unmanaged(s))),
+                }
+            }
+        }
+        let all: Vec<Rec> = self
+            .all()?
+            .into_iter()
+            .map(Rec::Mine)
+            .chain(self.foreign()?.into_iter().map(Rec::Other))
+            .collect();
         if let Some(s) = all
             .iter()
-            .find(|s| s.id == key)
-            .or_else(|| all.iter().find(|s| s.name == key))
+            .find(|s| s.id() == key)
+            .or_else(|| all.iter().find(|s| s.name() == key))
         {
-            return Ok(s.clone());
+            return s.mine();
         }
-        let pre: Vec<&ServerState> = if key.len() >= 3 {
-            all.iter().filter(|s| s.id.starts_with(key)).collect()
+        let pre: Vec<&Rec> = if key.len() >= 3 {
+            all.iter().filter(|s| s.id().starts_with(key)).collect()
         } else {
             vec![]
         };
         match pre.len() {
-            1 => Ok(pre[0].clone()),
+            1 => pre[0].mine(),
             0 => Err(SitefileError::plain(
                 E_NOT_FOUND,
                 format!("no such server: {key}"),
@@ -462,6 +615,9 @@ impl ServerRegistry {
                         "a server named '{n}' already exists; remove it with \"sitefile server rm {n}\""
                     ),
                 ));
+            }
+            if let Some(other) = self.foreign()?.iter().find(|s| s.name == n) {
+                return Err(SitefileError::plain(E_SERVER, name_taken(other)));
             }
         }
         let id = random_hex(6);
@@ -1456,6 +1612,7 @@ pub fn serve_detached_with(
     let state = ServerState {
         id: id.clone(),
         name: final_name,
+        runtime: site_runtime(),
         image: serve.label.clone(),
         source: serve.source.clone(),
         spa: serve.spa,
@@ -1782,6 +1939,7 @@ mod tests {
         ServerState {
             id: id.into(),
             name: name.into(),
+            runtime: SITE_RUNTIME.into(),
             image: "./site".into(),
             source: ServerSource::Dir {
                 path: "/tmp/site".into(),
@@ -2016,6 +2174,86 @@ mod tests {
         assert_eq!(reg.update("fff111111111", |_| {}).unwrap(), None);
         reg.remove("abc111111111").unwrap();
         assert_eq!(reg.all().unwrap().len(), 1);
+    }
+
+    /// johnhenry/sitefile#373: a record without `runtime` reads as `site`, a new
+    /// one carries it after `name`, and a record of another runtime is never a
+    /// `ServerState`: it is listed apart, found only to be refused, never rewritten.
+    #[test]
+    fn runtime_field_and_records_of_another_runtime() {
+        let d = TmpDir::new("servers-runtime");
+        let reg = ServerRegistry::open(Some(Store::open(d.path()).unwrap())).unwrap();
+        reg.write(&state(&reg, "abc111111111", "one", "1")).unwrap();
+        let path = reg.state_path("abc111111111").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with(
+                "{\n  \"id\": \"abc111111111\",\n  \"name\": \"one\",\n  \"runtime\": \"site\",\n"
+            ),
+            "{text}"
+        );
+        // What an older sitefile wrote: the same record without the field.
+        fs::write(&path, text.replace("  \"runtime\": \"site\",\n", "")).unwrap();
+        assert_eq!(reg.read("abc111111111").unwrap().unwrap().runtime, "site");
+        assert_eq!(reg.find("one").unwrap().runtime, SITE_RUNTIME);
+
+        let write = |id: &str, body: &str| {
+            fs::write(reg.state_path(id).unwrap(), body).unwrap();
+            body.to_string()
+        };
+        let api = write(
+            "aaaaaaaaaaaa",
+            r#"{"id":"aaaaaaaaaaaa","name":"api","runtime":"worker","image":"./api","pid":1}"#,
+        );
+        write(
+            "bbbbbbbbbbbb",
+            "{\"runtime\":7,\"name\":\"../../etc\",\"image\":\"a\\u001b[31mred\"}",
+        );
+        write(
+            "cccccccccccc",
+            r#"{"runtime":"Bad Name","name":"ok.name","image":42}"#,
+        );
+        write("dddddddddddd", r#"{"runtime":""}"#);
+        write("eeeeeeeeeeee", r#"["runtime","x"]"#);
+        let foreign = |id: &str, name: &str, runtime: &str, site: Option<&str>| ForeignServer {
+            id: id.into(),
+            name: name.into(),
+            runtime: runtime.into(),
+            site: site.map(str::to_string),
+        };
+        assert_eq!(
+            reg.foreign().unwrap(),
+            [
+                foreign("aaaaaaaaaaaa", "api", "worker", Some("./api")),
+                foreign("bbbbbbbbbbbb", "bbbbbbbbbbbb", "unknown", None),
+                foreign("cccccccccccc", "ok.name", "unknown", None),
+                foreign("dddddddddddd", "dddddddddddd", "unknown", None),
+            ]
+        );
+        assert_eq!(reg.all().unwrap().len(), 1);
+        assert_eq!(reg.read("aaaaaaaaaaaa").unwrap(), None);
+        assert_eq!(reg.update("aaaaaaaaaaaa", |s| s.ready = false).unwrap(), None);
+        for key in ["api", "aaaaaaaaaaaa", "aaa"] {
+            let e = reg.find(key).unwrap_err();
+            assert_eq!(e.code, E_SERVER);
+            assert_eq!(
+                e.message(),
+                "api (aaaaaaaaaaaa) is run by the runtime 'worker', which sitefile does not manage; it was left as it is"
+            );
+        }
+        assert_eq!(reg.find("eeeeeeeeeeee").unwrap_err().code, E_NOT_FOUND);
+        let e = reg.allocate(Some("api")).unwrap_err();
+        assert_eq!(e.code, E_SERVER);
+        assert_eq!(
+            e.message(),
+            "a server named 'api' already exists, run by the runtime 'worker', which sitefile does not manage; choose another name"
+        );
+        assert_eq!(
+            fs::read_to_string(reg.state_path("aaaaaaaaaaaa").unwrap()).unwrap(),
+            api
+        );
+        assert!(is_runtime("site") && is_runtime("a.b_c-9") && !is_runtime("9a"));
+        assert!(!is_runtime(&"a".repeat(33)) && is_runtime(&"a".repeat(32)));
     }
 
     #[test]

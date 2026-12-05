@@ -2459,7 +2459,7 @@ pub const PS: Command = Command {
     name: "servers",
     summary: "list site servers (also: server ls)",
     usage: "servers [-a] [--json]",
-    description: "List running site servers (-a: also exited ones). A server is running only if its process is alive\nand its port answers; stale entries show as exited.",
+    description: "List running site servers (-a: also exited ones). A server is running only if its process is alive\nand its port answers; stale entries show as exited. A record written by another runtime is always listed,\nas unmanaged: sitefile never stops, restarts or removes it.",
     flags: &["-a, --all   include exited servers", "--json      machine-readable output"],
     options: PS_OPTS,
     run: run_ps,
@@ -2474,9 +2474,11 @@ fn run_ps(v: &Parsed) -> Result<i32> {
         .map(|s| reg.view(s))
         .filter(|s| v.flag("all") || s.status == "running")
         .collect();
+    // Records of another runtime: sitefile cannot tell whether they run, so they are always listed, and never acted on.
+    let foreign = reg.foreign()?;
     if v.flag("json") {
         // 'site' is the image reference or directory being served.
-        let arr: Vec<Value> = views
+        let mut arr: Vec<Value> = views
             .iter()
             .map(|s| {
                 let mut m = Map::new();
@@ -2512,6 +2514,17 @@ fn run_ps(v: &Parsed) -> Result<i32> {
                 Value::Object(m)
             })
             .collect();
+        arr.extend(foreign.iter().map(|s| {
+            let mut m = Map::new();
+            m.insert("id".into(), Value::String(s.id.clone()));
+            m.insert("name".into(), Value::String(s.name.clone()));
+            m.insert("runtime".into(), Value::String(s.runtime.clone()));
+            m.insert("status".into(), Value::String("unmanaged".into()));
+            if let Some(site) = &s.site {
+                m.insert("site".into(), Value::String(site.clone()));
+            }
+            Value::Object(m)
+        }));
         out(&(pretty_json(&Value::Array(arr)) + "\n"));
         return Ok(0);
     }
@@ -2530,6 +2543,15 @@ fn run_ps(v: &Parsed) -> Result<i32> {
             },
             s.status.to_string(),
             s.state.id.clone(),
+        ]);
+    }
+    for s in &foreign {
+        rows.push(vec![
+            s.name.clone(),
+            s.site.clone().unwrap_or_else(|| "-".into()),
+            "-".into(),
+            format!("unmanaged (runtime {})", s.runtime),
+            s.id.clone(),
         ]);
     }
     out(&table(&rows));
