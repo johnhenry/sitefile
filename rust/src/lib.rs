@@ -54,6 +54,7 @@ pub mod checklinks;
 pub mod compose_env;
 pub mod compose_file;
 pub mod compose_include;
+pub mod compose_up;
 pub mod csp;
 pub mod export;
 pub mod export_for;

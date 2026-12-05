@@ -11,6 +11,15 @@
   `registry::host_key`, `key_matches` and `resolve_credentials_with_source` (with `CredentialSource`) are
   public. A push now asks the registry about every blob before its first upload, so that the total is known;
   its output is unchanged.
+- **Compose up, down and ps for embedders** (johnhenry/sitefile#378, PR #381): what `sitefile up`, `down` and
+  `ps` do with a servers file or a Compose file moved from the CLI into the new Rust module `compose_up`, and the
+  CLI prints from it (output unchanged). `compose_file::is_site` (with `is_site_image`) is the one rule for which
+  services are sites; `compose_up::project_plan` gives every entry as data (`ProjectPlan`, `PlanRow`,
+  `SkippedService`, `ignored`, `folder_only`); `compose_up::up` returns one `ServiceOutcome` per site (up to date,
+  restarted, started, recreated, failed, or not started because a dependency failed) and reports progress through
+  `UpEvent`; `compose_up::down` and `compose_up::ps` return `DownOutcome` and `PsRow`; `compose_serve`,
+  `same_config` and the other parts are public. `ComposeFile::name` (TypeScript: `ComposeFile.name`) is the
+  file's top-level `name`, and `ComposeService::label` is public. docs/RUST.md, "Embedding the crate".
 - **Attachments an image suggests, and example attachments** (johnhenry/sitefile#374, PR #380): an image can
   carry an attachment module under `/_attach/` and suggest it with the labels
   `dev.sitefile.attach.<name>.file`, `.digest` and `.about` (`build --label`). `serve <image>` never applies a
