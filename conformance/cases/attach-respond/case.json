@@ -1,0 +1,87 @@
+{
+  "command": "serve",
+  "args": [
+    "--cors",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:response@saw=x-first",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:at=/secret.txt@request@raw={\"respond\":{\"status\":403,\"headers\":[[\"x-why\",\"gate\"]],\"text\":\"no\\n\"}};;at=/bytes@request@raw={\"respond\":{\"status\":200,\"bytes\":\"AAEC\"}};;at=/empty@request@raw={\"respond\":{\"status\":204}};;at=/index.html@response@raw={\"respond\":{\"status\":451,\"text\":\"gone\\n\"}};;response@saw=x-self",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:saw=x-later"
+  ],
+  "requests": [
+    {
+      "target": "/secret.txt",
+      "expect": {
+        "status": 403,
+        "body": "no\n",
+        "headers": {
+          "content-type": "text/plain; charset=utf-8",
+          "content-length": "3",
+          "x-why": "gate",
+          "access-control-allow-origin": "*",
+          "x-from": null,
+          "x-first": true,
+          "x-self": null,
+          "x-later": null
+        }
+      }
+    },
+    {
+      "method": "HEAD",
+      "target": "/secret.txt",
+      "expect": {
+        "status": 403,
+        "body": "",
+        "headers": {
+          "content-length": "3"
+        }
+      }
+    },
+    {
+      "target": "/bytes",
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/octet-stream",
+          "content-length": "3"
+        }
+      }
+    },
+    {
+      "target": "/empty",
+      "expect": {
+        "status": 204,
+        "body": "",
+        "headers": {
+          "content-length": null,
+          "content-type": null
+        }
+      }
+    },
+    {
+      "target": "/index.html",
+      "expect": {
+        "status": 451,
+        "body": "gone\n",
+        "headers": {
+          "content-length": "5",
+          "etag": null,
+          "x-later": true
+        }
+      }
+    },
+    {
+      "target": "/fr/",
+      "expect": {
+        "status": 200,
+        "body": "<h1>accueil</h1>\n",
+        "headers": {
+          "x-first": true,
+          "x-self": true,
+          "x-later": true
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,108 @@
+{
+  "command": "serve",
+  "args": [
+    "--base",
+    "/docs/",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@saw=x-first",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:at=/x@request@raw={\"rewrite\":\"/old\"};;at=/y@request@raw={\"rewrite\":\"/moved/\"};;at=/z@request@raw={\"rewrite\":\"/fr/\"}",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@saw=x-last-request;;response@saw=x-last-response"
+  ],
+  "requests": [
+    {
+      "target": "/docs/x?q=1",
+      "expect": {
+        "status": 301,
+        "headers": {
+          "location": "/docs/new?q=1",
+          "x-first": "request GET path=/x raw=/docs/x query=q=1 headers=host random=true now=true",
+          "x-last-request": "request GET path=/old raw=/docs/x query=q=1 headers=host random=true now=true"
+        }
+      }
+    },
+    {
+      "target": "/docs/y",
+      "expect": {
+        "status": 200,
+        "body": "<h1>accueil</h1>\n",
+        "headers": {
+          "x-from": "site",
+          "x-last-request": "request GET path=/moved/ raw=/docs/y query= headers=host random=true now=true"
+        }
+      }
+    },
+    {
+      "target": "/docs/z",
+      "expect": {
+        "status": 200,
+        "body": "<h1>accueil</h1>\n"
+      }
+    },
+    {
+      "method": "HEAD",
+      "target": "/docs/z",
+      "expect": {
+        "status": 200,
+        "body": "",
+        "headers": {
+          "x-first": "request HEAD path=/z raw=/docs/z query= headers=host random=true now=true"
+        }
+      }
+    },
+    {
+      "target": "/docs/secret.txt",
+      "expect": {
+        "status": 200,
+        "body": "the file\n"
+      }
+    },
+    {
+      "target": "/elsewhere",
+      "expect": {
+        "status": 404,
+        "headers": {
+          "x-first": null
+        }
+      }
+    },
+    {
+      "target": "/",
+      "expect": {
+        "status": 302,
+        "headers": {
+          "x-first": null
+        }
+      }
+    },
+    {
+      "target": "/docs/../secret.txt",
+      "expect": {
+        "status": 400,
+        "headers": {
+          "x-first": null
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "target": "/docs/x",
+      "expect": {
+        "status": 405,
+        "headers": {
+          "x-first": null
+        }
+      }
+    },
+    {
+      "target": "/docs/__sitefile/reload",
+      "expect": {
+        "status": 404,
+        "headers": {
+          "x-first": null
+        }
+      }
+    }
+  ]
+}

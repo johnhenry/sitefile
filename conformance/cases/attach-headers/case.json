@@ -1,0 +1,77 @@
+{
+  "command": "serve",
+  "args": [
+    "--cors",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@raw={\"pass\":true,\"set\":[[\"X-From\",\" attachment \"],[\"x-twice\",\"a\"],[\"x-twice\",\"b\"]],\"remove\":[\"x-keep\",\"Access-Control-Allow-Origin\"]}",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@raw={\"pass\":true,\"before\":true,\"set\":[[\"x-site-wins\",\"default\"],[\"x-only\",\"default\"]]}",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:response@saw=x-response"
+  ],
+  "requests": [
+    {
+      "target": "/secret.txt",
+      "expect": {
+        "status": 200,
+        "body": "the file\n",
+        "headers": {
+          "x-from": "attachment",
+          "x-twice": "a, b",
+          "x-keep": null,
+          "access-control-allow-origin": null,
+          "x-site-wins": "site",
+          "x-only": "default",
+          "x-response": true
+        }
+      }
+    },
+    {
+      "target": "/missing",
+      "expect": {
+        "status": 404,
+        "body": "<h1>not here</h1>\n",
+        "headers": {
+          "x-from": "attachment",
+          "x-only": "default"
+        }
+      }
+    },
+    {
+      "method": "HEAD",
+      "target": "/secret.txt",
+      "expect": {
+        "status": 200,
+        "body": "",
+        "headers": {
+          "content-length": "9",
+          "x-from": "attachment"
+        }
+      }
+    },
+    {
+      "target": "/old",
+      "expect": {
+        "status": 301,
+        "headers": {
+          "location": "/new",
+          "x-from": "attachment",
+          "x-only": "default",
+          "x-response": true
+        }
+      }
+    },
+    {
+      "target": "/secret.txt",
+      "headers": {
+        "if-none-match": "*"
+      },
+      "expect": {
+        "status": 304,
+        "headers": {
+          "x-from": "attachment"
+        }
+      }
+    }
+  ]
+}

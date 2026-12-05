@@ -4134,7 +4134,10 @@ fn attached_response(
             body: Some(body),
         } => {
             headers.retain(|(n, _)| n != "content-length");
-            headers.push(("content-length".into(), body.len().to_string()));
+            // A 204 and a 304 say nothing about a length.
+            if status != 204 && status != 304 {
+                headers.push(("content-length".into(), body.len().to_string()));
+            }
             Response {
                 status,
                 headers: header_list(headers),
@@ -4371,7 +4374,10 @@ fn answer_site(
                 apply_header_edits(&mut base.borrow_mut(), &before);
                 let mut out = base.borrow().clone();
                 let mut set = response.headers;
-                set.push(("content-length".into(), response.body.len().to_string()));
+                // A 204 and a 304 say nothing about a length.
+                if response.status != 204 && response.status != 304 {
+                    set.push(("content-length".into(), response.body.len().to_string()));
+                }
                 apply_header_edits(
                     &mut out,
                     &[HeaderEdit {
