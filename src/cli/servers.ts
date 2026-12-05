@@ -11,6 +11,7 @@ import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
 import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
+import { attachNumber, isModulePath, loadAttachments, parseAttachSpec, type LoadedAttachments } from '../attachments.js';
 import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, SITE_RUNTIME, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
@@ -235,6 +236,9 @@ const run: Command = {
     '--html-handling <mode>       auto, force-slash, drop-slash or none: canonical page URLs (Cloudflare\'s modes)',
     '--country <code>  the country _redirects Country= conditions match (there is no geolocation locally)',
     '--strict-site-files  refuse to serve when a _redirects or _headers line would be ignored',
+    '--attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]  run this attachment on every request (repeatable, in order; docs/CLI.md "Attachments")',
+    '--attach-memory <MiB>        linear memory an attachment may use per call (default 64)',
+    '--attach-timeout <ms>        time one call of an attachment may take (default 50)',
     '--max-bytes <n>  a bucket: most bytes it may hold in memory (default 2147483648; a larger bucket is an error)',
     '--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)',
     '--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)',
@@ -270,6 +274,9 @@ const run: Command = {
     'no-rewrite-base': { type: 'boolean' },
     country: { type: 'string' },
     'strict-site-files': { type: 'boolean' },
+    attach: { type: 'string', multiple: true },
+    'attach-memory': { type: 'string' },
+    'attach-timeout': { type: 'string' },
     'keep-os-metadata': { type: 'boolean' },
     'max-bytes': { type: 'string' },
     'allowed-host': { type: 'string', multiple: true },
@@ -386,9 +393,12 @@ const run: Command = {
       let current = tree;
       const proxy = proxyOption(v);
       const live = reload !== undefined ? new LiveReload({ reload }) : undefined;
-      const siteOptions: SiteServerOptions = { ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) };
+      // `--respond-stdin` prints its answers on standard output: an attachment's failure goes to standard error there.
+      const attached = await attachmentsOf(v, warn, v['respond-stdin'] ? (l) => void process.stderr.write(`${l}\n`) : logWriter(logging));
+      const siteOptions: SiteServerOptions = { ...(attached ? { attachments: attached.chain } : {}), ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) };
       if (v['respond-stdin']) {
         await respondStdin(() => current, siteOptions);
+        attached?.close();
         close();
         return 0;
       }
@@ -430,11 +440,13 @@ const run: Command = {
       quit.stop();
       unfollow?.();
       await closeServer(server);
+      attached?.close();
       close();
       return 0;
     }
 
     if (v.open !== undefined || v.qr) usage('--open and --qr are for a server in the foreground, not -d');
+    for (const f of ATTACH_FLAGS) if (v[f] !== undefined) usage(`--${f} is for a server in the foreground (or --watch), not -d`);
     const reg = await ServerRegistry.open(store);
     for (const f of PROXY_FLAGS) if (v[f] !== undefined) usage(`--${f} is for a server in the foreground (or --watch), not -d`);
     const up = await serveDetached(reg, { label, source, name, bind, keepOsMetadata, allowedHosts, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...auth.record, ...perIp, ...sharing.record, ...tls.record, ...(v.compress ? { compress: true } : {}), ...(throttle ? { throttle: throttle.spec } : {}), ...(mime ? { mime: Object.fromEntries(mime) } : {}), country, strictSiteFiles, ...spa, base, rewriteBase, ...profiles, ...(watchDetached ? { watch: true, pollMs, sync } : {}), ...(reload !== undefined ? { reload } : {}), ...watchRecord }, warn);
@@ -442,6 +454,27 @@ const run: Command = {
     return 0;
   },
 };
+
+const ATTACH_FLAGS = ['attach', 'attach-memory', 'attach-timeout'] as const;
+
+/**
+ * `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server, loaded and checked
+ * (a module that is refused stops the server from starting); undefined without `--attach`.
+ */
+async function attachmentsOf(v: ParsedValues, warn: (m: string) => void, log: (line: string) => void): Promise<LoadedAttachments | undefined> {
+  const memory = str(v['attach-memory']);
+  const timeout = str(v['attach-timeout']);
+  const memoryMiB = memory === undefined ? undefined : attachNumber('--attach-memory', 'a number of MiB', 4096, memory);
+  const timeoutMs = timeout === undefined ? undefined : attachNumber('--attach-timeout', 'a number of milliseconds', 600000, timeout);
+  const given = (v.attach as string[] | undefined) ?? [];
+  if (given.length === 0) {
+    if (memory !== undefined || timeout !== undefined) usage(`--attach-${memory !== undefined ? 'memory' : 'timeout'} needs --attach`);
+    return undefined;
+  }
+  const specs = given.map(parseAttachSpec);
+  for (const spec of specs) if (!isModulePath(spec.module)) usage(`--attach expects a module file (a path, or a name ending in .wasm), got '${spec.module}'`);
+  return loadAttachments(specs, { memoryMiB, timeoutMs, warn, log });
+}
 
 /**
  * `--respond-stdin` has no listener, so what belongs to one is a usage error, not something silently ignored (or, for `-d`,
@@ -1041,7 +1074,8 @@ async function serveWatch(v: ParsedValues, pos: string[]): Promise<number> {
     if (event !== undefined) live.send(event);
   };
   const proxy = proxyOption(v);
-  const server = createSiteServer(() => current, { allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), liveReload: live, lastModified: () => builtAt, log: logWriter(logging), warn: (m) => process.stderr.write(`warning: ${m}\n`), ...(country !== undefined ? { country } : {}), ...spa, base: () => base, rewriteBase: () => rewriteBase, ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) });
+  const attached = await attachmentsOf(v, (m) => void process.stderr.write(`warning: ${m}\n`), logWriter(logging));
+  const server = createSiteServer(() => current, { ...(attached ? { attachments: attached.chain } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), liveReload: live, lastModified: () => builtAt, log: logWriter(logging), warn: (m) => process.stderr.write(`warning: ${m}\n`), ...(country !== undefined ? { country } : {}), ...spa, base: () => base, rewriteBase: () => rewriteBase, ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) });
   const control: { rebuild?: () => void } = {};
   let quit: { promise: Promise<void>; stop: () => void } | undefined;
   let quitNow!: () => void;
@@ -1104,6 +1138,7 @@ async function serveWatch(v: ParsedValues, pos: string[]): Promise<number> {
   } finally {
     quit?.stop();
     if (started) await closeServer(server);
+    attached?.close();
   }
 }
 
