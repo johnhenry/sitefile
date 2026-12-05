@@ -6,7 +6,7 @@ import { collectBuildArgs } from '../build-args.js';
 import { COMPOSE_FOLDER_IMAGE, composeBuildContext, composeBuildNamesFile, composeClosure, composeDescribe, composeFolderOnly, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
 import { siteLayerIndices } from '../oci.js';
 import { findRecipeName, isFileSync, resolveRecipe } from '../recipe.js';
-import { isRunning, ServerRegistry, type ServerState, type WatchBuild } from '../servers.js';
+import { isRunning, nameTaken, ServerRegistry, type ServerState, type WatchBuild } from '../servers.js';
 import { findServersFile, loadProjectFile, type ProjectFile } from '../servers-file.js';
 import { Store } from '../store.js';
 import { str, strs, table, usage, type Command } from './common.js';
@@ -289,7 +289,10 @@ const up: Command = {
     }
     const reg = await ServerRegistry.open(store);
     const all = await reg.all();
+    const foreign = await reg.foreign();
     for (const w of wanted) {
+      const taken = foreign.find((s) => s.name === w.name);
+      if (taken) throw new SitefileError('E_SERVER', `${file.label}: ${nameTaken(taken)}`);
       const other = all.find((s) => s.name === w.name && s.project !== project);
       if (other) throw new SitefileError('E_SERVER', `${file.label}: a server named '${w.name}' already exists and was not started from this file; remove it with "sitefile server rm ${w.name}"`);
     }
@@ -403,19 +406,19 @@ const ps: Command = {
     const unlisted = ofProject(all, namesOf(read), project).filter((r) => !file.rows.some((s) => s.name === r.name));
     const names = namesGiven(pos, file.label, file.what, [...new Set([...file.rows.map((r) => r.name), ...unlisted.map((r) => r.name)])]);
     const shown = (name: string): boolean => names.length === 0 || names.includes(name);
-    const rows: Array<{ name: string; site: string; url: string; status: string; id: string | null; listed: boolean }> = [];
+    const rows: Array<{ name: string; site: string; url: string; status: string; id: string | null; runtime: string | null; listed: boolean }> = [];
     for (const s of file.rows.filter((r) => shown(r.name))) {
       const rec = all.find((x) => x.name === s.name && x.project === project);
       if (!rec) {
-        rows.push({ name: s.name, site: s.shown, url: '', status: s.site ? 'not created' : 'left for a container engine', id: null, listed: true });
+        rows.push({ name: s.name, site: s.shown, url: '', status: s.site ? 'not created' : 'left for a container engine', id: null, runtime: null, listed: true });
         continue;
       }
       const view = await reg.view(rec);
-      rows.push({ name: s.name, site: rec.image, url: view.url, status: view.status, id: rec.id, listed: true });
+      rows.push({ name: s.name, site: rec.image, url: view.url, status: view.status, id: rec.id, runtime: rec.runtime, listed: true });
     }
     for (const rec of unlisted.filter((r) => shown(r.name))) {
       const view = await reg.view(rec);
-      rows.push({ name: rec.name, site: rec.image, url: view.url, status: view.status, id: rec.id, listed: false });
+      rows.push({ name: rec.name, site: rec.image, url: view.url, status: view.status, id: rec.id, runtime: rec.runtime, listed: false });
     }
     if (v.json) {
       process.stdout.write(JSON.stringify(rows, null, 2) + '\n');
