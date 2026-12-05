@@ -2049,6 +2049,144 @@ Decisions behind this split (johnhenry/sitefile#339), for anyone who wants to ch
 - The Rust handler built for a Wasm target (so non-JS hosts can embed it) is not done: nothing in the split prevents it,
   but the crate's `Tree` and the rest of `server.rs` would need a feature gate first.
 
+### Attachments
+
+`serve` decides what a request gets from the files it serves (`_redirects`, `_headers`, the 404 page) and from
+its flags. An **attachment** adds code to that, without a second process (johnhenry/sitefile#374; the design and
+its reasons are in docs/design/attachments.md): an import-free WebAssembly module that sees each request's method,
+path and headers and answers `pass`, `rewrite`, `respond` or header edits.
+
+```sh
+sitefile serve ./dist --attach ./gate.wasm@sha256:5d0c…:keys=k1,k2
+sitefile serve ./dist --attach ./locale.wasm --attach ./csp.wasm,phases=response:"default-src 'self'"
+```
+
+`--attach <module>[@sha256:<digest>][,<option>=<value>]...[:<config>]`, repeatable. Attachments run in the order
+given.
+
+- `<module>` is a `.wasm` file (a path, or a name ending in `.wasm`), relative to the current directory.
+- `@sha256:<digest>` pins the file: any other content is `error[E_INTEGRITY]` and the server does not start.
+  Without it the server starts and warns, naming the digest that would pin the file.
+- `:<config>` is text handed to the module with every call. sitefile does not read it. It starts at the first `:`
+  after the module and its options and runs to the end, colons and commas included, so a module path that has a
+  `,` or a `:` in it cannot be written on the command line.
+- Options: `phases=request`, `phases=response` or `phases=request+response` (the default: both);
+  `headers=sensitive` (the module also sees `authorization`, `cookie` and `proxy-authorization`, which are
+  otherwise removed from what it is given); `cookies=set` (it may set `set-cookie`); `memory=<MiB>`,
+  `timeout=<ms>`, `max-result=<bytes>` and `max-module=<bytes>` (its limits).
+- `--attach-memory <MiB>` and `--attach-timeout <ms>` set the memory and time limits of every attachment that does
+  not set its own.
+
+Attachments are for a server in the foreground (also `--watch`); they are not part of an image and never change a
+build's output. With `-d` and in a servers file they are a usage error for now.
+
+**What a module is.** The rules of a WebAssembly build plugin (docs/PLUGINS.md), with other export names so that
+neither can be used as the other:
+
+| Export | Signature | Meaning |
+| --- | --- | --- |
+| `memory` | memory | its linear memory |
+| `sitefile_alloc` | `(len: i32) -> i32` | reserve `len` bytes for the request, return a pointer |
+| `sitefile_attach` | `(ptr: i32, len: i32) -> i64` | read the request at `ptr..ptr+len`, return `(resultPtr << 32) \| resultLen` |
+| `sitefile_attach_api_version` | `() -> i32` | optional; must return `1` |
+
+- **No imports.** A module that imports anything is refused when the server starts (`error[E_ATTACHMENT]`), so an
+  attachment cannot read a file, open a socket, read the clock or draw randomness: it computes on what it is given.
+- **A fresh instance per call.** Nothing is kept between requests, between the two phases of one request, or
+  between attachments.
+- **Limits**, lower than a plugin's because a module runs on every request: 64 MiB of linear memory per call, 50 ms
+  per call, a result of at most 1 MiB, a module file of at most 4 MiB.
+- **Fail closed.** A trap, a call that runs past its time limit, memory or a result over the limit, a result that
+  is not UTF-8 JSON, an unknown or wrong field and a module's own `{"error": …}` are all the same thing: the
+  request gets the plain `500` page, never the file and never what a later attachment or the site would have
+  answered. The reason is logged once per attachment and kind
+  (`error[E_ATTACHMENT]: attachment 'gate': timed out after 50 ms`), not once per request.
+
+**The request.** UTF-8 JSON:
+
+```json
+{
+  "phase": "request",
+  "method": "GET",
+  "path": "/docs/",
+  "rawPath": "/repo/docs/",
+  "query": "a=1",
+  "headers": [["accept-language", "fr"], ["host", "localhost:8080"]],
+  "client": { "address": "127.0.0.1" },
+  "config": "keys=k1,k2",
+  "random": "6f1c0e5a9b7d4c3e8a2f1b0c9d8e7f60",
+  "now": 1767225600
+}
+```
+
+- `path` is the decoded request path after `--base` is removed, with its trailing slash: what `_redirects` and
+  `_headers` match. After an earlier attachment's `rewrite` it is the rewritten path. `rawPath` is the path as it
+  was received.
+- `headers` are lower-case names sorted by name; a header sent several times is one entry, its values joined with
+  `, ` (as the site handler itself reads them). `authorization`, `cookie` and `proxy-authorization` are left out
+  unless the attachment is declared `headers=sensitive`.
+- `client.address` is the client's address (absent where there is no listener, as in `createSiteHandler`).
+- `random` is 32 hex digits, fresh for every call, and `now` is the time in whole seconds: the two things a module
+  cannot get itself, for a nonce or an expiry check.
+- There is no body: `serve` answers `GET` and `HEAD` only, and a response body is not passed in this version.
+
+In the `response` phase the same object has `"phase": "response"`, `"status"` (the status about to be sent) and
+`"responseHeaders"` (the headers about to be sent, in the same form).
+
+**The result.** One JSON object, one of:
+
+```json
+{ "pass": true }
+{ "pass": true, "set": [["x-frame-options", "DENY"]], "remove": ["x-powered-by"], "before": true }
+{ "rewrite": "/fr/index.html" }
+{ "respond": { "status": 403, "headers": [["cache-control", "no-store"]], "text": "no\n" } }
+{ "error": "config: missing key" }
+```
+
+- `pass` carries on. `set` and `remove` edit the response's headers: names are removed first, then each `set`
+  pair is added (a name set twice has two values). They apply to whatever response results, over `_headers` and
+  the built-in headers. With `"before": true` (request phase only) they are defaults instead: they sit under
+  everything the server sets itself, `_headers` included, so those win.
+- `rewrite` (request phase only) replaces the path and carries on: the new path is what the next attachment,
+  `_redirects`, `_headers` and the file lookup see. It is a path as a request would spell it (percent-encoded,
+  starting with `/`, no query) and is checked like one: `..`, an encoded `..` or `/`, a backslash or a control
+  character is a failure, so it cannot leave the site. It is not a redirect. `set`, `remove` and `before` may go
+  with it.
+- `respond` answers at once with a `status` from 200 to 599, optional `headers`, and a `text` or base64 `bytes`
+  body (not both; none for 204, 205 and 304). Without a `content-type`, text is `text/plain; charset=utf-8` and
+  bytes are `application/octet-stream`. In the request phase, the later attachments, the rules and the file
+  lookup do not run; in the response phase it replaces the response, headers and body.
+- `error` fails the call, as above; the text is logged.
+- Header names are tokens and are lower-cased; values are printable ASCII (so no line break can start another
+  header). The server's own headers cannot be set or removed: `connection`, `content-encoding`, `content-length`,
+  `content-range`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade` and
+  `x-sitefile-server`. `set-cookie` needs `cookies=set`. A field the result's kind does not take is a failure.
+
+**Where attachments run.** Each point is a conformance case (`conformance/cases/attach-*`):
+
+1. After the client IP rules (`--allow-ip`, `--deny-ip`), the connection limit, the `Host` check and `--auth`.
+   The built-in gates run first, so an attachment can add a lock and never replace or bypass one.
+2. After the `--cors` preflight, the method check (`405`) and `--base` (a request outside the base is answered
+   before any attachment); before `--proxy` routes, `_redirects`, `_headers` and the file lookup. So a rewrite
+   feeds the rules, and no rule can skip an attachment.
+3. The request phase runs in the order given, each attachment seeing the previous one's rewrite. A `respond`
+   stops it: the attachments after it do not run at all, and the ones before it still get their response phase.
+4. The response phase runs in the same order on the final status and headers: after `_headers`, the 404 page
+   (it sees status `404`) and every built-in header (`--cors`, `--isolate`, the cache headers), each attachment
+   seeing the previous one's edits.
+5. The server's own endpoints (live reload, `/__sitefile/…`) are never passed to an attachment, and neither is a
+   request the server refuses before routing (`400` for a malformed path, `403`, `405`, `503`).
+6. `HEAD` runs the same chain as `GET`; only the body is dropped.
+
+**What an attachment cannot do**, on purpose: reach the network, a file, the clock or randomness beyond `now` and
+`random`; keep state; read the tree or serve a file that is not in it; run without being named on the command
+line; change a build's output or an image; replace `--auth` or the IP rules. For what needs any of that (single
+sign-on, rate limits across processes, shipping logs), put a gateway in front of `serve`.
+
+From a program: `createSiteHandler(tree, { attachments })` takes the chain that `createAttachmentChain` builds
+from declarations and a runner (`@johnhenry/sitefile/site-handler` exports both, with no `node:` import); the Rust
+crate has `sitefile::attach` and `SiteServerOptions::attachments` (docs/RUST.md, "Embedding the crate").
+
 ### Several servers: `up`, `down`, `ps`
 
 ```

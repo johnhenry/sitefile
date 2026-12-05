@@ -1,6 +1,7 @@
 # Design: serve-time attachments or the gateway pattern (#341)
 
-Status: decision, no code. This note answers the "To decide" list of johnhenry/sitefile#341 and sketches the
+Status: decision; the first version is implemented (johnhenry/sitefile#374) and documented in docs/CLI.md,
+"Attachments", which is the reference where the two differ (see "As built" at the end). What follows was written with no code: This note answers the "To decide" list of johnhenry/sitefile#341 and sketches the
 ABI the answer needs. Everything below is a proposal until an implementation lands with tests in both
 implementations (AGENTS.md); nothing here is promised behaviour yet.
 
@@ -353,3 +354,39 @@ hold keys), so `server restart` and `up` reproduce it and `servers --json` lists
   digest-mismatch refusal. Security tests: a module that tries to import, a header with CRLF, a rewrite with
   `..` or an encoded `..`, an image label whose digest does not match, and a credential header never reaching
   a module that did not declare it.
+
+## As built (first version, #374)
+
+Where the sketch left a detail open, or the implementation chose differently, this is what was built and why:
+
+- **Headers are sorted and joined.** `headers` is sorted by name, and a header sent several times is one entry
+  with its values joined by `, `, not "in order, duplicates kept": that is how the site handler itself receives
+  them in both implementations, so nothing new is parsed for attachments.
+- **The response phase names its fields `status` and `responseHeaders`**, since `headers` is already the
+  request's.
+- **`respond` takes a status from 200 to 599**, not from 100: a 1xx is not a final response. 204, 205 and 304
+  take no body.
+- **`"before": true` makes defaults.** Such edits sit under everything the server sets itself, `_headers`
+  included (they are applied to the headers every response starts from). In the response phase the headers are
+  final, so `before` there is a failure rather than something ignored.
+- **`set`, `remove` and `before` may accompany `rewrite`** as well as `pass`; `respond` carries its own headers.
+- **Unknown fields fail.** A field the result's kind does not take is `E_ATTACHMENT`, so a typo cannot turn a
+  gate into a pass.
+- **After a `respond` in the request phase**, the response phase runs for the attachments before the one that
+  answered, not for that one or the later ones.
+- **Host-owned headers** are `connection`, `content-encoding`, `content-length`, `content-range`, `keep-alive`,
+  `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade` and `x-sitefile-server` (the last is how
+  `servers` recognises its own server). Values are printable ASCII.
+- **`now` is always passed** (the open point above): a module that ignores it is as reproducible as before, and
+  one that needs it does not have to be declared differently.
+- **Attachments run before `--proxy` routes** as well as before `_redirects`: a proxy route is a lookup too.
+- **The time limit is wall-clock, 50 ms by default**, as sketched. Measured on the development machine, a call
+  of the test module (instantiate, parse the request, answer) takes well under a millisecond in both engines;
+  the limit is there for a module that loops. In the TypeScript host the clock starts when a worker thread that
+  is already up takes the call, so starting a worker is never counted.
+- **Per-attachment limits are options of the spec** (`memory=`, `timeout=`, `max-result=`, `max-module=`), and
+  `--attach-memory` / `--attach-timeout` set the first two for every attachment.
+- **Failure messages are the same text in both implementations** (a trap is `the module trapped`, whatever the
+  engine says); the two cases where the engines can differ are in docs/RUST.md, "Known differences".
+- **Not yet built**: `-d`, the servers file and the server record; image label suggestions and `/_attach/`;
+  the example attachments and the gateway pattern section. They follow in the next pull requests of #374.

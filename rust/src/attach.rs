@@ -1293,3 +1293,566 @@ pub fn load_attachments(
     }
     Ok((AttachmentChain::new(attachments, options.log), list))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::{
+        handle_site_request, listen_handler, respond_site_request, site_handler, Response,
+        SiteHandler, SiteRequest, SiteRules, SiteServerOptions, ERROR_PAGE,
+    };
+    use crate::tree::{make_file, Tree};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::path::{Path, PathBuf};
+
+    fn root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+    fn probe_path() -> String {
+        root()
+            .join("test/fixtures/attach/probe.wasm")
+            .display()
+            .to_string()
+    }
+    fn plugin_fixture(name: &str) -> Vec<u8> {
+        std::fs::read(
+            root()
+                .join("test/fixtures/wasm")
+                .join(format!("{name}.wasm")),
+        )
+        .unwrap()
+    }
+    fn site() -> Tree {
+        let files = [
+            ("/index.html", "<h1>home</h1>"),
+            ("/secret.txt", "the file\n"),
+            ("/fr/index.html", "<h1>accueil</h1>"),
+            ("/new.html", "<h1>new</h1>"),
+            ("/404.html", "<h1>not here</h1>"),
+            ("/_redirects", "/old /new 301\n/moved/* /fr/:splat 200\n"),
+            ("/_headers", "/*\n  x-from: site\n  x-keep: site\n"),
+        ];
+        Tree::from_files(
+            files
+                .iter()
+                .map(|(p, c)| (p.to_string(), make_file(c.as_bytes().to_vec(), "t", 0o644))),
+        )
+        .unwrap()
+    }
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    /// A long time limit unless a test is about the limit: this machine may be busy.
+    const SLOW: u64 = 20_000;
+
+    fn spec(config: &str) -> AttachSpec {
+        AttachSpec {
+            module: probe_path(),
+            integrity: None,
+            config: config.to_string(),
+            request: true,
+            response: true,
+            sensitive_headers: false,
+            set_cookies: false,
+            memory_mib: None,
+            timeout_ms: Some(SLOW),
+            max_result_bytes: None,
+            max_module_bytes: None,
+        }
+    }
+
+    /// Options with one probe attachment per spec, in order, and what they logged.
+    fn probes(specs: Vec<AttachSpec>, mut options: SiteServerOptions) -> (SiteServerOptions, Log) {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let l2 = log.clone();
+        let (chain, _) = load_attachments(
+            &specs,
+            LoadAttachmentsOptions {
+                log: Some(Arc::new(move |l: &str| {
+                    l2.lock().unwrap().push(l.to_string())
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        options.attachments = Some(Arc::new(chain));
+        (options, log)
+    }
+    fn get(options: &SiteServerOptions, target: &str) -> Response {
+        handle_site_request(&site(), options, "GET", target, &HashMap::new())
+    }
+    fn body(r: &Response) -> String {
+        String::from_utf8_lossy(&r.body[..]).into_owned()
+    }
+    fn raw(json: &str) -> String {
+        format!("raw={json}")
+    }
+
+    #[test]
+    fn attach_specs() {
+        let d = format!("sha256:{}", "ab".repeat(32));
+        let s = parse_attach_spec("./gate.wasm").unwrap();
+        assert_eq!(
+            (s.module.as_str(), s.config.as_str(), s.request, s.response),
+            ("./gate.wasm", "", true, true)
+        );
+        assert!(s.integrity.is_none() && !s.sensitive_headers && !s.set_cookies);
+        let s = parse_attach_spec(&format!(
+            "./gate.wasm@{d},headers=sensitive,cookies=set,phases=request,memory=8,timeout=200,max-result=4096,max-module=100000:keys=a:b,c;;x=1"
+        ))
+        .unwrap();
+        assert_eq!(
+            s,
+            AttachSpec {
+                module: "./gate.wasm".into(),
+                integrity: Some(d.clone()),
+                config: "keys=a:b,c;;x=1".into(),
+                request: true,
+                response: false,
+                sensitive_headers: true,
+                set_cookies: true,
+                memory_mib: Some(8),
+                timeout_ms: Some(200),
+                max_result_bytes: Some(4096),
+                max_module_bytes: Some(100000),
+            }
+        );
+        assert!(!parse_attach_spec("a.wasm,phases=response").unwrap().request);
+        assert_eq!(
+            parse_attach_spec("a.wasm,phases=request+response:")
+                .unwrap()
+                .config,
+            ""
+        );
+        assert_eq!(
+            parse_attach_spec("C:\\mods\\a.wasm:cfg").unwrap().module,
+            "C:\\mods\\a.wasm"
+        );
+        assert_eq!(
+            parse_attach_spec(&format!("a.wasm@{d}:x")).unwrap().config,
+            "x"
+        );
+        for (spec, message) in [
+            (":config", "--attach expects <module.wasm>[@sha256:<digest>][,option=value...][:<config>], got ':config'"),
+            ("a.wasm@sha256:abc", "--attach a.wasm: a digest is sha256: and 64 hex digits, got 'sha256:abc'"),
+            ("a.wasm,headers=all", "--attach a.wasm: unknown option 'headers=all' (headers=sensitive, cookies=set, phases=request|response|request+response, memory=<MiB>, timeout=<ms>, max-result=<bytes>, max-module=<bytes>)"),
+            ("a.wasm,memory=0", "--attach a.wasm: memory expects a number of MiB from 1 to 4096, got '0'"),
+            ("a.wasm,timeout=1e3", "--attach a.wasm: timeout expects a number of milliseconds from 1 to 600000, got '1e3'"),
+        ] {
+            let e = parse_attach_spec(spec).unwrap_err();
+            assert_eq!(e.code, ErrorCode::E_USAGE, "{spec}");
+            assert_eq!(e.message(), message, "{spec}");
+        }
+        assert_eq!(attachment_name("./mods/My Gate.WASM"), "My_Gate");
+        assert!(!is_module_path("gate") && is_module_path("gate.wasm") && is_module_path("./gate"));
+        assert_eq!(safe_rewrite("/a/%62/").as_deref(), Some("/a/b/"));
+        assert_eq!(safe_rewrite("/a/../b"), None);
+    }
+
+    #[test]
+    fn module_checks() {
+        let probe = std::fs::read(probe_path()).unwrap();
+        let digest = sha256(&probe);
+        assert_eq!(
+            check_attachment_module("probe", &probe, Some(&digest), None)
+                .unwrap()
+                .digest,
+            digest
+        );
+        let refused = |r: Result<AttachmentModule>, code: ErrorCode, message: &str| {
+            let e = r.unwrap_err();
+            assert_eq!(e.code, code, "{}", e.message());
+            assert_eq!(e.message(), message);
+        };
+        let other = sha256(b"other");
+        refused(
+            check_attachment_module("probe", &probe, Some(&other), None),
+            ErrorCode::E_INTEGRITY,
+            &format!("attachment 'probe': integrity mismatch: expected {other}, got {digest}"),
+        );
+        refused(
+            check_attachment_module("probe", &probe, None, Some(1000)),
+            ErrorCode::E_ATTACHMENT,
+            &format!(
+                "attachment 'probe': the module is {} bytes, more than the 1000 allowed",
+                probe.len()
+            ),
+        );
+        refused(
+            check_attachment_module("x", b"not wasm", None, None),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'x': not a valid WebAssembly module",
+        );
+        refused(
+            check_attachment_module("x", &[0, 97, 115, 109, 1, 0, 0, 0], None, None),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'x': an attachment must export memory 'memory'",
+        );
+        // A module that imports anything cannot be attached, whatever it exports.
+        refused(
+            check_attachment_module("x", &plugin_fixture("imports"), None, None),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'x': an attachment can't import anything, so it can't reach files, the network or the clock; this module imports env.now (function)",
+        );
+        // A build plugin is not an attachment.
+        refused(
+            check_attachment_module("x", &plugin_fixture("const"), None, None),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'x': an attachment must export function 'sitefile_attach' (it exports sitefile_transform: it is a build plugin, for PLUGIN and TRANSFORM)",
+        );
+        let e = load_attachments(
+            &[parse_attach_spec("./no-such.wasm").unwrap()],
+            LoadAttachmentsOptions::default(),
+        )
+        .unwrap_err();
+        assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
+        assert_eq!(
+            e.message(),
+            "attachment 'no-such': './no-such.wasm' does not exist"
+        );
+        // No digest: the server starts, and says which digest would pin the file.
+        let warnings = Mutex::new(Vec::new());
+        let warn = |m: &str| warnings.lock().unwrap().push(m.to_string());
+        let (chain, list) = load_attachments(
+            &[parse_attach_spec(&probe_path()).unwrap()],
+            LoadAttachmentsOptions {
+                warn: Some(&warn),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(
+            *warnings.lock().unwrap(),
+            [format!(
+                "attachment 'probe' has no digest, so {p} is trusted as it is (pin it as {p}@{digest})",
+                p = probe_path()
+            )]
+        );
+        assert_eq!(
+            (
+                list[0].name.as_str(),
+                list[0].digest.as_str(),
+                list[0].pinned
+            ),
+            ("probe", digest.as_str(), false)
+        );
+    }
+
+    #[test]
+    fn what_an_attachment_is_given() {
+        let mut sensitive = spec("request@saw=x-saw-all");
+        sensitive.sensitive_headers = true;
+        let (options, log) = probes(
+            vec![
+                spec("saw=x-saw"),
+                sensitive,
+                spec("request@client=x-client"),
+            ],
+            SiteServerOptions {
+                base: Some(Arc::new(|| Some("/docs/".to_string()))),
+                ..Default::default()
+            },
+        );
+        let headers: HashMap<String, String> = [
+            ("accept-language", "fr"),
+            ("authorization", "Basic eDp5"),
+            ("cookie", "k=v"),
+            ("proxy-authorization", "x"),
+            ("x-api-key", "k1"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let tree = site();
+        let rules = SiteRules::from_tree(&tree);
+        let r = respond_site_request(
+            &tree,
+            &rules,
+            &options,
+            false,
+            &SiteRequest {
+                method: "GET",
+                target: "/docs/fr/?a=1&b=2",
+                headers: &headers,
+                remote_address: Some("203.0.113.9"),
+            },
+        );
+        assert_eq!(r.status, 200);
+        // The same line as test/attach.test.ts: the response phase ran last.
+        assert_eq!(
+            r.header("x-saw"),
+            Some("response GET path=/fr/ raw=/docs/fr/ query=a=1&b=2 headers=accept-language,x-api-key random=true now=true status=200 response=accept-ranges,cache-control,content-length,content-type,etag,x-content-type-options,x-from,x-keep,x-saw,x-saw-all,x-client")
+        );
+        assert_eq!(
+            r.header("x-saw-all"),
+            Some("request GET path=/fr/ raw=/docs/fr/ query=a=1&b=2 headers=accept-language,authorization,cookie,proxy-authorization,x-api-key random=true now=true")
+        );
+        assert_eq!(r.header("x-client"), Some("203.0.113.9"));
+        assert_eq!(get(&options, "/docs/fr/").header("x-client"), Some("-"));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pass_rewrite_and_respond() {
+        // set and remove win over _headers and built-in headers; "before" puts a default under them
+        let (options, _) = probes(
+            vec![
+                spec(&raw(
+                    r#"{"pass":true,"set":[["X-From"," attachment "],["x-new","a"],["x-new","b"]],"remove":["x-keep","Access-Control-Allow-Origin"]}"#,
+                )),
+                spec(&format!(
+                    "request@{}",
+                    raw(
+                        r#"{"pass":true,"before":true,"set":[["x-keep","default"],["x-only","default"]]}"#
+                    )
+                )),
+            ],
+            SiteServerOptions {
+                cors: true,
+                ..Default::default()
+            },
+        );
+        let r = get(&options, "/secret.txt");
+        assert_eq!(body(&r), "the file\n");
+        assert_eq!(r.header("x-from"), Some("attachment"));
+        assert_eq!(r.header("x-new"), Some("a, b"));
+        assert_eq!(r.header("x-keep"), None, "removed after _headers set it");
+        assert_eq!(r.header("x-only"), Some("default"));
+        assert_eq!(r.header("access-control-allow-origin"), None);
+
+        // a rewrite is what the next attachment, _redirects, _headers and the lookup see
+        let (options, _) = probes(
+            vec![
+                spec(&format!(
+                    "at=/a@request@{};;at=/b@request@{};;at=/c@request@{}",
+                    raw(r#"{"rewrite":"/fr/"}"#),
+                    raw(r#"{"rewrite":"/old"}"#),
+                    raw(r#"{"rewrite":"/moved/index.html"}"#)
+                )),
+                spec("request@saw=x-saw"),
+            ],
+            SiteServerOptions::default(),
+        );
+        let r = get(&options, "/a?x=1");
+        assert_eq!(body(&r), "<h1>accueil</h1>");
+        assert_eq!(
+            r.header("x-saw"),
+            Some("request GET path=/fr/ raw=/a query=x=1 headers= random=true now=true")
+        );
+        assert_eq!(r.header("x-from"), Some("site"));
+        let r = get(&options, "/b");
+        assert_eq!((r.status, r.header("location")), (301, Some("/new")));
+        assert_eq!(body(&get(&options, "/c")), "<h1>accueil</h1>");
+
+        // respond stops the chain; the earlier attachment still gets its response phase
+        let (options, _) = probes(
+            vec![
+                spec("response@saw=x-first"),
+                spec(&format!(
+                    "request@{};;response@saw=x-self",
+                    raw(r#"{"respond":{"status":403,"headers":[["x-why","gate"]],"text":"no\n"}}"#)
+                )),
+                spec("saw=x-later"),
+            ],
+            SiteServerOptions::default(),
+        );
+        let r = get(&options, "/secret.txt");
+        assert_eq!((r.status, body(&r).as_str()), (403, "no\n"));
+        assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
+        assert_eq!(r.header("content-length"), Some("3"));
+        assert_eq!(r.header("x-why"), Some("gate"));
+        assert!(r
+            .header("x-first")
+            .is_some_and(|l| l.contains(" status=403 ")));
+        assert_eq!((r.header("x-self"), r.header("x-later")), (None, None));
+        assert_eq!(r.header("x-from"), None, "_headers is not consulted");
+    }
+
+    #[test]
+    fn fail_closed() {
+        let cases: Vec<(String, &str, u64, usize)> = vec![
+            ("trap".into(), "the module trapped", SLOW, 64),
+            ("loop".into(), "timed out after 150 ms", 150, 64),
+            ("grow=8".into(), "used more than 4 MiB of memory", SLOW, 4),
+            ("big=1048577".into(), "the result is larger than 1048576 bytes", SLOW, 64),
+            ("outside".into(), "sitefile_attach returned a result outside memory", SLOW, 64),
+            ("raw=nope".into(), "the result is not UTF-8 JSON", SLOW, 64),
+            ("raw=[]".into(), "the result is invalid: it must be a JSON object", SLOW, 64),
+            (raw(r#"{"error":"config: missing key\u0007"}"#), "the module reported: config: missing key?", SLOW, 64),
+            (raw(r#"{"pass":true,"rewrite":"/x"}"#), "the result is invalid: it must have exactly one of \"pass\", \"rewrite\", \"respond\" or \"error\"", SLOW, 64),
+            (raw(r#"{"pass":false}"#), "the result is invalid: \"pass\" must be true", SLOW, 64),
+            (raw(r#"{"pass":true,"extra":1}"#), "the result is invalid: \"extra\" is not a field of a \"pass\" result", SLOW, 64),
+            (raw(r#"{"pass":true,"set":[["content-length","0"]]}"#), "the result is invalid: the header 'content-length' is the server's own", SLOW, 64),
+            (raw(r#"{"pass":true,"remove":["X-Sitefile-Server"]}"#), "the result is invalid: the header 'x-sitefile-server' is the server's own", SLOW, 64),
+            (raw(r#"{"pass":true,"set":[["set-cookie","a=b"]]}"#), "the result is invalid: 'set-cookie' needs the attachment to be declared with cookies=set", SLOW, 64),
+            (raw(r#"{"pass":true,"set":[["x-a","b\r\nx-injected: 1"]]}"#), "the result is invalid: the value of 'x-a' must be printable ASCII", SLOW, 64),
+            (raw(r#"{"pass":true,"set":[["x a","b"]]}"#), "the result is invalid: a name in \"set\" is not a header name", SLOW, 64),
+            (raw(r#"{"pass":true,"set":{"x-a":"b"}}"#), "the result is invalid: \"set\" must be a list of [name, value] pairs", SLOW, 64),
+            (raw(r#"{"rewrite":"/../secret.txt"}"#), "the result is invalid: \"rewrite\" must be a path inside the site, starting with \"/\"", SLOW, 64),
+            (raw(r#"{"rewrite":"/%2e%2e/secret.txt"}"#), "the result is invalid: \"rewrite\" must be a path inside the site, starting with \"/\"", SLOW, 64),
+            (raw(r#"{"rewrite":"secret.txt"}"#), "the result is invalid: \"rewrite\" must be a path inside the site, starting with \"/\"", SLOW, 64),
+            (raw(r#"{"rewrite":7}"#), "the result is invalid: \"rewrite\" must be a path", SLOW, 64),
+            (raw(r#"{"respond":{"status":99}}"#), "the result is invalid: \"status\" must be a whole number from 200 to 599", SLOW, 64),
+            (raw(r#"{"respond":{"status":200,"text":"a","bytes":"YQ=="}}"#), "the result is invalid: \"respond\" takes \"text\" or \"bytes\", not both", SLOW, 64),
+            (raw(r#"{"respond":{"status":200,"bytes":"not base64!"}}"#), "the result is invalid: \"bytes\" must be a base64 string", SLOW, 64),
+            (raw(r#"{"respond":{"status":304,"text":"body"}}"#), "the result is invalid: a 304 response has no body", SLOW, 64),
+            (raw(r#"{"respond":{"status":200,"body":"x"}}"#), "the result is invalid: \"body\" is not a field of \"respond\"", SLOW, 64),
+            (format!("response@{}", raw(r#"{"pass":true,"before":true}"#)), "the result is invalid: \"before\" has no meaning in the response phase", SLOW, 64),
+            (format!("response@{}", raw(r#"{"rewrite":"/x"}"#)), "the result is invalid: \"rewrite\" is for the request phase", SLOW, 64),
+        ];
+        for (config, message, timeout, memory) in cases {
+            let mut s = spec(&config);
+            s.timeout_ms = Some(timeout);
+            s.memory_mib = Some(memory);
+            let (options, log) = probes(vec![s], SiteServerOptions::default());
+            for _ in 0..2 {
+                let r = get(&options, "/secret.txt");
+                assert_eq!(r.status, 500, "{config}");
+                assert_eq!(body(&r), ERROR_PAGE, "{config}");
+                assert_eq!(r.header("etag"), None, "{config}");
+            }
+            assert_eq!(
+                *log.lock().unwrap(),
+                [format!(
+                    "error[E_ATTACHMENT]: attachment 'probe': {message}"
+                )],
+                "{config}"
+            );
+        }
+        // Within its limits the same module passes.
+        let mut s = spec("grow=2");
+        s.memory_mib = Some(8);
+        let (options, _) = probes(vec![s], SiteServerOptions::default());
+        let r = get(&options, "/secret.txt");
+        assert_eq!((r.status, r.header("x-grew")), (200, Some("true")));
+        // cookies=set is what lets a module set a cookie.
+        let mut s = spec(&format!(
+            "request@{}",
+            raw(r#"{"pass":true,"set":[["set-cookie","a=b"],["set-cookie","c=d"]]}"#)
+        ));
+        s.set_cookies = true;
+        let (options, _) = probes(vec![s], SiteServerOptions::default());
+        let cookies: Vec<String> = get(&options, "/secret.txt")
+            .headers
+            .into_iter()
+            .filter(|(n, _)| n == "set-cookie")
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(cookies, ["a=b", "c=d"]);
+    }
+
+    #[test]
+    fn never_reaches_an_attachment() {
+        let (options, log) = probes(
+            vec![spec("trap")],
+            SiteServerOptions {
+                base: Some(Arc::new(|| Some("/docs/".to_string()))),
+                ..Default::default()
+            },
+        );
+        let h = HashMap::new();
+        let tree = site();
+        assert_eq!(get(&options, "/docs/../secret.txt").status, 400);
+        assert_eq!(
+            handle_site_request(&tree, &options, "POST", "/docs/x", &h).status,
+            405
+        );
+        assert_eq!(get(&options, "/elsewhere").status, 404);
+        assert_eq!(get(&options, "/").status, 302);
+        assert_eq!(get(&options, "/docs/__sitefile/anything").status, 404);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(get(&options, "/docs/secret.txt").status, 500);
+    }
+
+    fn http(port: u16, path: &str, extra: &[(&str, &str)]) -> (u16, String) {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut r = format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n");
+        for (k, v) in extra {
+            r.push_str(&format!("{k}: {v}\r\n"));
+        }
+        r.push_str("\r\n");
+        s.write_all(r.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).unwrap();
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let status = text.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, text)
+    }
+
+    /// The seam: a listener answers with any handler, after its own gates; the site handler (with
+    /// its attachment chain) is one such handler.
+    #[test]
+    fn a_listener_takes_a_handler() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c2 = calls.clone();
+        let handler: SiteHandler = Arc::new(move |r: &SiteRequest| {
+            c2.lock().unwrap().push(format!(
+                "{} {} {}",
+                r.method,
+                r.target,
+                r.remote_address.unwrap_or("-")
+            ));
+            Response {
+                status: 200,
+                headers: vec![("content-length".into(), "5".into())],
+                body: b"hello".to_vec().into(),
+                note: None,
+            }
+        });
+        let auth = crate::serve_auth::BasicAuth::new(vec![crate::serve_auth::AuthEntry {
+            user: "alice".into(),
+            verifier: crate::serve_auth::make_verifier(
+                "s3cret",
+                None,
+                crate::serve_auth::AUTH_ITERATIONS,
+            ),
+        }]);
+        let options = SiteServerOptions {
+            auth: Some(Arc::new(auth)),
+            allowed_hosts: Some(Vec::new()),
+            ..Default::default()
+        };
+        let server = listen_handler(handler, options.clone(), "127.0.0.1", 0).unwrap();
+        assert_eq!(http(server.port, "/x", &[]).0, 401);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the gates run before the handler"
+        );
+        let (status, text) = http(
+            server.port,
+            "/x?y",
+            &[("authorization", "Basic YWxpY2U6czNjcmV0")],
+        );
+        assert_eq!(status, 200);
+        assert!(text.ends_with("\r\n\r\nhello"), "{text}");
+        assert_eq!(*calls.lock().unwrap(), ["GET /x?y 127.0.0.1"]);
+        server.close();
+
+        // The site handler as that handler, with an attachment that reports the client's address.
+        let (site_options, _) = probes(vec![spec("request@client=x-client")], options);
+        let shared = Arc::new(std::sync::RwLock::new(Arc::new(site())));
+        let server = listen_handler(
+            site_handler(shared, site_options.clone()),
+            site_options,
+            "127.0.0.1",
+            0,
+        )
+        .unwrap();
+        let (status, text) = http(server.port, "/secret.txt", &[]);
+        assert_eq!(status, 401);
+        assert!(!text.contains("x-client"), "refused before any attachment");
+        let (status, text) = http(
+            server.port,
+            "/secret.txt",
+            &[("authorization", "Basic YWxpY2U6czNjcmV0")],
+        );
+        assert_eq!(status, 200);
+        assert!(text.contains("\r\nx-client: 127.0.0.1\r\n"), "{text}");
+        assert!(text.ends_with("the file\n"));
+        server.close();
+    }
+}

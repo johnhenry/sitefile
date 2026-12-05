@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #PRNUM; the design is
+  docs/design/attachments.md, from #341): `serve --attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]`
+  runs an import-free WebAssembly module on every request the site answers, in the order the flags are given. A
+  module gets the method, the path (after `--base`), the query, the headers and the client's address as JSON,
+  plus `random` and `now`, and answers `pass` (with `set`, `remove` and `before` header edits), `rewrite`,
+  `respond` or `error`; it runs once before `_redirects`, `_headers` and the file lookup (so a rewrite is what
+  the rules match) and once on the final status and headers. The rules are a build plugin's: no imports, a
+  fresh instance per call, a digest that pins the file (`E_INTEGRITY` and no server otherwise; a warning naming
+  the digest when there is none), and limits (64 MiB, 50 ms, a 1 MiB result, a 4 MiB module; `memory=`,
+  `timeout=`, `max-result=`, `max-module=` per attachment, `--attach-memory` and `--attach-timeout` for all).
+  Every failure is the new `E_ATTACHMENT` and fails closed: a trap, a timeout, too much memory, an invalid
+  result or a module's own `error` answers the plain `500` page, never the file, and is logged once per
+  attachment and kind. `authorization`, `cookie` and `proxy-authorization` are withheld unless the attachment
+  is declared `headers=sensitive`, `set-cookie` needs `cookies=set`, and the server's own headers
+  (`content-length`, `x-sitefile-server`, ...) cannot be set or removed. The built-in gates (`--allow-ip`, the
+  `Host` check, `--auth`) run first, and the server's own endpoints are never an attachment's. For a server in
+  the foreground and `--watch`; `-d` and the servers file come next. docs/CLI.md, "Attachments".
+  The seam this defines (docs/ARCHITECTURE.md): the **listener takes a handler**, a function from a request
+  to a response, and the attachment chain is an option of the site handler. TypeScript: `createSiteHandler(tree,
+  { attachments })`, with `createAttachmentChain` and its types exported from `@johnhenry/sitefile/site-handler`
+  (no `node:` import) and `loadAttachments`, `parseAttachSpec` and `checkAttachmentModule` from the main entry;
+  `SiteRequest` gains an optional `remoteAddress`. Rust: `server::listen_handler`, `server::site_handler`,
+  `server::SiteHandler`, `server::SiteRequest`, `server::respond_site_request`, the `attach` module and
+  `SiteServerOptions::attachments` (a struct literal of `SiteServerOptions` needs the new field).
 - **Server records say what kind of worker serves them** (johnhenry/sitefile#373, PR #375): a detached server's
   record (`$SITEFILE_HOME/servers/<id>.json`) has a `runtime` field, after `name`. sitefile's own worker writes
   `"site"`, and a record without the field (every record written so far) is read as `site`, so nothing is

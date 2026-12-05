@@ -1,5 +1,6 @@
 // The site handler's public surface (`@johnhenry/sitefile/site-handler`): what `serve` answers for a request, with no
-// listener and no `node:` import. Two functions and their types, nothing else. The implementation (`./site-core.ts`)
+// listener and no `node:` import. Two functions and their types, and the attachment chain a handler may be given
+// (`createAttachmentChain`, `AttachmentFailure`), nothing else. The implementation (`./site-core.ts`)
 // is not a package entry point: the Node adapter (`./server.ts`) and the tests import it by path, and so reach the
 // hooks and helpers an embedder does not need (`log`, `warn`, `injectReload`, the reply's `note`, the page constants,
 // the byte-range and rewrite helpers). Documented in docs/CLI.md, "serve", under "The site handler".
@@ -27,11 +28,8 @@ export type {
   SiteTree,
 } from './site-core.js';
 
+// Serve-time attachments: the chain an embedder passes as `attachments`, and what a runner of its own implements.
 export {
-  ATTACH_MAX_MODULE,
-  ATTACH_MAX_RESULT,
-  ATTACH_MEMORY_MIB,
-  ATTACH_TIMEOUT_MS,
   AttachmentFailure,
   createAttachmentChain,
   type AttachedRequest,
