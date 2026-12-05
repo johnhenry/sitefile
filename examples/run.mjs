@@ -14,6 +14,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -160,6 +161,32 @@ const examples = {
     const ids = Object.fromEntries(JSON.parse(run(['images', '--json'])).filter((i) => i.repository === 'buckets').map((i) => [i.tag, i.id]));
     assert.ok(ids.built && ids.built === ids.snapshot, 'the snapshot of the bucket is the image the recipe builds (same ID)');
   },
+  async compose() {
+    // `sitefile up` on a Compose file: the two services that are sites are served (a build context and a folder),
+    // the database is left for a container engine, and `down` removes both servers again.
+    const ctx = path.join(here, 'compose');
+    assert.ok(files(build('compose')).includes('index.html'), 'the app service is an ordinary build context too');
+    const rows = () => JSON.parse(run(['ps', '--json'], ctx));
+    assert.deepEqual(rows().map((r) => [r.name, r.status]), [['app', 'not created'], ['notes', 'not created'], ['db', 'left for a container engine']]);
+    try {
+      const up = run(['up'], ctx);
+      assert.match(up, /^Started app \(/m, up);
+      assert.match(up, /^Started notes \(/m, up);
+      assert.match(up, /^Left for a container engine: db /m, up);
+      const [app, notes, db] = rows();
+      assert.deepEqual([app.status, notes.status, db.status], ['running', 'running', 'left for a container engine']);
+      assert.match(await (await fetch(app.url)).text(), /<h1>Compose example<\/h1>/, 'the app service is built from ./Sitefile and served');
+      assert.match(await (await fetch(notes.url)).text(), /<h1>Notes<\/h1>/, 'the notes service is the folder ./notes');
+      // A page navigation to a path with no file (fetch() cannot send Sec-Fetch-Mode: navigate itself).
+      const navigated = await new Promise((resolve, reject) => {
+        http.get(`${app.url}client/route`, { headers: { accept: 'text/html', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } }, (res) => resolve(res.statusCode)).on('error', reject);
+      });
+      assert.equal(navigated, 200, 'the spa label is read: a navigation falls back to the app shell');
+    } finally {
+      run(['down'], ctx);
+    }
+    assert.deepEqual(rows().map((r) => r.status), ['not created', 'not created', 'left for a container engine'], 'down removed both servers');
+  },
   bake() {
     const dist = path.join(here, 'bake', 'dist');
     rmSync(dist, { recursive: true, force: true });
@@ -183,7 +210,7 @@ try {
   for (const [name, check] of Object.entries(examples)) {
     if (only.length && !only.includes(name)) continue;
     try {
-      check();
+      await check();
       console.log(`ok   ${name}`);
     } catch (e) {
       failed++;

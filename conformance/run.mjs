@@ -93,6 +93,8 @@ function cases() {
   const list = [
     ex('hello'),
     ex('buckets'),
+    // The build context of the Compose example (`sitefile up` on its compose.yaml is examples/run.mjs's and the compose-* cases').
+    ex('compose'),
     ex('hello', { suffix: ':build-arg', args: ['--build-arg', 'TITLE=Tom & <Jerry>'] }),
     ex('inline'),
     ex('multistage'),
