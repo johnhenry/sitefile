@@ -13,6 +13,7 @@ import {
   type AttachmentDeclaration,
 } from './attach.js';
 import { checkAttachmentModule, NodeAttachmentRunner } from './attach-node.js';
+import { sha256 } from './digest.js';
 import { SitefileError } from './errors.js';
 import { safeSegments } from './request-path.js';
 
@@ -109,8 +110,10 @@ export function attachmentName(module: string): string {
 /** One attachment of a running server: what `servers --json` and the server record say about it (never its config). */
 export interface LoadedAttachment {
   readonly name: string;
-  /** The module file, absolute. */
+  /** The module file, absolute; for an attachment the served image suggests, its path inside the image (`/_attach/x.wasm`). */
   readonly file: string;
+  /** It came from the served image, by name. */
+  readonly suggested?: true;
   readonly digest: string;
   readonly pinned: boolean;
   readonly declaration: AttachmentDeclaration;
@@ -132,6 +135,61 @@ export interface LoadAttachmentsOptions {
   readonly warn?: (message: string) => void;
   /** `error[E_ATTACHMENT]: …` lines, once per attachment and kind of failure. */
   readonly log?: (line: string) => void;
+  /** The served image, when the source is one: what `--attach <name>` (no path) is looked up in. */
+  readonly image?: ImageSuggestions | undefined;
+}
+
+/** What an image says about attachments: its labels, and its files. */
+export interface ImageSuggestions {
+  readonly labels: Readonly<Record<string, string>>;
+  /** The bytes of a file of the image, or undefined. */
+  readonly read: (path: string) => Uint8Array | undefined;
+}
+
+/** An attachment an image suggests with `dev.sitefile.attach.<name>.*` labels. A suggestion is never applied by itself. */
+export interface AttachSuggestion {
+  readonly name: string;
+  /** `dev.sitefile.attach.<name>.digest`: `sha256:<hex>` of the module. */
+  readonly digest: string;
+  /** `dev.sitefile.attach.<name>.file`: a path under `/_attach/` inside the image. */
+  readonly file: string;
+  /** `dev.sitefile.attach.<name>.about`, made printable (at most 120 characters). */
+  readonly about?: string;
+}
+
+const SUGGESTION_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/;
+const LABEL_PREFIX = 'dev.sitefile.attach.';
+
+/**
+ * The attachments `labels` suggest, by name. A suggestion needs a name of lower-case letters, digits, `_` and `-`,
+ * a `digest` that is a sha256 and a `file` under `/_attach/`; anything else is not one (an image's labels are not
+ * trusted to be well formed, and nothing of a malformed one is printed).
+ */
+export function attachSuggestions(labels: Readonly<Record<string, string>>): AttachSuggestion[] {
+  const names = new Set<string>();
+  for (const key of Object.keys(labels)) {
+    if (!key.startsWith(LABEL_PREFIX)) continue;
+    const rest = key.slice(LABEL_PREFIX.length);
+    const dot = rest.lastIndexOf('.');
+    if (dot > 0 && SUGGESTION_NAME.test(rest.slice(0, dot))) names.add(rest.slice(0, dot));
+  }
+  const out: AttachSuggestion[] = [];
+  for (const name of [...names].sort()) {
+    const digest = labels[`${LABEL_PREFIX}${name}.digest`];
+    const file = labels[`${LABEL_PREFIX}${name}.file`];
+    if (digest === undefined || file === undefined || !/^sha256:[0-9a-f]{64}$/.test(digest)) continue;
+    const segs = file.startsWith('/_attach/') && !/[?#%]/.test(file) ? safeSegments(file) : undefined;
+    if (!segs || segs.length < 2 || segs[0] !== '_attach') continue;
+    const about = labels[`${LABEL_PREFIX}${name}.about`];
+    const shown = about === undefined ? undefined : about.replace(/[^\x20-\x7e]/gu, '?').slice(0, 120);
+    out.push({ name, digest, file: '/' + segs.join('/'), ...(shown !== undefined && shown !== '' ? { about: shown } : {}) });
+  }
+  return out;
+}
+
+/** The line `serve` prints for a suggestion it does not apply. */
+export function suggestionNote(s: AttachSuggestion): string {
+  return `this image suggests the attachment '${s.name}' (${s.digest})${s.about !== undefined ? `: ${s.about}` : ''}; it runs only with --attach ${s.name}`;
 }
 
 /** The server's own path check, for a `rewrite`: the decoded path with its trailing slash, as the handler takes it. */
@@ -139,6 +197,22 @@ export function safeRewrite(p: string): { path: string } | undefined {
   const segs = safeSegments(p);
   if (!segs) return undefined;
   return { path: '/' + segs.join('/') + (p.endsWith('/') && segs.length > 0 ? '/' : '') };
+}
+
+function declare(name: string, spec: AttachSpec, options: LoadAttachmentsOptions): AttachmentDeclaration {
+  return {
+    name,
+    config: spec.config,
+    request: spec.request,
+    response: spec.response,
+    sensitiveHeaders: spec.sensitiveHeaders,
+    setCookies: spec.setCookies,
+    limits: {
+      memoryMiB: spec.memoryMiB ?? options.memoryMiB ?? ATTACH_MEMORY_MIB,
+      timeoutMs: spec.timeoutMs ?? options.timeoutMs ?? ATTACH_TIMEOUT_MS,
+      maxResultBytes: spec.maxResultBytes ?? ATTACH_MAX_RESULT,
+    },
+  };
 }
 
 /**
@@ -150,6 +224,30 @@ export async function loadAttachments(specs: readonly AttachSpec[], options: Loa
   const list: LoadedAttachment[] = [];
   const modules: Array<{ bytes: Uint8Array; limits: AttachmentDeclaration['limits'] }> = [];
   for (const spec of specs) {
+    if (!isModulePath(spec.module)) {
+      // A bare name: an attachment the served image suggests. Its labels pin it; the operator still names it.
+      const name = spec.module;
+      const suggested = options.image === undefined ? [] : attachSuggestions(options.image.labels);
+      const s = suggested.find((x) => x.name === name);
+      if (s === undefined) {
+        const others = suggested.length > 0 ? ` (it suggests: ${suggested.map((x) => x.name).join(', ')})` : '';
+        throw new SitefileError(
+          'E_NOT_FOUND',
+          options.image === undefined
+            ? `attachment '${attachmentName(name)}': '${name}' is not a module file, and only an image suggests attachments by name; to attach a file, write its path (./${name}.wasm)`
+            : `attachment '${attachmentName(name)}': the image suggests no attachment '${name}'${others}; to attach a file, write its path (./${name}.wasm)`,
+        );
+      }
+      const bytes = options.image?.read(s.file);
+      if (bytes === undefined) throw new SitefileError('E_ATTACHMENT', `attachment '${name}': the image's label names ${s.file}, which is not a file of the image`);
+      const max = spec.maxModuleBytes ?? ATTACH_MAX_MODULE;
+      if (sha256(bytes) !== s.digest) throw new SitefileError('E_INTEGRITY', `attachment '${name}': integrity mismatch: the image's label says ${s.digest}, its file ${s.file} is ${sha256(bytes)}`);
+      const digest = checkAttachmentModule(name, bytes, spec.integrity, max);
+      const declaration = declare(name, spec, options);
+      list.push({ name, file: s.file, suggested: true, digest, pinned: true, declaration });
+      modules.push({ bytes, limits: declaration.limits });
+      continue;
+    }
     const name = attachmentName(spec.module);
     const file = path.resolve(options.cwd ?? process.cwd(), spec.module);
     const max = spec.maxModuleBytes ?? ATTACH_MAX_MODULE;
@@ -160,19 +258,7 @@ export async function loadAttachments(specs: readonly AttachSpec[], options: Loa
     const bytes = new Uint8Array(await fs.readFile(file));
     const digest = checkAttachmentModule(name, bytes, spec.integrity, max);
     if (spec.integrity === undefined) options.warn?.(`attachment '${name}' has no digest, so ${spec.module} is trusted as it is (pin it as ${spec.module}@${digest})`);
-    const declaration: AttachmentDeclaration = {
-      name,
-      config: spec.config,
-      request: spec.request,
-      response: spec.response,
-      sensitiveHeaders: spec.sensitiveHeaders,
-      setCookies: spec.setCookies,
-      limits: {
-        memoryMiB: spec.memoryMiB ?? options.memoryMiB ?? ATTACH_MEMORY_MIB,
-        timeoutMs: spec.timeoutMs ?? options.timeoutMs ?? ATTACH_TIMEOUT_MS,
-        maxResultBytes: spec.maxResultBytes ?? ATTACH_MAX_RESULT,
-      },
-    };
+    const declaration = declare(name, spec, options);
     list.push({ name, file, digest, pinned: spec.integrity !== undefined, declaration });
     modules.push({ bytes, limits: declaration.limits });
   }

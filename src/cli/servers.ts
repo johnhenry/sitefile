@@ -11,7 +11,7 @@ import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
 import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
-import { attachNumber, isModulePath, loadAttachments, parseAttachSpec, type LoadedAttachments } from '../attachments.js';
+import { attachNumber, attachSuggestions, loadAttachments, parseAttachSpec, suggestionNote, type ImageSuggestions, type LoadedAttachments } from '../attachments.js';
 import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, SITE_RUNTIME, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
@@ -394,7 +394,7 @@ const run: Command = {
       const proxy = proxyOption(v);
       const live = reload !== undefined ? new LiveReload({ reload }) : undefined;
       // `--respond-stdin` prints its answers on standard output: an attachment's failure goes to standard error there.
-      const attached = await attachmentsOf(v, warn, v['respond-stdin'] ? (l) => void process.stderr.write(`${l}\n`) : logWriter(logging));
+      const attached = await attachmentsOf(v, warn, v['respond-stdin'] ? (l) => void process.stderr.write(`${l}\n`) : logWriter(logging), await imageSuggestions(store, source, tree));
       const siteOptions: SiteServerOptions = { ...(attached ? { attachments: attached.chain } : {}), ...(live ? { liveReload: live, warn } : {}), allowedHosts, proxy, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...(auth.server ? { auth: auth.server } : {}), ...perIp, ...sharing.server, ...(tls.server ? { tls: tls.server } : {}), compress: !!v.compress, ...(throttle ? { throttle: throttle.limits } : {}), ...(mime ? { mime } : {}), lastModified: () => modified, log: logWriter(logging), ...(content ? { content } : {}), ...(country !== undefined ? { country } : {}), ...spa, ...(base !== undefined ? { base } : {}), ...(rewriteBase !== undefined ? { rewriteBase } : {}), ...(profile ? { profile } : {}), devNotFound: !isWildcard(bind.host) };
       if (v['respond-stdin']) {
         await respondStdin(() => current, siteOptions);
@@ -461,19 +461,27 @@ const ATTACH_FLAGS = ['attach', 'attach-memory', 'attach-timeout'] as const;
  * `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server, loaded and checked
  * (a module that is refused stops the server from starting); undefined without `--attach`.
  */
-async function attachmentsOf(v: ParsedValues, warn: (m: string) => void, log: (line: string) => void): Promise<LoadedAttachments | undefined> {
+async function attachmentsOf(v: ParsedValues, warn: (m: string) => void, log: (line: string) => void, image?: ImageSuggestions): Promise<LoadedAttachments | undefined> {
   const memory = str(v['attach-memory']);
   const timeout = str(v['attach-timeout']);
   const memoryMiB = memory === undefined ? undefined : attachNumber('--attach-memory', 'a number of MiB', 4096, memory);
   const timeoutMs = timeout === undefined ? undefined : attachNumber('--attach-timeout', 'a number of milliseconds', 600000, timeout);
   const given = (v.attach as string[] | undefined) ?? [];
-  if (given.length === 0) {
-    if (memory !== undefined || timeout !== undefined) usage(`--attach-${memory !== undefined ? 'memory' : 'timeout'} needs --attach`);
-    return undefined;
-  }
+  if (given.length === 0 && (memory !== undefined || timeout !== undefined)) usage(`--attach-${memory !== undefined ? 'memory' : 'timeout'} needs --attach`);
   const specs = given.map(parseAttachSpec);
-  for (const spec of specs) if (!isModulePath(spec.module)) usage(`--attach expects a module file (a path, or a name ending in .wasm), got '${spec.module}'`);
-  return loadAttachments(specs, { memoryMiB, timeoutMs, warn, log });
+  const loaded = specs.length === 0 ? undefined : await loadAttachments(specs, { memoryMiB, timeoutMs, warn, log, image });
+  // What the image suggests and was not asked for: said, never applied.
+  for (const s of image === undefined ? [] : attachSuggestions(image.labels)) {
+    if (!loaded?.list.some((a) => a.suggested && a.name === s.name)) process.stderr.write(`note: ${suggestionNote(s)}\n`);
+  }
+  return loaded;
+}
+
+/** The labels and files of a served image, for the attachments it suggests; undefined for any other source. */
+async function imageSuggestions(store: Store, source: ServerState['source'], tree: Tree): Promise<ImageSuggestions | undefined> {
+  if (source.kind !== 'image') return undefined;
+  const { config } = await store.details(source.imageId);
+  return { labels: config.labels, read: (p) => tree.get(p)?.bytes };
 }
 
 /**

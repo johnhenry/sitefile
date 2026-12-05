@@ -621,8 +621,11 @@ fn attachments_of(
     v: &Parsed,
     warn: &dyn Fn(&str),
     log: crate::server::LogFn,
+    image: Option<crate::attach::ImageSuggestions>,
 ) -> Result<Option<Arc<crate::attach::AttachmentChain>>> {
-    use crate::attach::{attach_number, is_module_path, load_attachments, parse_attach_spec};
+    use crate::attach::{
+        attach_number, attach_suggestions, load_attachments, parse_attach_spec, suggestion_note,
+    };
     let memory = v.str("attach-memory");
     let timeout = v.str("attach-timeout");
     let memory_mib = match memory {
@@ -639,40 +642,48 @@ fn attachments_of(
         None => None,
     };
     let given = v.strs("attach");
-    if given.is_empty() {
-        if memory.is_some() || timeout.is_some() {
-            return usage(format!(
-                "--attach-{} needs --attach",
-                if memory.is_some() {
-                    "memory"
-                } else {
-                    "timeout"
-                }
-            ));
-        }
-        return Ok(None);
+    if given.is_empty() && (memory.is_some() || timeout.is_some()) {
+        return usage(format!(
+            "--attach-{} needs --attach",
+            if memory.is_some() {
+                "memory"
+            } else {
+                "timeout"
+            }
+        ));
     }
     let mut specs = Vec::new();
     for g in given {
         specs.push(parse_attach_spec(&g)?);
     }
-    if let Some(spec) = specs.iter().find(|s| !is_module_path(&s.module)) {
-        return usage(format!(
-            "--attach expects a module file (a path, or a name ending in .wasm), got '{}'",
-            spec.module
-        ));
+    let loaded = if specs.is_empty() {
+        None
+    } else {
+        Some(load_attachments(
+            &specs,
+            crate::attach::LoadAttachmentsOptions {
+                memory_mib,
+                timeout_ms,
+                cwd: None,
+                warn: Some(warn),
+                log: Some(log),
+                image,
+            },
+        )?)
+    };
+    // What the image suggests and was not asked for: said, never applied.
+    for s in image
+        .map(|i| attach_suggestions(i.labels))
+        .unwrap_or_default()
+    {
+        let attached = loaded
+            .as_ref()
+            .is_some_and(|(_, list)| list.iter().any(|a| a.suggested && a.name == s.name));
+        if !attached {
+            err(&format!("note: {}\n", suggestion_note(&s)));
+        }
     }
-    let (chain, _) = load_attachments(
-        &specs,
-        crate::attach::LoadAttachmentsOptions {
-            memory_mib,
-            timeout_ms,
-            cwd: None,
-            warn: Some(warn),
-            log: Some(log),
-        },
-    )?;
-    Ok(Some(Arc::new(chain)))
+    Ok(loaded.map(|(chain, _)| Arc::new(chain)))
 }
 
 fn allowed_hosts_of(v: &Parsed) -> Result<Vec<String>> {
@@ -1176,6 +1187,14 @@ fn run_serve(v: &Parsed) -> Result<i32> {
         let proxy = proxy_option(v)?;
         // `--respond-stdin` prints its answers on standard output: an attachment's failure goes to
         // standard error there.
+        // The labels and files of a served image, for the attachments it suggests.
+        let image_labels = match &source {
+            crate::servers::ServerSource::Image { image_id } => {
+                Some(store.details(image_id)?.config.labels)
+            }
+            _ => None,
+        };
+        let image_tree = shared.read().map(|t| t.clone()).unwrap_or_default();
         let attachments = attachments_of(
             v,
             &warn,
@@ -1184,6 +1203,12 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             } else {
                 log_writer(log_json)
             },
+            image_labels
+                .as_ref()
+                .map(|labels| crate::attach::ImageSuggestions {
+                    labels,
+                    tree: &image_tree,
+                }),
         )?;
         let site_options = SiteServerOptions {
             attachments,
@@ -1699,11 +1724,12 @@ fn serve_watch(v: &Parsed) -> Result<i32> {
             Err(e) => failed(&e),
         }
     };
-    // After every other option was checked, as the TypeScript CLI does.
+    // After every other option was checked, as the TypeScript CLI does; a build context suggests nothing.
     let attachments = attachments_of(
         v,
         &|m: &str| err(&format!("warning: {m}\n")),
         log_writer(log_json),
+        None,
     )?;
     let keys: std::cell::RefCell<Option<super::serve_keys::Keys>> = std::cell::RefCell::new(None);
     let rebuild = Arc::new(std::sync::atomic::AtomicBool::new(false));

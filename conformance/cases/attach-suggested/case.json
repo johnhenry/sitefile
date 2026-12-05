@@ -1,0 +1,154 @@
+{
+  "continue": true,
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\[\"last-modified\",\"[^\"]+\"\\]",
+      "[\"last-modified\",\"T\"]"
+    ]
+  ],
+  "steps": [
+    [
+      "build",
+      "examples/attachments",
+      "-t",
+      "suggests:1",
+      "--no-lockfile",
+      "--label",
+      "dev.sitefile.attach.csp.file=/_attach/csp.wasm",
+      "--label",
+      "dev.sitefile.attach.csp.digest=sha256:121c0427ea9b6886be499434430d918190ce15005fa3f96efa23f1af5e1f899a",
+      "--label",
+      "dev.sitefile.attach.csp.about=A Content-Security-Policy for HTML pages"
+    ],
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "suggests:1"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "suggests:1",
+        "--attach",
+        "csp,timeout=20000:default-src 'self'"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "suggests:1",
+        "--attach",
+        "nope"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    [
+      "build",
+      "examples/attachments",
+      "-t",
+      "wrong-digest:1",
+      "--no-lockfile",
+      "--label",
+      "dev.sitefile.attach.csp.file=/_attach/csp.wasm",
+      "--label",
+      "dev.sitefile.attach.csp.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "wrong-digest:1"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "wrong-digest:1",
+        "--attach",
+        "csp"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    [
+      "build",
+      "examples/attachments",
+      "-t",
+      "elsewhere:1",
+      "--no-lockfile",
+      "--label",
+      "dev.sitefile.attach.csp.file=/index.html",
+      "--label",
+      "dev.sitefile.attach.csp.digest=sha256:121c0427ea9b6886be499434430d918190ce15005fa3f96efa23f1af5e1f899a"
+    ],
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "elsewhere:1"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "elsewhere:1",
+        "--attach",
+        "csp"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "${CTX}/site",
+        "--attach",
+        "csp"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    },
+    {
+      "args": [
+        "serve",
+        "--respond-stdin",
+        "suggests:1",
+        "--attach",
+        "csp@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      ],
+      "stdin": "[{\"method\": \"GET\", \"target\": \"/\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/style.css\", \"headers\": {}}, {\"method\": \"GET\", \"target\": \"/_attach/csp.wasm\", \"headers\": {}}]"
+    }
+  ],
+  "expectError": [
+    [
+      3,
+      "error[E_NOT_FOUND]: attachment 'nope': the image suggests no attachment 'nope' (it suggests: csp); to attach a file, write its path (./nope.wasm)"
+    ],
+    [
+      6,
+      "error[E_INTEGRITY]: attachment 'csp': integrity mismatch: the image's label says sha256:0000000000000000000000000000000000000000000000000000000000000000, its file /_attach/csp.wasm is sha256:121c0427ea9b6886be499434430d918190ce15005fa3f96efa23f1af5e1f899a"
+    ],
+    [
+      9,
+      "error[E_NOT_FOUND]: attachment 'csp': the image suggests no attachment 'csp'; to attach a file, write its path (./csp.wasm)"
+    ],
+    [
+      10,
+      "error[E_NOT_FOUND]: attachment 'csp': 'csp' is not a module file, and only an image suggests attachments by name; to attach a file, write its path (./csp.wasm)"
+    ],
+    [
+      11,
+      "error[E_INTEGRITY]: attachment 'csp': integrity mismatch: expected sha256:0000000000000000000000000000000000000000000000000000000000000000, got sha256:121c0427ea9b6886be499434430d918190ce15005fa3f96efa23f1af5e1f899a"
+    ]
+  ]
+}

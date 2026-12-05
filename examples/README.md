@@ -28,6 +28,7 @@ both implementations and requires identical output.
 | [`theme/`](./theme/) | A site image: built with `-t theme:1` into the local image store rather than exported. |
 | [`themed-site/`](./themed-site/) | `FROM theme:1`: a site that starts from a stored theme image. Needs `theme/` built first (the runner does it). |
 | [`buckets/`](./buckets/) | `sitefile bucket put` and `bucket snapshot`: a bucket filled from `./public` and snapshotted is the image this recipe builds, with the same ID; `sitefile serve bucket:buckets` serves it by name. |
+| [`attachments/`](./attachments/) | Serve-time attachments (`serve --attach`): `gate.wasm`, an access gate keyed on a header, and `csp.wasm`, a Content-Security-Policy for HTML responses only, each a dependency-free Rust crate with its built module. The Sitefile puts `csp.wasm` under `/_attach/` so that an image built with the `dev.sitefile.attach.csp.*` labels suggests it; `serve` applies it only with `--attach csp`. |
 | [`compose/`](./compose/) | `sitefile up`, `ps` and `down` on a Compose file: a service with `build: .` (this directory's Sitefile, built in memory and rebuilt on change) and a folder service (`./notes`, with the `dev.sitefile.site` label) are served, and the `postgres` service is left for a container engine. |
 | [`bake/`](./bake/) | `sitefile bake`: a matrix of 2 locales × 2 environments builds four variants side by side. |
 
