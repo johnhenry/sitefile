@@ -2392,8 +2392,15 @@ mod tests {
         .unwrap();
         let resolved = attach_resolved(&spec, Path::new("/srv"));
         let rec = attach_record(&resolved, true);
+        // Absolute as the platform makes it (`D:\srv\g.wasm` on Windows).
+        let module = crate::export::exporter::resolve_path(&Path::new("/srv").join("./g.wasm"))
+            .display()
+            .to_string();
+        assert_eq!(resolved.module, module);
+        let mut shown = rec.clone();
+        shown["module"] = Value::String("/srv/g.wasm".into());
         assert_eq!(
-            serde_json::to_string(&rec).unwrap(),
+            serde_json::to_string(&shown).unwrap(),
             format!(
                 r#"{{"module":"/srv/g.wasm","integrity":"{digest}","config":"k=v","phases":"request","headers":"sensitive","cookies":"set","memory":8,"timeout":9,"maxResult":10,"maxModule":11}}"#
             )
