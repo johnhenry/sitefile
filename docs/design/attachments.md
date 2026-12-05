@@ -389,5 +389,21 @@ Where the sketch left a detail open, or the implementation chose differently, th
   `--attach-memory` / `--attach-timeout` set the first two for every attachment.
 - **Failure messages are the same text in both implementations** (a trap is `the module trapped`, whatever the
   engine says); the two cases where the engines can differ are in docs/RUST.md, "Known differences".
-- **Not yet built**: `-d`, the servers file and the server record; image label suggestions and `/_attach/`;
-  the example attachments and the gateway pattern section. They follow in the next pull requests of #374.
+- **A suggestion is said on standard error, always** (a `note:` line per suggestion that was not named), not
+  only on a terminal or with a verbose flag: a server's log is where an operator looks, and a line that only a
+  terminal shows cannot be tested or found later. `inspect` lists the labels as it lists any label.
+- **Labels are read strictly.** A suggestion needs a name of lower-case letters, digits, `_` and `-`, a `digest`
+  that is a sha256 and a `file` under `/_attach/` with no `..`, percent-encoding or query; anything else suggests
+  nothing and is not printed, and `about` is printed as printable ASCII, 120 characters at most. The image is
+  not trusted to label itself well.
+- **`/_attach/` is hidden everywhere**, not only when an image has such labels: the rule is then one sentence,
+  and a module cannot be fetched from a server that happens to serve the same tree from a directory.
+- **Only an image in the local store suggests.** An OCI archive file served directly, a directory and a bucket
+  do not, even with a `/_attach/` directory: their labels are either absent or not read by `serve` today.
+- **`--attach <name>@sha256:…`** is accepted and checked in addition to the image's own digest label.
+- **Not yet built**: `-d`, the servers file and the server record (`--attach` with `-d` is a usage error). The
+  record is to keep the attachment list without `config` values, as sketched above, which leaves one question
+  for the owner: a detached worker and `server restart` start from the record alone, so a config that is not
+  in it has to reach them some other way (handed over when the server is created, and asked for again by
+  `server restart`), or be kept after all in the record, which is already a private file (mode 0600) holding
+  password verifiers. The first version does neither.

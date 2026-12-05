@@ -2064,7 +2064,8 @@ sitefile serve ./dist --attach ./locale.wasm --attach ./csp.wasm,phases=response
 `--attach <module>[@sha256:<digest>][,<option>=<value>]...[:<config>]`, repeatable. Attachments run in the order
 given.
 
-- `<module>` is a `.wasm` file (a path, or a name ending in `.wasm`), relative to the current directory.
+- `<module>` is a `.wasm` file (a path, or a name ending in `.wasm`), relative to the current directory; or a
+  bare name, for an attachment the served image suggests (below).
 - `@sha256:<digest>` pins the file: any other content is `error[E_INTEGRITY]` and the server does not start.
   Without it the server starts and warns, naming the digest that would pin the file.
 - `:<config>` is text handed to the module with every call. sitefile does not read it. It starts at the first `:`
@@ -2181,11 +2182,109 @@ In the `response` phase the same object has `"phase": "response"`, `"status"` (t
 **What an attachment cannot do**, on purpose: reach the network, a file, the clock or randomness beyond `now` and
 `random`; keep state; read the tree or serve a file that is not in it; run without being named on the command
 line; change a build's output or an image; replace `--auth` or the IP rules. For what needs any of that (single
-sign-on, rate limits across processes, shipping logs), put a gateway in front of `serve`.
+sign-on, rate limits across processes, shipping logs), put a gateway in front of `serve`
+([the gateway pattern](#the-gateway-pattern)).
+
+**What an image may suggest.** An image can carry an attachment and say so, with labels (`build --label`); it
+can never make a server run one.
+
+```sh
+sitefile build . -t docs:1 \
+  --label dev.sitefile.attach.csp.file=/_attach/csp.wasm \
+  --label dev.sitefile.attach.csp.digest=sha256:121c… \
+  --label "dev.sitefile.attach.csp.about=A Content-Security-Policy for HTML pages"
+sitefile serve docs:1
+# note: this image suggests the attachment 'csp' (sha256:121c…): A Content-Security-Policy for HTML pages; it runs only with --attach csp
+sitefile serve docs:1 --attach "csp:default-src 'self'"
+```
+
+- The module is an ordinary file of the image, under `/_attach/` (the recipe copies it there). **Files under
+  `/_attach/` are never served**, by any server, whatever is served: a request for one is a `404`, like a request
+  for `_redirects`.
+- A suggestion is the labels `dev.sitefile.attach.<name>.file` (a path under `/_attach/`) and
+  `dev.sitefile.attach.<name>.digest` (the module's `sha256:`), with an optional `.about` line. The name is
+  lower-case letters, digits, `_` and `-`. Labels that do not have this shape suggest nothing, and nothing of
+  them is printed (an image's labels are not trusted); `about` is printed as printable ASCII, 120 characters at
+  most.
+- `serve <image>` **never applies a suggestion.** It says so once per suggestion, as a `note:` on standard
+  error, unless that attachment was named.
+- `--attach <name>` (no path, no `.wasm`) applies the suggestion of that name in the served image, with the same
+  options and config as a file. The file must then have the digest its label says, or the server does not start
+  (`error[E_INTEGRITY]: attachment 'csp': integrity mismatch: the image's label says sha256:…, its file
+  /_attach/csp.wasm is sha256:…`); `--attach csp@sha256:…` pins it to a digest of the operator's own as well.
+  The module gets the same checks as a file (no imports, the ABI's exports, the size limit).
+- Only an image in the local store suggests. A directory, an archive file or a bucket never does, whatever it
+  holds under `/_attach/` (`--attach <name>` there is `E_NOT_FOUND` and says to write the file's path), and
+  there is no flag that applies every suggestion at once.
+
+`examples/attachments/` has two attachments with their sources (an access gate keyed on a header, and a
+Content-Security-Policy for HTML responses only) and a Sitefile whose image suggests one of them.
 
 From a program: `createSiteHandler(tree, { attachments })` takes the chain that `createAttachmentChain` builds
 from declarations and a runner (`@johnhenry/sitefile/site-handler` exports both, with no `node:` import); the Rust
 crate has `sitefile::attach` and `SiteServerOptions::attachments` (docs/RUST.md, "Embedding the crate").
+
+### The gateway pattern
+
+An attachment computes on one request. What needs more than that belongs in front of `serve`, in a reverse proxy:
+signing people in against an identity provider, sessions, rate limits that hold across requests and processes,
+certificates for many names, shipping logs. `serve` stays the thing that knows the site's own rules (clean URLs,
+`_redirects`, `_headers`, the 404 page, `--base`), so those are written once.
+
+```sh
+sitefile serve -d --name docs -p 127.0.0.1:8080 --allowed-host docs.example.com docs:1
+```
+
+- **Bind loopback** (`-p 127.0.0.1:<port>`; it is the default host), so that the gateway is the only way in. If
+  the gateway runs on another machine, bind an address only it reaches and add `--allow-ip <its address>`.
+- **Name the public host** with `--allowed-host`. A gateway that passes the `Host` header on sends the public
+  name, and `serve` refuses a name it was not told (`403`; this is its DNS-rebinding guard, and `localhost` and
+  IP addresses are always allowed).
+- **`serve` reads no `X-Forwarded-*` or `Forwarded` header.** Behind a gateway the client address it sees is the
+  gateway's: that is what `--log-ip` logs, what `--allow-ip` and `--deny-ip` match, and what an attachment is
+  given. Nothing a client writes into such a header changes what `serve` does. Rules per client belong in the
+  gateway, which knows the client.
+- **`--base /docs/`** when the gateway serves the site under a path and passes the path on unchanged.
+- Attachments still run, after the gateway: a gateway cannot see `serve`'s rules, and an attachment cannot see
+  the gateway's sessions. Use each for what it sees.
+
+Caddy passes the `Host` header on by default, so this is a whole gateway with TLS:
+
+```
+docs.example.com {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+and with sign-in delegated to an authentication service (`forward_auth`; the service and its path are yours):
+
+```
+docs.example.com {
+	forward_auth 127.0.0.1:9091 {
+		uri /api/verify
+	}
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+nginx sends the upstream's own address as `Host` unless told otherwise, so pass the public one; a rate limit per
+client is two lines there:
+
+```
+limit_req_zone $binary_remote_addr zone=docs:10m rate=10r/s;
+
+server {
+    server_name docs.example.com;
+    location / {
+        limit_req zone=docs burst=20;
+        proxy_set_header Host $host;
+        proxy_pass http://127.0.0.1:8080;
+    }
+}
+```
+
+These are sketches of the shape, not hardened configurations: TLS, timeouts and the authentication service are
+the gateway's own subjects, in its own documentation.
 
 ### Several servers: `up`, `down`, `ps`
 
