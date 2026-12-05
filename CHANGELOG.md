@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Compose up, down and ps for embedders** (johnhenry/sitefile#378, PR #PRNUM): what `sitefile up`, `down` and
+- **Compose up, down and ps for embedders** (johnhenry/sitefile#378, PR #381): what `sitefile up`, `down` and
   `ps` do with a servers file or a Compose file moved from the CLI into the new Rust module `compose_up`, and the
   CLI prints from it (output unchanged). `compose_file::is_site` (with `is_site_image`) is the one rule for which
   services are sites; `compose_up::project_plan` gives every entry as data (`ProjectPlan`, `PlanRow`,
