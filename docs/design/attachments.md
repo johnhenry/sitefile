@@ -380,9 +380,10 @@ Where the sketch left a detail open, or the implementation chose differently, th
 - **`now` is always passed** (the open point above): a module that ignores it is as reproducible as before, and
   one that needs it does not have to be declared differently.
 - **Attachments run before `--proxy` routes** as well as before `_redirects`: a proxy route is a lookup too.
-- **The time limit is wall-clock, 50 ms by default**, as sketched. Measured on the development machine, a call
-  of the test module (instantiate, parse the request, answer) takes well under a millisecond in both engines;
-  the limit is there for a module that loops. In the TypeScript host the clock starts when a worker thread that
+- **The time limit is wall-clock, 50 ms by default**, as sketched. Measured through `serve --respond-stdin` (2000 requests,
+  two calls each, on a busy development machine), a call of the test module (instantiate, parse the request,
+  answer) costs about 0.7 ms in the TypeScript host and 0.3 ms in the Rust host, so 50 ms leaves two orders of
+  magnitude; the limit is there for a module that loops. In the TypeScript host the clock starts when a worker thread that
   is already up takes the call, so starting a worker is never counted.
 - **Per-attachment limits are options of the spec** (`memory=`, `timeout=`, `max-result=`, `max-module=`), and
   `--attach-memory` / `--attach-timeout` set the first two for every attachment.
