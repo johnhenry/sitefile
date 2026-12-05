@@ -167,6 +167,10 @@ test('pass: set and remove win over _headers and built-in headers; "before" puts
   r = await p.respond('/nope');
   assert.equal(r.status, 404);
   assert.match(r.headers.get('x-saw')!, /^response GET path=\/nope .* status=404 /);
+  // The root path keeps its meaning with a chain in the way (it is a directory request: `/index.html`, not a redirect).
+  r = await p.respond('/');
+  assert.deepEqual([r.status, r.body], [200, '<h1>home</h1>']);
+  assert.match(r.headers.get('x-saw')!, /^response GET path=\/ raw=\/ /);
   // HEAD runs the same chain; only the body is dropped.
   r = await p.respond('/secret.txt', { method: 'HEAD' });
   assert.match(r.headers.get('x-saw')!, /^response HEAD path=\/secret\.txt .* status=200 /);

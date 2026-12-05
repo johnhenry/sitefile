@@ -6,7 +6,7 @@
     "--attach",
     "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@saw=x-first",
     "--attach",
-    "../../../test/fixtures/attach/probe.wasm,timeout=20000:at=/x@request@raw={\"rewrite\":\"/old\"};;at=/y@request@raw={\"rewrite\":\"/moved/\"};;at=/z@request@raw={\"rewrite\":\"/fr/\"}",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:at=/x@request@raw={\"rewrite\":\"/old\"};;at=/y@request@raw={\"rewrite\":\"/moved/\"};;at=/z@request@raw={\"rewrite\":\"/fr/\"};;at=/root@request@raw={\"rewrite\":\"/\"}",
     "--attach",
     "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@saw=x-last-request;;response@saw=x-last-response"
   ],
@@ -38,6 +38,20 @@
       "expect": {
         "status": 200,
         "body": "<h1>accueil</h1>\n"
+      }
+    },
+    {
+      "target": "/docs/root",
+      "expect": {
+        "status": 200,
+        "body": "<h1>home</h1>\n"
+      }
+    },
+    {
+      "target": "/docs/",
+      "expect": {
+        "status": 200,
+        "body": "<h1>home</h1>\n"
       }
     },
     {

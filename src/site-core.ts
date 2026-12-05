@@ -1168,7 +1168,8 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
       }
       state.attached = { request: { ...asked, path: phase.path }, ran: phase.ran, after: phase.after, base: baseList };
       segs = phase.path.split('/').filter((x) => x !== '');
-      trailingSlash = phase.path.endsWith('/') && segs.length > 0;
+      // `/` ends with a slash too, as it did when it was the request's own path.
+      trailingSlash = phase.path.endsWith('/');
     }
     const vpath = '/' + segs.join('/');
     // `_headers` patterns match the request path (with its trailing slash).

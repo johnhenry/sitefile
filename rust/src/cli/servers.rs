@@ -1498,11 +1498,6 @@ fn serve_watch(v: &Parsed) -> Result<i32> {
     }
     let bind = parse_publish(v.str("publish"))?;
     let proxy = proxy_option(v)?;
-    let attachments = attachments_of(
-        v,
-        &|m: &str| err(&format!("warning: {m}\n")),
-        log_writer(v.str("log-format") == Some("json")),
-    )?;
     let allowed_hosts = allowed_hosts_of(v)?;
     let isolate = isolate_of(v)?;
     let cache = cache_of(v)?;
@@ -1704,6 +1699,12 @@ fn serve_watch(v: &Parsed) -> Result<i32> {
             Err(e) => failed(&e),
         }
     };
+    // After every other option was checked, as the TypeScript CLI does.
+    let attachments = attachments_of(
+        v,
+        &|m: &str| err(&format!("warning: {m}\n")),
+        log_writer(log_json),
+    )?;
     let keys: std::cell::RefCell<Option<super::serve_keys::Keys>> = std::cell::RefCell::new(None);
     let rebuild = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut on_started = || -> Result<()> {

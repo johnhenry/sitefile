@@ -27,6 +27,26 @@
       }
     },
     {
+      "target": "/",
+      "expect": {
+        "status": 200,
+        "body": "<h1>home</h1>\n",
+        "headers": {
+          "x-from": "attachment",
+          "x-only": "default"
+        }
+      }
+    },
+    {
+      "target": "/fr",
+      "expect": {
+        "status": 301,
+        "headers": {
+          "location": "/fr/"
+        }
+      }
+    },
+    {
       "target": "/missing",
       "expect": {
         "status": 404,

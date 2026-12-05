@@ -4414,7 +4414,8 @@ fn answer_site(
                     .filter(|x| !x.is_empty())
                     .map(str::to_string)
                     .collect();
-                trailing = path.ends_with('/') && !segs.is_empty();
+                // `/` ends with a slash too, as it did when it was the request's own path.
+                trailing = path.ends_with('/');
                 *attached = Some(Attached {
                     request: AttachedRequest { path, ..asked },
                     ran,

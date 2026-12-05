@@ -1624,6 +1624,10 @@ mod tests {
         assert_eq!(r.header("x-only"), Some("default"));
         assert_eq!(r.header("access-control-allow-origin"), None);
 
+        // the root path keeps its meaning with a chain in the way (`/index.html`, not a redirect)
+        let r = get(&options, "/");
+        assert_eq!((r.status, body(&r).as_str()), (200, "<h1>home</h1>"));
+
         // a rewrite is what the next attachment, _redirects, _headers and the lookup see
         let (options, _) = probes(
             vec![
