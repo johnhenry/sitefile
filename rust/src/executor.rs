@@ -190,6 +190,10 @@ pub struct BuildOptions {
     /// Stops the build: checked before each stage, operation, plugin or tool call,
     /// import and download; a cancelled build fails with `E_CANCELLED`.
     pub cancel: Option<CancelToken>,
+    /// Registry credentials for `BASE` and `FROM <registry image>` pulls, asked lazily when the
+    /// registry demands authentication (#379). `None`: `$SITEFILE_REGISTRY_AUTH`, then Docker's
+    /// configuration, from the process environment.
+    pub registry_credentials: Option<crate::registry::CredentialProvider>,
 }
 
 /// A handle that cancels a running build ([`BuildOptions::cancel`]). Clones
@@ -216,6 +220,15 @@ impl CancelToken {
         } else {
             Ok(())
         }
+    }
+}
+
+/// A pull that the build's token stopped fails as the build does ("the build was cancelled").
+fn as_build_cancelled(e: SitefileError) -> SitefileError {
+    if e.code == E_CANCELLED {
+        SitefileError::cancelled()
+    } else {
+        e
     }
 }
 
@@ -283,6 +296,7 @@ impl Default for BuildOptions {
             record_steps: false,
             store_home: None,
             cancel: None,
+            registry_credentials: None,
         }
     }
 }
@@ -1013,15 +1027,18 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
                 insecure_registries: options.insecure_registries.clone(),
                 allow_private_network: options.fetch_policy.allow_private_network,
                 network: options.fetch_policy.network.clone(),
+                credentials: options.registry_credentials.clone(),
                 ..Default::default()
             },
+            cancel: options.cancel.clone(),
             warn: Some(&image_warn),
             span: Some(span.clone()),
             lead: Some(format!("{lead} image")),
             ..ResolveBaseOptions::new(store)
         };
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let r = resolve_from_image(reference, at, is_local, guard.as_mut(), &o)?;
+        let r = resolve_from_image(reference, at, is_local, guard.as_mut(), &o)
+            .map_err(as_build_cancelled)?;
         used_images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1336,12 +1353,14 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
                         insecure_registries: options.insecure_registries.clone(),
                         allow_private_network: options.fetch_policy.allow_private_network,
                         network: options.fetch_policy.network.clone(),
+                        credentials: options.registry_credentials.clone(),
                         ..Default::default()
                     },
+                    cancel: options.cancel.clone(),
                     warn: Some(&warn_fn),
                     ..ResolveBaseOptions::new(&store)
                 };
-                resolve_base(&r, lock.as_mut(), &o)
+                resolve_base(&r, lock.as_mut(), &o).map_err(as_build_cancelled)
             };
             if base_platforms.len() > 1 {
                 for platform in &base_platforms {

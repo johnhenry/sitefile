@@ -46,6 +46,7 @@
 
 use crate::digest::{is_integrity, sha256};
 use crate::error::{ErrorCode::*, Result, SitefileError};
+use crate::executor::CancelToken;
 use crate::export::attest::{referrers_tag, Referrer, ReferrerDescriptor};
 use crate::export::oci::{
     media, parse_config, parse_manifest, parse_platform, Descriptor, ParsedManifest,
@@ -142,8 +143,11 @@ impl fmt::Debug for Credentials {
 const DOCKER_HUB_KEYS: [&str; 3] = ["docker.io", "index.docker.io", "registry-1.docker.io"];
 const DEFAULT_HELPER_TIMEOUT_MS: u64 = 15_000;
 
-/// `https://index.docker.io/v1/`, `registry.example.com:5000/x` -> host key.
-fn host_key(k: &str) -> String {
+/// `https://index.docker.io/v1/`, `registry.example.com:5000/x` -> host key: the scheme and the
+/// path are stripped, the host is lowercased, and Docker Hub's aliases (`docker.io`,
+/// `index.docker.io`, `registry-1.docker.io`) are `docker.io`. What a Docker `config.json` key, a
+/// `$SITEFILE_REGISTRY_AUTH` key and a registry are compared by.
+pub fn host_key(k: &str) -> String {
     let b = k.as_bytes();
     let alpha = b.iter().take_while(|c| c.is_ascii_alphabetic()).count();
     let no_scheme = if alpha > 0 && k[alpha..].starts_with("://") {
@@ -163,7 +167,8 @@ fn host_key(k: &str) -> String {
     }
 }
 
-fn key_matches(config_key: &str, registry: &str) -> bool {
+/// Whether a Docker `config.json` (or `$SITEFILE_REGISTRY_AUTH`) key names `registry`.
+pub fn key_matches(config_key: &str, registry: &str) -> bool {
     host_key(config_key) == host_key(registry)
 }
 
@@ -371,8 +376,36 @@ pub fn resolve_credentials_with_timeout(
     env: &Env,
     helper_timeout_ms: u64,
 ) -> Result<Option<Credentials>> {
+    Ok(
+        resolve_credentials_with_source(registry, explicit, env, helper_timeout_ms)?
+            .map(|(c, _)| c),
+    )
+}
+
+/// Where [`resolve_credentials_with_source`] found the credentials (#379).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialSource {
+    /// The caller's (`--username` and `--password-stdin`).
+    Explicit,
+    /// `$SITEFILE_REGISTRY_AUTH`, under this key.
+    Environment { key: String },
+    /// Docker's `config.json` `auths`, under this key.
+    Auths { key: String },
+    /// A credential helper: `docker-credential-<name>`, named by `credHelpers` (`for_registry`) or
+    /// `credsStore`.
+    Helper { name: String, for_registry: bool },
+}
+
+/// [`resolve_credentials_with_timeout`], saying which source answered. `None`: anonymous access
+/// (also when a helper was asked and had nothing).
+pub fn resolve_credentials_with_source(
+    registry: &str,
+    explicit: Option<&Credentials>,
+    env: &Env,
+    helper_timeout_ms: u64,
+) -> Result<Option<(Credentials, CredentialSource)>> {
     if let Some(c) = explicit {
-        return Ok(Some(c.clone()));
+        return Ok(Some((c.clone(), CredentialSource::Explicit)));
     }
     if let Some(raw) = env.get("SITEFILE_REGISTRY_AUTH").filter(|s| !s.is_empty()) {
         let bad = || {
@@ -383,7 +416,7 @@ pub fn resolve_credentials_with_timeout(
         for (k, v) in o {
             if key_matches(k, registry) {
                 if let Some(c) = from_entry(v) {
-                    return Ok(Some(c));
+                    return Ok(Some((c, CredentialSource::Environment { key: k.clone() })));
                 }
             }
         }
@@ -402,7 +435,16 @@ pub fn resolve_credentials_with_timeout(
     if let Some(helpers) = cfg.get("credHelpers").and_then(Value::as_object) {
         for (k, v) in helpers {
             if let (true, Some(name)) = (key_matches(k, registry), nonempty(Some(v))) {
-                return run_credential_helper(&name, &server_url, env, helper_timeout_ms);
+                let c = run_credential_helper(&name, &server_url, env, helper_timeout_ms)?;
+                return Ok(c.map(|c| {
+                    (
+                        c,
+                        CredentialSource::Helper {
+                            name,
+                            for_registry: true,
+                        },
+                    )
+                }));
             }
         }
     }
@@ -410,13 +452,22 @@ pub fn resolve_credentials_with_timeout(
         for (k, v) in auths {
             if key_matches(k, registry) {
                 if let Some(c) = from_entry(v) {
-                    return Ok(Some(c));
+                    return Ok(Some((c, CredentialSource::Auths { key: k.clone() })));
                 }
             }
         }
     }
     if let Some(store) = nonempty(cfg.get("credsStore")) {
-        return run_credential_helper(&store, &server_url, env, helper_timeout_ms);
+        let c = run_credential_helper(&store, &server_url, env, helper_timeout_ms)?;
+        return Ok(c.map(|c| {
+            (
+                c,
+                CredentialSource::Helper {
+                    name: store,
+                    for_registry: false,
+                },
+            )
+        }));
     }
     Ok(None)
 }
@@ -1990,6 +2041,115 @@ pub fn resolve_digest(store: &Store, client: &RegistryClient, r: &ImageRef) -> R
     Ok(fetch_manifest_cached(store, client, &r.name, r.tag.as_deref().unwrap_or("latest"))?.digest)
 }
 
+/// Bytes moved for one blob of a pull or push (#379).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferProgress {
+    pub digest: String,
+    /// Bytes of this blob moved so far.
+    pub bytes: u64,
+    /// The blob's size.
+    pub size: u64,
+    /// Bytes of the whole transfer moved so far, this blob's included.
+    pub transferred: u64,
+    /// The total size of the blobs this transfer moves: those missing from the store for a pull
+    /// (known once the manifest is read), those the registry lacks for a push (known once its
+    /// `HEAD` requests are done). A blob already in place is neither counted nor reported.
+    pub total: u64,
+}
+
+/// Called with [`TransferProgress`] while a blob moves: on its first bytes, then at most every
+/// [`PROGRESS_INTERVAL`], and once when it is in place (`bytes == size`; a blob mounted from
+/// another repository reports only that).
+pub type ProgressCallback = Arc<dyn Fn(&TransferProgress) + Send + Sync>;
+
+/// The least time between two [`TransferProgress`] calls for one blob, but its last.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
+
+/// `E_CANCELLED` for a pull or push (`what`).
+fn transfer_cancelled(what: &str) -> SitefileError {
+    SitefileError::plain(E_CANCELLED, format!("the {what} was cancelled"))
+}
+
+fn check_transfer(cancel: Option<&CancelToken>, what: &str) -> Result<()> {
+    match cancel {
+        Some(c) if c.is_cancelled() => Err(transfer_cancelled(what)),
+        _ => Ok(()),
+    }
+}
+
+/// Counts the bytes read through it for [`TransferProgress`] and fails a read once cancelled.
+struct Metered<R> {
+    inner: R,
+    cancel: Option<CancelToken>,
+    progress: Option<ProgressCallback>,
+    digest: String,
+    size: u64,
+    /// Bytes of the transfer moved before this blob.
+    before: u64,
+    total: u64,
+    bytes: u64,
+    last: Option<Instant>,
+}
+
+impl<R> Metered<R> {
+    fn new(
+        inner: R,
+        cancel: Option<CancelToken>,
+        progress: Option<ProgressCallback>,
+        d: &Descriptor,
+        before: u64,
+        total: u64,
+    ) -> Self {
+        Metered {
+            inner,
+            cancel,
+            progress,
+            digest: d.digest.clone(),
+            size: d.size,
+            before,
+            total,
+            bytes: 0,
+            last: None,
+        }
+    }
+}
+
+/// The last [`TransferProgress`] of a blob: all of it moved.
+fn report_done(progress: Option<&ProgressCallback>, d: &Descriptor, before: u64, total: u64) {
+    if let Some(p) = progress {
+        p(&TransferProgress {
+            digest: d.digest.clone(),
+            bytes: d.size,
+            size: d.size,
+            transferred: before.saturating_add(d.size),
+            total,
+        });
+    }
+}
+
+impl<R: Read> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(io::Error::other("cancelled"));
+        }
+        let n = self.inner.read(buf)?;
+        self.bytes = self.bytes.saturating_add(n as u64);
+        if let Some(p) = &self.progress {
+            if n > 0 && self.last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                self.last = Some(Instant::now());
+                p(&TransferProgress {
+                    digest: self.digest.clone(),
+                    bytes: self.bytes.min(self.size),
+                    size: self.size,
+                    transferred: self.before.saturating_add(self.bytes.min(self.size)),
+                    total: self.total,
+                });
+            }
+        }
+        Ok(n)
+    }
+}
+
 #[derive(Default)]
 pub struct PullImageOptions<'a> {
     /// `os/arch` used to pick from an index (default linux/amd64).
@@ -2001,6 +2161,12 @@ pub struct PullImageOptions<'a> {
     /// Tag the image locally as the reference (registry/name:tag).
     pub tag: bool,
     pub on_event: Option<&'a dyn Fn(&str)>,
+    /// Stops the pull before its next manifest or blob request and during a blob download
+    /// (`E_CANCELLED`, "the pull was cancelled"). Nothing is registered or tagged then; blobs
+    /// already in the store stay as cache (#379).
+    pub cancel: Option<CancelToken>,
+    /// Bytes moved per blob ([`TransferProgress`]).
+    pub on_progress: Option<ProgressCallback>,
 }
 
 #[derive(Debug, Clone)]
@@ -2041,10 +2207,13 @@ pub fn pull_image(
         .unwrap_or_else(|| "latest".into());
     let limits = client.limits;
     let reg = &client.registry;
+    let cancel = o.cancel.as_ref();
 
+    check_transfer(cancel, "pull")?;
     let root = fetch_manifest_cached(store, client, repo, &reference)?;
     let manifest = if is_index_type(&root.media_type) {
         let d = select_platform(&root.bytes, &platform)?;
+        check_transfer(cancel, "pull")?;
         fetch_manifest_cached(store, client, repo, &d.digest)?
     } else if is_manifest_type(&root.media_type) {
         root.clone()
@@ -2097,18 +2266,40 @@ pub fn pull_image(
         ));
     }
     let mut seen = std::collections::HashSet::new();
-    for d in blobs.into_iter().filter(|d| seen.insert(d.digest.clone())) {
+    let unique: Vec<&Descriptor> = blobs
+        .into_iter()
+        .filter(|d| seen.insert(d.digest.clone()))
+        .collect();
+    let to_move: u64 = unique
+        .iter()
+        .filter(|d| !store.has_blob(&d.digest, Some(d.size)))
+        .map(|d| d.size)
+        .sum();
+    let mut moved: u64 = 0;
+    for d in unique {
+        check_transfer(cancel, "pull")?;
         if store.has_blob(&d.digest, Some(d.size)) {
             store.touch_blob(&d.digest); // recently used: protected from the cache size limit
             say(&format!("{}: already exists", short_id(&d.digest)));
             continue;
         }
         let mut reader = client.get_blob(repo, d)?;
+        let mut metered = Metered::new(
+            &mut reader,
+            o.cancel.clone(),
+            o.on_progress.clone(),
+            d,
+            moved,
+            to_move,
+        );
         if let Err(e) =
-            store.import_blob(&d.digest, d.size, &mut reader, Some(limits.max_blob_bytes))
+            store.import_blob(&d.digest, d.size, &mut metered, Some(limits.max_blob_bytes))
         {
+            check_transfer(cancel, "pull")?;
             return Err(reader.take_error().unwrap_or(e));
         }
+        report_done(o.on_progress.as_ref(), d, moved, to_move);
+        moved = moved.saturating_add(d.size);
         say(&format!(
             "{}: pulled ({} bytes)",
             short_id(&d.digest),
@@ -2144,6 +2335,7 @@ pub fn pull_image(
             ));
         }
     }
+    check_transfer(cancel, "pull")?;
     let tag_ref = o.tag.then(|| ImageRef {
         registry: Some(registry.clone()),
         name: r.name.clone(),
@@ -2177,11 +2369,53 @@ pub fn push_image(
     r: &ImageRef,
     on_event: Option<&dyn Fn(&str)>,
 ) -> Result<(String, u64, PushResult)> {
+    push_image_with(
+        store,
+        client,
+        id,
+        r,
+        &PushImageOptions {
+            on_event,
+            ..Default::default()
+        },
+    )
+}
+
+/// Options for [`push_image_with`] (#379).
+#[derive(Default)]
+pub struct PushImageOptions<'a> {
+    pub on_event: Option<&'a dyn Fn(&str)>,
+    /// Stops the push before its next request and during a blob upload (`E_CANCELLED`, "the push
+    /// was cancelled"). The manifest is not pushed then; blobs already uploaded stay on the
+    /// registry.
+    pub cancel: Option<CancelToken>,
+    /// Bytes moved per blob ([`TransferProgress`]).
+    pub on_progress: Option<ProgressCallback>,
+}
+
+/// One blob of a push, once the registry was asked whether it has it.
+struct PushBlob {
+    d: Descriptor,
+    exists: bool,
+    /// The repository to mount it from (a layer of the BASE image on this registry).
+    mount: Option<String>,
+}
+
+/// [`push_image`] with cancellation and byte progress. Every blob is checked with the registry
+/// (`HEAD`) before the first upload, so that the total is known.
+pub fn push_image_with(
+    store: &Store,
+    client: &RegistryClient,
+    id: &str,
+    r: &ImageRef,
+    o: &PushImageOptions<'_>,
+) -> Result<(String, u64, PushResult)> {
     let say = |m: &str| {
-        if let Some(f) = on_event {
+        if let Some(f) = o.on_event {
             f(m)
         }
     };
+    let cancel = o.cancel.as_ref();
     let repo = r.name.as_str();
     if let Some(d) = r.digest.as_deref().filter(|d| *d != id) {
         return Err(SitefileError::plain(
@@ -2211,10 +2445,11 @@ pub fn push_image(
             .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?;
         None
     };
+    check_transfer(cancel, "push")?;
     client.ping()?;
-    let mut counts = PushResult::default();
     let mut seen = std::collections::HashSet::new();
-    let mut push_blobs_of = |manifest_bytes: &[u8]| -> Result<()> {
+    // What each manifest's blobs are on the registry: asked for all of them first.
+    let mut blobs_of = |manifest_bytes: &[u8]| -> Result<Vec<PushBlob>> {
         let parsed = parse_manifest(manifest_bytes)
             .map_err(|e| SitefileError::plain(E_STORE, format!("image {id}: {e}")))?;
         // Layers of the BASE image can be mounted from its repository when it lives on this registry.
@@ -2242,16 +2477,14 @@ pub fn push_image(
                 }
             }
         }
+        let mut out = Vec::new();
         for d in std::iter::once(&parsed.config).chain(parsed.layers.iter()) {
             if !seen.insert(d.digest.clone()) {
                 continue;
             }
-            if client.has_blob(repo, &d.digest)? {
-                counts.existing += 1;
-                say(&format!("{}: layer already exists", short_id(&d.digest)));
-                continue;
-            }
-            if !store.has_blob(&d.digest, Some(d.size)) {
+            check_transfer(cancel, "push")?;
+            let exists = client.has_blob(repo, &d.digest)?;
+            if !exists && !store.has_blob(&d.digest, Some(d.size)) {
                 return Err(SitefileError::plain(
                     E_STORE,
                     format!(
@@ -2260,20 +2493,81 @@ pub fn push_image(
                     ),
                 ));
             }
+            out.push(PushBlob {
+                d: d.clone(),
+                exists,
+                mount: if base_layers.contains(&d.digest) {
+                    mount_from.clone()
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(out)
+    };
+    let manifest_bytes = root_bytes;
+    // (child descriptor and its bytes, or None for a single manifest; its blobs)
+    let mut plan: Vec<(
+        Option<(crate::export::oci::IndexChild, Vec<u8>)>,
+        Vec<PushBlob>,
+    )> = Vec::new();
+    match &children {
+        Some(children) => {
+            for c in children {
+                let bytes = store.read_blob(&c.digest, Some(c.size))?;
+                let blobs = blobs_of(&bytes)?;
+                plan.push((Some((c.clone(), bytes)), blobs));
+            }
+        }
+        None => plan.push((None, blobs_of(&manifest_bytes)?)),
+    }
+    let total: u64 = plan
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .filter(|b| !b.exists)
+        .map(|b| b.d.size)
+        .sum();
+    let mut moved: u64 = 0;
+    let mut counts = PushResult::default();
+    for (child, blobs) in &plan {
+        for b in blobs {
+            let d = &b.d;
+            if b.exists {
+                counts.existing += 1;
+                say(&format!("{}: layer already exists", short_id(&d.digest)));
+                continue;
+            }
+            check_transfer(cancel, "push")?;
             let digest = d.digest.clone();
+            let (cancel_token, progress, (before, all)) =
+                (o.cancel.clone(), o.on_progress.clone(), (moved, total));
+            let desc = d.clone();
             let open = move || -> Result<Box<dyn Read + Send>> {
-                Ok(Box::new(store.blob_reader(&digest)?))
+                let reader = store.blob_reader(&digest)?;
+                Ok(Box::new(Metered::new(
+                    reader,
+                    cancel_token.clone(),
+                    progress.clone(),
+                    &desc,
+                    before,
+                    all,
+                )))
             };
             let body = Body::Stream {
                 length: d.size,
                 open: &open,
             };
-            let mount = if base_layers.contains(&d.digest) {
-                mount_from.as_deref()
-            } else {
-                None
+            let mount = b.mount.as_deref();
+            let pushed = match client.push_blob(repo, d, &body, mount) {
+                Ok(p) => p,
+                Err(e) => {
+                    check_transfer(cancel, "push")?;
+                    return Err(e);
+                }
             };
-            match client.push_blob(repo, d, &body, mount)? {
+            report_done(o.on_progress.as_ref(), d, moved, total);
+            moved = moved.saturating_add(d.size);
+            match pushed {
                 BlobPush::Mounted => {
                     counts.mounted += 1;
                     say(&format!(
@@ -2293,29 +2587,21 @@ pub fn push_image(
                 }
             }
         }
-        Ok(())
-    };
-    let manifest_bytes = root_bytes;
-    match &children {
-        Some(children) => {
-            for c in children {
-                let bytes = store.read_blob(&c.digest, Some(c.size))?;
-                push_blobs_of(&bytes)?;
-                let put = client.put_manifest(repo, &c.digest, &bytes, media::MANIFEST)?;
-                if put != c.digest {
-                    return Err(SitefileError::plain(
-                        E_INTEGRITY,
-                        format!("the registry reports digest {put}, expected {}", c.digest),
-                    ));
-                }
-                say(&format!(
-                    "{}: {} manifest pushed",
-                    short_id(&c.digest),
-                    c.platform
+        if let Some((c, bytes)) = child {
+            check_transfer(cancel, "push")?;
+            let put = client.put_manifest(repo, &c.digest, bytes, media::MANIFEST)?;
+            if put != c.digest {
+                return Err(SitefileError::plain(
+                    E_INTEGRITY,
+                    format!("the registry reports digest {put}, expected {}", c.digest),
                 ));
             }
+            say(&format!(
+                "{}: {} manifest pushed",
+                short_id(&c.digest),
+                c.platform
+            ));
         }
-        None => push_blobs_of(&manifest_bytes)?,
     }
     let media_type = root_type.unwrap_or_else(|| media::MANIFEST.to_string());
     let reference = r
@@ -2323,6 +2609,7 @@ pub fn push_image(
         .clone()
         .or_else(|| r.digest.clone())
         .unwrap_or_else(|| "latest".into());
+    check_transfer(cancel, "push")?;
     let digest = client.put_manifest(repo, &reference, &manifest_bytes, &media_type)?;
     if digest != id {
         return Err(SitefileError::plain(
@@ -2458,6 +2745,10 @@ pub struct PushOptions<'a> {
     pub env: Option<Env>,
     /// Called with every output line as it happens (the same lines end up in the report).
     pub on_event: Option<&'a dyn Fn(&str)>,
+    /// Stops the push (`E_CANCELLED`; see [`PushImageOptions::cancel`], #379).
+    pub cancel: Option<CancelToken>,
+    /// Bytes moved per blob ([`TransferProgress`]).
+    pub on_progress: Option<ProgressCallback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2480,6 +2771,10 @@ pub struct PullOptions<'a> {
     pub explicit_credentials: Option<Credentials>,
     pub env: Option<Env>,
     pub on_event: Option<&'a dyn Fn(&str)>,
+    /// Stops the pull (`E_CANCELLED`; see [`PullImageOptions::cancel`], #379).
+    pub cancel: Option<CancelToken>,
+    /// Bytes moved per blob ([`TransferProgress`]).
+    pub on_progress: Option<ProgressCallback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2556,7 +2851,17 @@ pub fn push(store: &Store, ref_str: &str, o: &PushOptions<'_>) -> Result<PushRep
         r.name
     ));
     let say = |m: &str| out.borrow_mut().say(m.to_string());
-    let (digest, size, c) = push_image(store, &client, &id, &r, Some(&say))?;
+    let (digest, size, c) = push_image_with(
+        store,
+        &client,
+        &id,
+        &r,
+        &PushImageOptions {
+            on_event: Some(&say),
+            cancel: o.cancel.clone(),
+            on_progress: o.on_progress.clone(),
+        },
+    )?;
     out.borrow_mut().say(format!(
         "{}: digest: {digest} size: {size}",
         r.tag.as_deref().unwrap_or("digest")
@@ -2600,6 +2905,8 @@ pub fn pull(store: &Store, ref_str: &str, o: &PullOptions<'_>) -> Result<PullRep
             root_digest: None,
             tag: r.digest.is_none(),
             on_event: Some(&say),
+            cancel: o.cancel.clone(),
+            on_progress: o.on_progress.clone(),
         },
     )?;
     out.borrow_mut().say(format!("Digest: {}", res.root_digest));
