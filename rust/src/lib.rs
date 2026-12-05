@@ -75,6 +75,7 @@ pub mod store;
 pub mod toml;
 
 // Build, plugins, registry and CLI
+pub mod attach;
 pub mod base_image;
 pub mod cli;
 pub mod executor;

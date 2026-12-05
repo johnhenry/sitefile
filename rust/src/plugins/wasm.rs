@@ -57,7 +57,7 @@ const TICK: Duration = Duration::from_millis(5);
 
 /// One engine for every plugin. Epoch ticks are shared, so each call checks its
 /// own wall-clock deadline in the epoch callback.
-fn engine() -> &'static Engine {
+pub(crate) fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();
     ENGINE.get_or_init(|| {
         let mut c = Config::new();

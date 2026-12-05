@@ -286,6 +286,12 @@ pub struct SiteServerOptions {
     /// Where file contents come from when the tree holds only digests (a zip served in
     /// place, [`crate::resources::archive::open_zip_file`]).
     pub content: Option<Arc<dyn SiteContent>>,
+    /// Serve-time attachments (`serve --attach`, docs/CLI.md "Attachments"): a chain of
+    /// import-free WebAssembly modules ([`crate::attach`]), run in order on every request the site
+    /// answers. The request phase runs after the method check and `base`, before `_redirects`,
+    /// `_headers` and any file lookup; the response phase on the final status and headers. A
+    /// failed call is a plain `500`, never the file.
+    pub attachments: Option<Arc<crate::attach::AttachmentChain>>,
 }
 
 /// Contents read on demand ([`SiteServerOptions::content`]).
@@ -3879,7 +3885,7 @@ pub fn respond(
     if let Some(endpoint) = reload_endpoint(options, method, url) {
         return endpoint;
     }
-    respond_site_as(tree, rules, options, true, method, url, headers)
+    respond_site_as(tree, rules, options, true, method, url, headers, None)
 }
 
 /// The live-reload endpoints the adapter answers itself, as a response (the GET event stream is streamed by
@@ -4007,7 +4013,7 @@ pub fn respond_site(
     url: &str,
     headers: &HashMap<String, String>,
 ) -> Response {
-    respond_site_as(tree, rules, options, false, method, url, headers)
+    respond_site_as(tree, rules, options, false, method, url, headers, None)
 }
 
 /// [`respond_site`] for the command-line server (`operator`: what its adapter passes, and `serve
@@ -4023,9 +4029,127 @@ pub fn respond_site_operator(
     url: &str,
     headers: &HashMap<String, String>,
 ) -> Response {
-    respond_site_as(tree, rules, options, true, method, url, headers)
+    respond_site_as(tree, rules, options, true, method, url, headers, None)
 }
 
+/// A request as a listener hands it to a handler ([`SiteHandler`]), and as the site handler takes
+/// it ([`respond_site_request`]). TypeScript twin: `SiteRequest` in `src/site-core.ts`.
+#[derive(Debug, Clone, Copy)]
+pub struct SiteRequest<'a> {
+    /// `GET`, `HEAD` or `OPTIONS` (CORS) are answered; any other method gets `405`.
+    pub method: &'a str,
+    /// The request target as received: `/path?query`, or an absolute-form `http://host/path?query`.
+    pub target: &'a str,
+    /// Lower-case names; a repeated header is one entry, its values joined with `, `.
+    pub headers: &'a HashMap<String, String>,
+    /// The client's address, when the caller knows it: attachments are told it (`client.address`).
+    /// Nothing else reads it.
+    pub remote_address: Option<&'a str>,
+}
+
+/// [`respond_site`] (or, with `operator`, [`respond_site_operator`]) on a [`SiteRequest`]: the
+/// one that knows the client's address, which the attachment chain passes on.
+pub fn respond_site_request(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    operator: bool,
+    request: &SiteRequest,
+) -> Response {
+    respond_site_as(
+        tree,
+        rules,
+        options,
+        operator,
+        request.method,
+        request.target,
+        request.headers,
+        request.remote_address,
+    )
+}
+
+/// What the request phase of the attachments left for the response phase.
+struct Attached {
+    request: crate::attach::AttachedRequest,
+    ran: usize,
+    after: Vec<crate::attach::HeaderEdit>,
+    /// The headers every response carries, with the `"before": true` edits.
+    base: Vec<(String, String)>,
+}
+
+/// Headers as the TypeScript handler's `Headers` object lists them: lower-case names, sorted by
+/// name, the values of a repeated name joined with `, ` (`set-cookie` stays one entry per value).
+fn header_list(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut sorted: Vec<(String, String)> = headers
+        .into_iter()
+        .map(|(n, v)| (n.to_ascii_lowercase(), v))
+        .collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out: Vec<(String, String)> = Vec::with_capacity(sorted.len());
+    for (n, v) in sorted {
+        match out.last_mut() {
+            Some((last, joined)) if *last == n && n != "set-cookie" => {
+                joined.push_str(", ");
+                joined.push_str(&v);
+            }
+            _ => out.push((n, v)),
+        }
+    }
+    out
+}
+
+/// The response phase of the attachments, on the final response: the header edits of the request
+/// phase (over `_headers`), then each attachment that ran, in order. A failure is the plain 500
+/// page, never the response.
+fn attached_response(
+    options: &SiteServerOptions,
+    method: &str,
+    res: Response,
+    a: Attached,
+) -> Response {
+    use crate::attach::{apply_header_edits, ResponsePhase};
+    let Some(chain) = options.attachments.as_ref() else {
+        return res;
+    };
+    let mut headers = header_list(res.headers);
+    apply_header_edits(&mut headers, &a.after);
+    let mut base = a.base;
+    base.sort_by(|x, y| x.0.cmp(&y.0));
+    match chain.response(&a.request, a.ran, res.status, headers, &base) {
+        ResponsePhase::Failed => refusal_page(options, method, 500, ERROR_PAGE, &[]),
+        ResponsePhase::Done {
+            status,
+            headers,
+            body: None,
+        } => Response {
+            status,
+            headers: header_list(headers),
+            body: res.body,
+            note: res.note,
+        },
+        // An attachment replaced the response: the length is the host's to say.
+        ResponsePhase::Done {
+            status,
+            mut headers,
+            body: Some(body),
+        } => {
+            headers.retain(|(n, _)| n != "content-length");
+            headers.push(("content-length".into(), body.len().to_string()));
+            Response {
+                status,
+                headers: header_list(headers),
+                body: if method == "HEAD" {
+                    Body::empty()
+                } else {
+                    body.into()
+                },
+                note: res.note,
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn respond_site_as(
     tree: &Tree,
     rules: &SiteRules,
@@ -4034,14 +4158,46 @@ fn respond_site_as(
     method: &str,
     url: &str,
     headers: &HashMap<String, String>,
+    remote: Option<&str>,
+) -> Response {
+    let mut attached = None;
+    let res = answer_site(
+        tree,
+        rules,
+        options,
+        operator,
+        method,
+        url,
+        headers,
+        remote,
+        &mut attached,
+    );
+    match attached {
+        Some(a) => attached_response(options, method, res, a),
+        None => res,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn answer_site(
+    tree: &Tree,
+    rules: &SiteRules,
+    options: &SiteServerOptions,
+    operator: bool,
+    method: &str,
+    url: &str,
+    headers: &HashMap<String, String>,
+    remote: Option<&str>,
+    attached: &mut Option<Attached>,
 ) -> Response {
     // A profile whose host has no `_redirects`/`_headers` neither reads nor hides them.
     let site_files = options.profile.is_none_or(|p| p.site_files);
     let no_rules = SiteRules::default();
     let rules = if site_files { rules } else { &no_rules };
-    let base = base_headers(options);
+    // The headers every response carries; attachments may put defaults under them (`"before": true`).
+    let base = std::cell::RefCell::new(base_headers(options));
     let finish = |status: u16, extra: Vec<(String, String)>, body: Option<Body>| -> Response {
-        let mut headers = base.clone();
+        let mut headers = base.borrow().clone();
         for (k, v) in extra {
             headers.retain(|(h, _)| *h != k);
             headers.push((k, v));
@@ -4130,7 +4286,7 @@ fn respond_site_as(
     let Some(all_segs) = safe_segments(raw_path) else {
         return page(400, BAD_REQUEST_PAGE, vec![]);
     };
-    let trailing = raw_path.ends_with('/');
+    let mut trailing = raw_path.ends_with('/');
     // `--base`: the site lives under `mount`; requests outside it are 404 (or redirected into it).
     let base_segs = match base_segments(options.base.as_ref()) {
         Ok(b) => b,
@@ -4173,6 +4329,94 @@ fn respond_site_as(
             return page(404, NOT_FOUND_PAGE, vec![]);
         }
         segs = all_segs[base_segs.len()..].to_vec();
+    }
+    // Attachments, request phase: after the method check and `--base`, before `--proxy` routes,
+    // `_redirects`, `_headers` and any lookup, so a rewrite is what the rules match and no rule can
+    // skip an attachment. The server's own paths (`/__sitefile/...`) are never an attachment's.
+    if let Some(chain) = options
+        .attachments
+        .as_ref()
+        .filter(|c| !c.is_empty() && segs.first().map(String::as_str) != Some("__sitefile"))
+    {
+        use crate::attach::{apply_header_edits, AttachedRequest, HeaderEdit, RequestPhase};
+        let mut seen: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+            .collect();
+        seen.sort();
+        let asked = AttachedRequest {
+            method: method.to_string(),
+            path: format!(
+                "/{}{}",
+                segs.join("/"),
+                if trailing && !segs.is_empty() {
+                    "/"
+                } else {
+                    ""
+                }
+            ),
+            raw_path: raw_path.to_string(),
+            query: search.strip_prefix('?').unwrap_or("").to_string(),
+            headers: seen,
+            remote_address: remote.map(str::to_string),
+        };
+        match chain.request(&asked) {
+            RequestPhase::Failed => return page(500, ERROR_PAGE, vec![]),
+            RequestPhase::Respond {
+                response,
+                ran,
+                before,
+                after,
+            } => {
+                apply_header_edits(&mut base.borrow_mut(), &before);
+                let mut out = base.borrow().clone();
+                let mut set = response.headers;
+                set.push(("content-length".into(), response.body.len().to_string()));
+                apply_header_edits(
+                    &mut out,
+                    &[HeaderEdit {
+                        set,
+                        remove: Vec::new(),
+                    }],
+                );
+                *attached = Some(Attached {
+                    request: asked,
+                    ran,
+                    after,
+                    base: base.borrow().clone(),
+                });
+                return Response {
+                    status: response.status,
+                    headers: out,
+                    body: if method == "HEAD" {
+                        Body::empty()
+                    } else {
+                        response.body.into()
+                    },
+                    note: None,
+                };
+            }
+            RequestPhase::Continue {
+                path,
+                ran,
+                before,
+                after,
+            } => {
+                apply_header_edits(&mut base.borrow_mut(), &before);
+                segs = path
+                    .split('/')
+                    .filter(|x| !x.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                trailing = path.ends_with('/') && !segs.is_empty();
+                *attached = Some(Attached {
+                    request: AttachedRequest { path, ..asked },
+                    ran,
+                    after,
+                    base: base.borrow().clone(),
+                });
+            }
+        }
     }
     let vpath = format!("/{}", segs.join("/"));
     // `_headers` patterns match the request path (with its trailing slash).
@@ -4497,7 +4741,7 @@ fn respond_site_as(
                 &format!("--proxy {prefix}"),
                 method,
                 headers,
-                &base,
+                &base.borrow(),
                 Some(p),
                 operator,
                 options.log.as_ref(),
@@ -4529,7 +4773,7 @@ fn respond_site_as(
                     &format!("_redirects:{}", r.line),
                     method,
                     headers,
-                    &base,
+                    &base.borrow(),
                     options.proxy.as_ref(),
                     operator,
                     options.log.as_ref(),
@@ -4861,13 +5105,7 @@ fn read_request(r: &mut BufReader<Conn>) -> io::Result<Option<std::result::Resul
     })))
 }
 
-fn serve_connection(
-    stream: Conn,
-    tree: &SharedTree,
-    rules: &RulesCache,
-    options: &SiteServerOptions,
-    busy: bool,
-) {
+fn serve_connection(stream: Conn, handler: &SiteHandler, options: &SiteServerOptions, busy: bool) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
     let Ok(mut out) = stream.try_clone() else {
@@ -4961,11 +5199,6 @@ fn serve_connection(
             ); // not access-logged: one long request per open page
             break;
         }
-        let current = match tree.read() {
-            Ok(t) => t.clone(),
-            Err(_) => break,
-        };
-        let site_rules = rules_for(rules, &current, options.content.as_deref());
         let res = match console {
             // --allow-ip / --deny-ip refuse this client (checked first).
             _ if !ip_ok => {
@@ -5009,14 +5242,17 @@ fn serve_connection(
             None if clients_get.is_some() => {
                 clients_response(clients_get.map(Arc::as_ref), options, &req, peer.as_deref())
             }
-            None => respond(
-                &current,
-                &site_rules,
-                options,
-                &req.method,
-                &req.url,
-                &req.headers,
-            ),
+            // The listener's own refusals and endpoints, then the handler.
+            None => check_request(options, &req.method, &req.headers)
+                .or_else(|| reload_endpoint(options, &req.method, &req.url))
+                .unwrap_or_else(|| {
+                    handler(&SiteRequest {
+                        method: &req.method,
+                        target: &req.url,
+                        headers: &req.headers,
+                        remote_address: peer.as_deref(),
+                    })
+                }),
         };
         // 103 Early Hints before an HTML page whose `Link` (from `_headers`) preloads or preconnects.
         let hints = match res.header("link") {
@@ -5139,9 +5375,47 @@ pub fn listen(
     listen_shared(Arc::new(RwLock::new(tree)), options, host, port)
 }
 
-/// [`listen`] on a tree that can be replaced while the server runs (each request reads it once).
+/// [`listen`] on a tree that can be replaced while the server runs (each request reads it once):
+/// [`listen_handler`] with [`site_handler`].
 pub fn listen_shared(
     tree: SharedTree,
+    options: SiteServerOptions,
+    host: &str,
+    port: u16,
+) -> Result<ListeningServer> {
+    check_options(&options)?;
+    listen_handler(site_handler(tree, options.clone()), options, host, port)
+}
+
+/// What a listener hands requests to ([`listen_handler`]): any function from a [`SiteRequest`] to
+/// a [`Response`]. [`site_handler`] is the one `serve` uses.
+pub type SiteHandler = Arc<dyn Fn(&SiteRequest) -> Response + Send + Sync>;
+
+/// The site handler of the command-line server as a [`SiteHandler`]: each request reads the
+/// current tree once (its `_redirects` and `_headers` are parsed once per tree) and is answered by
+/// [`respond_site_request`] as the operator's server answers, with the attachment chain of
+/// `options.attachments` inside it. No `Host` check and no authentication: those are the listener's.
+pub fn site_handler(tree: SharedTree, options: SiteServerOptions) -> SiteHandler {
+    let rules: RulesCache = Arc::new(Mutex::new(None));
+    Arc::new(move |request: &SiteRequest| {
+        let Ok(current) = tree.read().map(|t| t.clone()) else {
+            return refusal_page(&options, request.method, 500, ERROR_PAGE, &[]);
+        };
+        let site_rules = rules_for(&rules, &current, options.content.as_deref());
+        respond_site_request(&current, &site_rules, &options, true, request)
+    })
+}
+
+/// The listener, for any handler: listen on host:port (port 0 = any free port) and answer with
+/// `handler`. It owns what needs a socket, in this order, before the handler is asked: the IP
+/// rules, the connection cap, the `Host` allow-list, basic authentication ([`check_request`]) and
+/// the live-reload endpoints; and around it throttling, `103 Early Hints` and the access log. Of
+/// `options` it reads only what is its own (`ip_rules`, `max_connections_per_ip`, `allowed_hosts`,
+/// `auth`, `live_reload`, `throttle`, `tls`, the logging options) and the options behind the
+/// headers of its own answers (`server_id`, `cors`, `noindex`, `isolate`). TypeScript twin:
+/// `createHandlerServer` in `src/server.ts`. Address in use and permission errors become E_SERVER.
+pub fn listen_handler(
+    handler: SiteHandler,
     options: SiteServerOptions,
     host: &str,
     port: u16,
@@ -5173,7 +5447,6 @@ pub fn listen_shared(
     }
     let listener = bound.ok_or_else(|| fail(&last))?;
     let addr = listener.local_addr().map_err(|e| fail(&e))?;
-    let rules: RulesCache = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let conns: Arc<Mutex<HashMap<u64, TcpStream>>> = Arc::new(Mutex::new(HashMap::new()));
     let (s2, c2) = (stop.clone(), conns.clone());
@@ -5206,13 +5479,8 @@ pub fn listen_shared(
                 }
                 None => false,
             };
-            let (tree, rules, options, conns, per_ip) = (
-                tree.clone(),
-                rules.clone(),
-                options.clone(),
-                c2.clone(),
-                per_ip.clone(),
-            );
+            let (handler, options, conns, per_ip) =
+                (handler.clone(), options.clone(), c2.clone(), per_ip.clone());
             std::thread::spawn(move || {
                 let conn = Conn {
                     tls: options.tls.as_ref().and_then(|cfg| {
@@ -5225,7 +5493,7 @@ pub fn listen_shared(
                 if options.tls.is_some() && conn.tls.is_none() {
                     return;
                 }
-                serve_connection(conn, &tree, &rules, &options, busy);
+                serve_connection(conn, &handler, &options, busy);
                 if let Ok(mut m) = conns.lock() {
                     m.remove(&id);
                 }
