@@ -190,6 +190,10 @@ pub struct BuildOptions {
     /// Stops the build: checked before each stage, operation, plugin or tool call,
     /// import and download; a cancelled build fails with `E_CANCELLED`.
     pub cancel: Option<CancelToken>,
+    /// Registry credentials for `BASE` and `FROM <registry image>` pulls, asked lazily when the
+    /// registry demands authentication (#379). `None`: `$SITEFILE_REGISTRY_AUTH`, then Docker's
+    /// configuration, from the process environment.
+    pub registry_credentials: Option<crate::registry::CredentialProvider>,
 }
 
 /// A handle that cancels a running build ([`BuildOptions::cancel`]). Clones
@@ -216,6 +220,15 @@ impl CancelToken {
         } else {
             Ok(())
         }
+    }
+}
+
+/// A pull that the build's token stopped fails as the build does ("the build was cancelled").
+fn as_build_cancelled(e: SitefileError) -> SitefileError {
+    if e.code == E_CANCELLED {
+        SitefileError::cancelled()
+    } else {
+        e
     }
 }
 
@@ -283,6 +296,7 @@ impl Default for BuildOptions {
             record_steps: false,
             store_home: None,
             cancel: None,
+            registry_credentials: None,
         }
     }
 }
@@ -1013,15 +1027,18 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
                 insecure_registries: options.insecure_registries.clone(),
                 allow_private_network: options.fetch_policy.allow_private_network,
                 network: options.fetch_policy.network.clone(),
+                credentials: options.registry_credentials.clone(),
                 ..Default::default()
             },
+            cancel: options.cancel.clone(),
             warn: Some(&image_warn),
             span: Some(span.clone()),
             lead: Some(format!("{lead} image")),
             ..ResolveBaseOptions::new(store)
         };
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let r = resolve_from_image(reference, at, is_local, guard.as_mut(), &o)?;
+        let r = resolve_from_image(reference, at, is_local, guard.as_mut(), &o)
+            .map_err(as_build_cancelled)?;
         used_images
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1336,12 +1353,14 @@ fn build_with(options: &BuildOptions, temp_dirs: &Mutex<Vec<PathBuf>>) -> Result
                         insecure_registries: options.insecure_registries.clone(),
                         allow_private_network: options.fetch_policy.allow_private_network,
                         network: options.fetch_policy.network.clone(),
+                        credentials: options.registry_credentials.clone(),
                         ..Default::default()
                     },
+                    cancel: options.cancel.clone(),
                     warn: Some(&warn_fn),
                     ..ResolveBaseOptions::new(&store)
                 };
-                resolve_base(&r, lock.as_mut(), &o)
+                resolve_base(&r, lock.as_mut(), &o).map_err(as_build_cancelled)
             };
             if base_platforms.len() > 1 {
                 for platform in &base_platforms {
@@ -6771,6 +6790,71 @@ fn value_key(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_pulls_use_the_registry_credentials_and_the_cancel_token_of_the_options() {
+        // #379: a BASE on a registry that wants a password, answered by the embedder's provider.
+        use crate::registry::mock::*;
+        use crate::registry::{CredentialProvider, Credentials};
+        let reg = MockRegistry::start(MockOptions {
+            auth: Auth::Basic,
+            user: "bob".into(),
+            pass: "s3cret".into(),
+            ..Default::default()
+        });
+        reg.seed_image(
+            "lib/base",
+            "1",
+            SeedImage {
+                layers: vec![vec![("/srv/v.txt", "v")]],
+                ..Default::default()
+            },
+        );
+        let ctx = tmp("ctx-");
+        std::fs::write(
+            ctx.join("Sitefile"),
+            format!(
+                "FROM scratch\nEXPORT / AS oci BASE {}/lib/base:1\n",
+                reg.host
+            ),
+        )
+        .unwrap();
+        let o = BuildOptions {
+            context_dir: ctx.display().to_string(),
+            lockfile: LockfileSetting::Disabled,
+            store_home: Some(tmp("home-")),
+            ..Default::default()
+        };
+        // Without a provider, the process environment has nothing for this registry.
+        let e = build(&o).err().expect("anonymous BASE pull is refused");
+        assert_eq!(e.code, E_AUTH);
+        let provider: CredentialProvider =
+            Arc::new(|| Ok(Some(Credentials::basic("bob", "s3cret"))));
+        let with = BuildOptions {
+            registry_credentials: Some(provider),
+            store_home: Some(tmp("home-")),
+            ..o.clone()
+        };
+        assert!(build(&with).is_ok());
+        // A token cancelled while the BASE downloads fails as the build does.
+        let token = CancelToken::new();
+        let t = token.clone();
+        let cancelling: CredentialProvider = Arc::new(move || {
+            t.cancel();
+            Ok(Some(Credentials::basic("bob", "s3cret")))
+        });
+        let cancelled = BuildOptions {
+            registry_credentials: Some(cancelling),
+            store_home: Some(tmp("home-")),
+            cancel: Some(token),
+            ..o
+        };
+        let e = build(&cancelled).err().expect("cancelled");
+        assert_eq!(
+            (e.code, e.message()),
+            (E_CANCELLED, "the build was cancelled".to_string())
+        );
+    }
 
     #[test]
     fn relative_and_join() {

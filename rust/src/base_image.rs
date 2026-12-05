@@ -46,6 +46,8 @@ pub struct ResolveBaseOptions<'a> {
     pub lead: Option<String>,
     /// Fail when the image's platform differs from `platform` (default true; FROM image reads only files).
     pub enforce_platform: Option<bool>,
+    /// Stops the pull (`E_CANCELLED`; the build's token, #379).
+    pub cancel: Option<crate::executor::CancelToken>,
 }
 
 impl<'a> ResolveBaseOptions<'a> {
@@ -62,6 +64,7 @@ impl<'a> ResolveBaseOptions<'a> {
             span: None,
             lead: None,
             enforce_platform: None,
+            cancel: None,
         }
     }
 }
@@ -192,6 +195,8 @@ pub fn resolve_base(
             root_digest,
             tag: fresh,
             on_event: None,
+            cancel: o.cancel.clone(),
+            on_progress: None,
         },
     )?;
     Ok(BaseImage {
@@ -286,6 +291,7 @@ impl<'a> ResolveBaseOptions<'a> {
             span: self.span.clone(),
             lead: self.lead.clone(),
             enforce_platform: self.enforce_platform,
+            cancel: self.cancel.clone(),
         }
     }
 }

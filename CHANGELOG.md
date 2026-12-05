@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Registry transfers for embedders: cancel, byte progress, credentials for `BASE`** (johnhenry/sitefile#379,
+  PR #383). Rust: `cancel` and `on_progress` on `registry::PullOptions`, `PushOptions` and `PullImageOptions`,
+  and `push_image_with` with `PushImageOptions`. A cancelled pull or push fails with `E_CANCELLED`; a pull
+  registers and tags nothing, and a push does not push the manifest. `TransferProgress` gives the bytes moved
+  per blob and the total of the transfer. `BuildOptions::registry_credentials` supplies credentials to
+  `BASE` and `FROM <registry image>` pulls, and `BuildOptions::cancel` now stops those pulls too.
+  `registry::host_key`, `key_matches` and `resolve_credentials_with_source` (with `CredentialSource`) are
+  public. A push now asks the registry about every blob before its first upload, so that the total is known;
+  its output is unchanged.
 - **Compose up, down and ps for embedders** (johnhenry/sitefile#378, PR #381): what `sitefile up`, `down` and
   `ps` do with a servers file or a Compose file moved from the CLI into the new Rust module `compose_up`, and the
   CLI prints from it (output unchanged). `compose_file::is_site` (with `is_site_image`) is the one rule for which

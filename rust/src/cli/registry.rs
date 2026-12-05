@@ -190,6 +190,7 @@ fn run_push(v: &Parsed) -> Result<i32> {
             explicit_credentials,
             env: None,
             on_event: Some(&print_line),
+            ..Default::default()
         },
     )?;
     Ok(0)
@@ -220,6 +221,7 @@ fn run_pull(v: &Parsed) -> Result<i32> {
             explicit_credentials,
             env: None,
             on_event: Some(&print_line),
+            ..Default::default()
         },
     )?;
     Ok(0)
