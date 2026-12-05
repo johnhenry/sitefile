@@ -131,7 +131,6 @@ class Lane {
       stdout: true,
       stderr: true,
     });
-    w.unref();
     this.worker = w;
     this.ready = new Promise<void>((resolve, reject) => {
       const gone = (): void => {
@@ -143,10 +142,15 @@ class Lane {
         reject(new AttachmentFailure('trap', 'the module trapped'));
       };
       w.on('message', (m: { ready?: boolean; id?: number; out?: Uint8Array; kind?: AttachmentFailure['kind']; error?: string }) => {
-        if (m.ready) return resolve();
+        if (m.ready) {
+          // An idle worker does not keep the process alive; one that is starting or has a call does.
+          if (this.pending.size === 0) w.unref();
+          return resolve();
+        }
         const p = m.id === undefined ? undefined : this.pending.get(m.id);
         if (!p || m.id === undefined) return;
         this.pending.delete(m.id);
+        if (this.pending.size === 0) w.unref();
         if (m.out !== undefined) p.resolve(m.out);
         else p.reject(new AttachmentFailure(m.kind ?? 'trap', m.error ?? 'the module trapped'));
       });
@@ -184,6 +188,7 @@ class Lane {
         },
       });
       const copy = request.slice();
+      worker.ref();
       worker.postMessage({ id, request: copy }, [copy.buffer]);
     });
   }
@@ -249,7 +254,10 @@ class Pool {
   }
 }
 
-/** The {@link AttachmentRunner} of the Node servers: a pool of worker threads per attachment. */
+/**
+ * The {@link AttachmentRunner} of the Node servers: a pool of worker threads per attachment. An idle worker does
+ * not keep the process alive; {@link NodeAttachmentRunner.close} stops them.
+ */
 export class NodeAttachmentRunner implements AttachmentRunner {
   private readonly pools: Pool[];
 
