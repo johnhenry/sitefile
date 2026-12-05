@@ -139,7 +139,9 @@ Options:
       --target <stage>         stop after the named stage and export its whole tree instead of
                                the EXPORT path (EXPORT's format still applies; no _redirects/_headers)
   -o, --out <path>             export destination (build only): a directory for 'directory',
-                               a file for zip, tar, tgz, wbn (*.wbn.gz: a gzipped bundle), car, html, mhtml, epub
+                               a file for zip, tar, tgz, wbn (*.wbn.gz: a gzipped bundle), car, html, mhtml,
+                               warc (*.warc.gz: gzipped), swbn, wacz, epub; for oci a *.tar file (an OCI
+                               archive), else an OCI image layout directory
   -t, --tag <name[:tag]>       also store the build as a local image (build only, repeatable);
                                with -t and no -o nothing is written to the context
       --format <fmt>           directory | zip | tar | tgz (alias tar.gz) | wbn | oci | car | html | mhtml | warc | swbn | wacz | epub

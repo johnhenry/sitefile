@@ -1,0 +1,7 @@
+# sitefile=1
+# The `app` service of ./compose.yaml (`build: .`): `sitefile up` builds this in memory, serves it, and rebuilds it
+# when a file here changes. `sitefile build examples/compose` builds it like any other context.
+ARG TITLE = "Compose example"
+COPY ./app/public/ /
+RENDER --escape=html ./app/templates/index.html TO /index.html
+EXPORT / AS directory

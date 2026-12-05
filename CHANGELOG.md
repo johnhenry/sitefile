@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **`build --help` names every export format under `-o`** (PR #PRNUM): the `-o, --out` line listed the file
+  formats without `warc`, `swbn` and `wacz`, and said nothing of `oci`, which the `--format` line below it has had
+  all along. It now lists them (`warc`, with `*.warc.gz` gzipped; `swbn`; `wacz`) and says what `-o` is for `oci`
+  (a `*.tar` file for an OCI archive, else an image layout directory), in both implementations. Nothing but
+  the help text changes.
+- **`examples/compose/`** (PR #PRNUM): a Compose file that `sitefile up` runs as it is, with the three kinds of
+  service docs/CLI.md describes: `build: .` (the directory's Sitefile, built in memory and rebuilt on change), a
+  folder service (`./notes`, a stock image beside a bind mount and the `dev.sitefile.site` label) and a database
+  left for a container engine. `npm run examples` starts it, fetches both sites, checks the `spa` label and
+  stops it again; `npm run conformance` builds its Sitefile with both implementations.
 - **`createSiteHandler` checks `isolate`** (johnhenry/sitefile#366, PR #372): `isolate: true` answered every request with
   `500` and `cross-origin-embedder-policy: true`, and any other string was sent as the policy, which a browser
   ignores, so the page was silently not isolated. `true` now means `'require-corp'` (what `--isolate` alone means),
