@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Attachments of detached servers** (johnhenry/sitefile#374, part 3, PR #PRNUM): `serve -d` takes `--attach`,
+- **Attachments of detached servers** (johnhenry/sitefile#374, part 3, PR #384): `serve -d` takes `--attach`,
   `--attach-memory` and `--attach-timeout` (until now a usage error). Module paths are made absolute when the server
   is created; the worker loads and checks every attachment before it listens, so a refused module is the error of
   `serve -d`, and its warnings and notes go to the server's log. The server record (mode 0600) keeps the
