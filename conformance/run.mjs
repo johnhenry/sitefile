@@ -93,6 +93,8 @@ function cases() {
   const list = [
     ex('hello'),
     ex('buckets'),
+    // Its Sitefile puts an attachment module under /_attach/ (serving it is the attach-example-* and attach-suggested cases').
+    ex('attachments'),
     ex('hello', { suffix: ':build-arg', args: ['--build-arg', 'TITLE=Tom & <Jerry>'] }),
     ex('inline'),
     ex('multistage'),

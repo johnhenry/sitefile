@@ -1186,10 +1186,113 @@ pub fn attachment_name(module: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct LoadedAttachment {
     pub name: String,
-    /// The module file, absolute.
+    /// The module file, absolute; for an attachment the served image suggests, its path inside
+    /// the image (`/_attach/x.wasm`).
     pub file: std::path::PathBuf,
+    /// It came from the served image, by name.
+    pub suggested: bool,
     pub digest: String,
     pub pinned: bool,
+}
+
+/// What an image says about attachments: its labels, and its files.
+#[derive(Clone, Copy)]
+pub struct ImageSuggestions<'a> {
+    pub labels: &'a std::collections::BTreeMap<String, String>,
+    pub tree: &'a crate::tree::Tree,
+}
+
+/// An attachment an image suggests with `dev.sitefile.attach.<name>.*` labels. A suggestion is
+/// never applied by itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachSuggestion {
+    pub name: String,
+    /// `dev.sitefile.attach.<name>.digest`: `sha256:<hex>` of the module.
+    pub digest: String,
+    /// `dev.sitefile.attach.<name>.file`: a path under `/_attach/` inside the image.
+    pub file: String,
+    /// `dev.sitefile.attach.<name>.about`, made printable (at most 120 characters).
+    pub about: Option<String>,
+}
+
+const LABEL_PREFIX: &str = "dev.sitefile.attach.";
+
+/// `^[a-z0-9][a-z0-9_-]{0,62}$`
+fn is_suggestion_name(n: &str) -> bool {
+    let b = n.as_bytes();
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty()
+        && b.len() <= 63
+        && alnum(b[0])
+        && b.iter().all(|&c| alnum(c) || matches!(c, b'_' | b'-'))
+}
+
+/// The attachments `labels` suggest, by name. A suggestion needs a name of lower-case letters,
+/// digits, `_` and `-`, a `digest` that is a sha256 and a `file` under `/_attach/`; anything else
+/// is not one (an image's labels are not trusted to be well formed, and nothing of a malformed
+/// one is printed).
+pub fn attach_suggestions(
+    labels: &std::collections::BTreeMap<String, String>,
+) -> Vec<AttachSuggestion> {
+    let mut names = std::collections::BTreeSet::new();
+    for key in labels.keys() {
+        if let Some((name, _)) = key
+            .strip_prefix(LABEL_PREFIX)
+            .and_then(|rest| rest.rsplit_once('.'))
+        {
+            if is_suggestion_name(name) {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for name in names {
+        let (Some(digest), Some(file)) = (
+            labels.get(&format!("{LABEL_PREFIX}{name}.digest")),
+            labels.get(&format!("{LABEL_PREFIX}{name}.file")),
+        ) else {
+            continue;
+        };
+        if !is_digest(digest) || !file.starts_with("/_attach/") || file.contains(['?', '#', '%']) {
+            continue;
+        }
+        let Some(segs) = crate::server::safe_segments(file) else {
+            continue;
+        };
+        if segs.len() < 2 || segs[0] != "_attach" {
+            continue;
+        }
+        let about = labels
+            .get(&format!("{LABEL_PREFIX}{name}.about"))
+            .map(|a| {
+                a.chars()
+                    .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+                    .take(120)
+                    .collect::<String>()
+            })
+            .filter(|a| !a.is_empty());
+        out.push(AttachSuggestion {
+            name,
+            digest: digest.clone(),
+            file: format!("/{}", segs.join("/")),
+            about,
+        });
+    }
+    out
+}
+
+/// The line `serve` prints for a suggestion it does not apply.
+pub fn suggestion_note(s: &AttachSuggestion) -> String {
+    format!(
+        "this image suggests the attachment '{}' ({}){}; it runs only with --attach {}",
+        s.name,
+        s.digest,
+        s.about
+            .as_ref()
+            .map(|a| format!(": {a}"))
+            .unwrap_or_default(),
+        s.name
+    )
 }
 
 /// What [`load_attachments`] is told besides the specs.
@@ -1203,6 +1306,8 @@ pub struct LoadAttachmentsOptions<'a> {
     pub warn: Option<&'a dyn Fn(&str)>,
     /// `error[E_ATTACHMENT]: …` lines, once per attachment and kind of failure.
     pub log: Option<LogFn>,
+    /// The served image, when the source is one: what `--attach <name>` (no path) is looked up in.
+    pub image: Option<ImageSuggestions<'a>>,
 }
 
 /// Read, check and compile the modules of `specs` (application order) and return the chain a
@@ -1215,7 +1320,92 @@ pub fn load_attachments(
 ) -> Result<(AttachmentChain, Vec<LoadedAttachment>)> {
     let mut list = Vec::new();
     let mut attachments = Vec::new();
+    let declare = |name: &str, spec: &AttachSpec| AttachmentDeclaration {
+        name: name.to_string(),
+        config: spec.config.clone(),
+        request: spec.request,
+        response: spec.response,
+        sensitive_headers: spec.sensitive_headers,
+        set_cookies: spec.set_cookies,
+        limits: AttachmentLimits {
+            memory_mib: spec
+                .memory_mib
+                .or(options.memory_mib)
+                .unwrap_or(ATTACH_MEMORY_MIB),
+            timeout_ms: spec
+                .timeout_ms
+                .or(options.timeout_ms)
+                .unwrap_or(ATTACH_TIMEOUT_MS),
+            max_result_bytes: spec.max_result_bytes.unwrap_or(ATTACH_MAX_RESULT),
+        },
+    };
     for spec in specs {
+        if !is_module_path(&spec.module) {
+            // A bare name: an attachment the served image suggests. Its labels pin it; the
+            // operator still names it.
+            let name = spec.module.as_str();
+            let suggested = options
+                .image
+                .map(|i| attach_suggestions(i.labels))
+                .unwrap_or_default();
+            let Some(s) = suggested.iter().find(|x| x.name == name) else {
+                let shown = attachment_name(name);
+                return Err(SitefileError::plain(
+                    ErrorCode::E_NOT_FOUND,
+                    if options.image.is_none() {
+                        format!("attachment '{shown}': '{name}' is not a module file, and only an image suggests attachments by name; to attach a file, write its path (./{name}.wasm)")
+                    } else {
+                        let others = if suggested.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (it suggests: {})",
+                                suggested
+                                    .iter()
+                                    .map(|x| x.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            )
+                        };
+                        format!("attachment '{shown}': the image suggests no attachment '{name}'{others}; to attach a file, write its path (./{name}.wasm)")
+                    },
+                ));
+            };
+            let Some(node) = options.image.and_then(|i| i.tree.get(&s.file)) else {
+                return Err(refuse(
+                    name,
+                    format!(
+                        "the image's label names {}, which is not a file of the image",
+                        s.file
+                    ),
+                ));
+            };
+            let max = spec.max_module_bytes.unwrap_or(ATTACH_MAX_MODULE);
+            let actual = sha256(&node.bytes);
+            if actual != s.digest {
+                return Err(SitefileError::plain(
+                    ErrorCode::E_INTEGRITY,
+                    format!(
+                        "attachment '{name}': integrity mismatch: the image's label says {}, its file {} is {actual}",
+                        s.digest, s.file
+                    ),
+                ));
+            }
+            let module =
+                check_attachment_module(name, &node.bytes, spec.integrity.as_deref(), Some(max))?;
+            list.push(LoadedAttachment {
+                name: name.to_string(),
+                file: std::path::PathBuf::from(&s.file),
+                suggested: true,
+                digest: module.digest.clone(),
+                pinned: true,
+            });
+            attachments.push(Attachment {
+                declaration: declare(name, spec),
+                module,
+            });
+            continue;
+        }
         let name = attachment_name(&spec.module);
         let file = {
             let p = std::path::Path::new(&spec.module);
@@ -1265,29 +1455,12 @@ pub fn load_attachments(
         list.push(LoadedAttachment {
             name: name.clone(),
             file,
+            suggested: false,
             digest: module.digest.clone(),
             pinned: spec.integrity.is_some(),
         });
         attachments.push(Attachment {
-            declaration: AttachmentDeclaration {
-                name,
-                config: spec.config.clone(),
-                request: spec.request,
-                response: spec.response,
-                sensitive_headers: spec.sensitive_headers,
-                set_cookies: spec.set_cookies,
-                limits: AttachmentLimits {
-                    memory_mib: spec
-                        .memory_mib
-                        .or(options.memory_mib)
-                        .unwrap_or(ATTACH_MEMORY_MIB),
-                    timeout_ms: spec
-                        .timeout_ms
-                        .or(options.timeout_ms)
-                        .unwrap_or(ATTACH_TIMEOUT_MS),
-                    max_result_bytes: spec.max_result_bytes.unwrap_or(ATTACH_MAX_RESULT),
-                },
-            },
+            declaration: declare(&name, spec),
             module,
         });
     }

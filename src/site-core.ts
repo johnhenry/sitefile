@@ -1107,7 +1107,8 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
     const profile = options.profile;
     const siteFiles = profile?.siteFiles !== false;
     const { redirects, headers: headerRules } = siteFiles ? rulesFor(tree) : { redirects: [], headers: [] };
-    const isFile = (p: string): boolean => tree.isFile(p) && !(siteFiles && (p === '/_redirects' || p === '/_headers'));
+    // `/_attach/` holds the attachment modules an image suggests (docs/CLI.md, "Attachments"): never served.
+    const isFile = (p: string): boolean => tree.isFile(p) && !(siteFiles && (p === '/_redirects' || p === '/_headers')) && !p.startsWith('/_attach/');
 
     const q = url.indexOf('?');
     const hash = url.indexOf('#');

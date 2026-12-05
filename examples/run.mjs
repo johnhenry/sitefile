@@ -12,7 +12,8 @@
 // Both implementations building every example identically is checked by
 // `npm run conformance`, not here.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -159,6 +160,40 @@ const examples = {
     run(['bucket', 'snapshot', 'buckets', '-t', 'buckets:snapshot']);
     const ids = Object.fromEntries(JSON.parse(run(['images', '--json'])).filter((i) => i.repository === 'buckets').map((i) => [i.tag, i.id]));
     assert.ok(ids.built && ids.built === ids.snapshot, 'the snapshot of the bucket is the image the recipe builds (same ID)');
+  },
+  attachments() {
+    // Serve-time attachments: an access gate from a file, and a policy the image itself suggests (applied only when named).
+    const ctx = path.join(here, 'attachments');
+    const list = files(build('attachments'));
+    assert.ok(list.includes('index.html') && list.includes('_attach/csp.wasm'), 'the module is a file of the build');
+    const digest = `sha256:${createHash('sha256').update(readFileSync(path.join(ctx, 'csp.wasm'))).digest('hex')}`;
+    run(['build', ctx, '-t', 'attachments:1', '--no-lockfile', '--label', 'dev.sitefile.attach.csp.file=/_attach/csp.wasm', '--label', `dev.sitefile.attach.csp.digest=${digest}`, '--label', 'dev.sitefile.attach.csp.about=A Content-Security-Policy for HTML pages']);
+    /** Answer requests with the site handler alone (`serve --respond-stdin`): [{ status, headers, body }], and what was said on stderr. */
+    const respond = (args, requests) => {
+      const r = spawnSync(process.execPath, [cli, 'serve', '--respond-stdin', ...args], { cwd: here, env: { ...process.env, SITEFILE_HOME: home }, input: JSON.stringify(requests), encoding: 'utf8' });
+      assert.equal(r.status, 0, r.stderr);
+      return { said: r.stderr, answers: JSON.parse(r.stdout).map((a) => ({ status: a.status, headers: Object.fromEntries(a.headers), body: Buffer.from(a.body, 'base64').toString('utf8') })) };
+    };
+    const get = (target, headers = {}) => ({ method: 'GET', target, headers });
+    const policy = "default-src 'self'; frame-ancestors 'none'";
+
+    // Not named: the image's suggestion is said and not applied, and the module is not served.
+    let r = respond(['attachments:1'], [get('/'), get('/_attach/csp.wasm')]);
+    assert.match(r.said, new RegExp(`^note: this image suggests the attachment 'csp' \\(${digest}\\): A Content-Security-Policy for HTML pages; it runs only with --attach csp$`, 'm'));
+    assert.equal(r.answers[0].headers['content-security-policy'], undefined, 'a suggestion is never applied by itself');
+    assert.equal(r.answers[1].status, 404, 'files under /_attach/ are not served');
+    // Named: HTML responses get the policy (the 404 page too), other files do not.
+    r = respond(['attachments:1', '--attach', `csp,timeout=20000:${policy}`], [get('/'), get('/style.css'), get('/missing')]);
+    assert.doesNotMatch(r.said, /note: /);
+    assert.equal(r.answers[0].headers['content-security-policy'], policy);
+    assert.equal(r.answers[1].headers['content-security-policy'], undefined);
+    assert.deepEqual([r.answers[2].status, r.answers[2].headers['content-security-policy']], [404, policy]);
+    // The gate, from a file: no key, a wrong key, a right key.
+    r = respond([path.join(ctx, 'public'), '--attach', `${path.join(ctx, 'gate.wasm')},timeout=20000:keys=k1,k2`], [get('/'), get('/', { 'x-api-key': 'nope' }), get('/', { 'x-api-key': 'k2' })]);
+    assert.deepEqual(r.answers.map((a) => a.status), [403, 403, 200]);
+    assert.equal(r.answers[0].body, '403 Forbidden\n');
+    assert.equal(r.answers[2].headers['cache-control'], 'private, no-store');
+    assert.match(r.answers[2].body, /<h1>Attachments<\/h1>/);
   },
   bake() {
     const dist = path.join(here, 'bake', 'dist');
