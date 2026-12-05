@@ -6792,6 +6792,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn base_pulls_use_the_registry_credentials_and_the_cancel_token_of_the_options() {
+        // #379: a BASE on a registry that wants a password, answered by the embedder's provider.
+        use crate::registry::mock::*;
+        use crate::registry::{CredentialProvider, Credentials};
+        let reg = MockRegistry::start(MockOptions {
+            auth: Auth::Basic,
+            user: "bob".into(),
+            pass: "s3cret".into(),
+            ..Default::default()
+        });
+        reg.seed_image(
+            "lib/base",
+            "1",
+            SeedImage {
+                layers: vec![vec![("/srv/v.txt", "v")]],
+                ..Default::default()
+            },
+        );
+        let ctx = tmp("ctx-");
+        std::fs::write(
+            ctx.join("Sitefile"),
+            format!(
+                "FROM scratch\nEXPORT / AS oci BASE {}/lib/base:1\n",
+                reg.host
+            ),
+        )
+        .unwrap();
+        let o = BuildOptions {
+            context_dir: ctx.display().to_string(),
+            lockfile: LockfileSetting::Disabled,
+            store_home: Some(tmp("home-")),
+            ..Default::default()
+        };
+        // Without a provider, the process environment has nothing for this registry.
+        let e = build(&o).err().expect("anonymous BASE pull is refused");
+        assert_eq!(e.code, E_AUTH);
+        let provider: CredentialProvider =
+            Arc::new(|| Ok(Some(Credentials::basic("bob", "s3cret"))));
+        let with = BuildOptions {
+            registry_credentials: Some(provider),
+            store_home: Some(tmp("home-")),
+            ..o.clone()
+        };
+        assert!(build(&with).is_ok());
+        // A token cancelled while the BASE downloads fails as the build does.
+        let token = CancelToken::new();
+        let t = token.clone();
+        let cancelling: CredentialProvider = Arc::new(move || {
+            t.cancel();
+            Ok(Some(Credentials::basic("bob", "s3cret")))
+        });
+        let cancelled = BuildOptions {
+            registry_credentials: Some(cancelling),
+            store_home: Some(tmp("home-")),
+            cancel: Some(token),
+            ..o
+        };
+        let e = build(&cancelled).err().expect("cancelled");
+        assert_eq!(
+            (e.code, e.message()),
+            (E_CANCELLED, "the build was cancelled".to_string())
+        );
+    }
+
+    #[test]
     fn relative_and_join() {
         assert_eq!(
             relative_path(Path::new("/a/b"), Path::new("/a/b/c/d")),

@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Registry transfers for embedders: cancel, byte progress, credentials for `BASE`** (johnhenry/sitefile#379,
+  PR #PRNUM). Rust: `cancel` and `on_progress` on `registry::PullOptions`, `PushOptions` and `PullImageOptions`,
+  and `push_image_with` with `PushImageOptions`. A cancelled pull or push fails with `E_CANCELLED`; a pull
+  registers and tags nothing, and a push does not push the manifest. `TransferProgress` gives the bytes moved
+  per blob and the total of the transfer. `BuildOptions::registry_credentials` supplies credentials to
+  `BASE` and `FROM <registry image>` pulls, and `BuildOptions::cancel` now stops those pulls too.
+  `registry::host_key`, `key_matches` and `resolve_credentials_with_source` (with `CredentialSource`) are
+  public. A push now asks the registry about every blob before its first upload, so that the total is known;
+  its output is unchanged.
 - **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #377; the design is
   docs/design/attachments.md, from #341): `serve --attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]`
   runs an import-free WebAssembly module on every request the site answers, in the order the flags are given. A

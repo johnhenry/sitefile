@@ -2135,13 +2135,17 @@ impl<R: Read> Read for Metered<R> {
         let n = self.inner.read(buf)?;
         self.bytes = self.bytes.saturating_add(n as u64);
         if let Some(p) = &self.progress {
-            if n > 0 && self.last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+            // All of it read: the call that says so comes once the blob is in place.
+            if n > 0
+                && self.bytes < self.size
+                && self.last.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
+            {
                 self.last = Some(Instant::now());
                 p(&TransferProgress {
                     digest: self.digest.clone(),
-                    bytes: self.bytes.min(self.size),
+                    bytes: self.bytes,
                     size: self.size,
-                    transferred: self.before.saturating_add(self.bytes.min(self.size)),
+                    transferred: self.before.saturating_add(self.bytes),
                     total: self.total,
                 });
             }
@@ -3962,6 +3966,189 @@ mod tests {
     }
 
     #[test]
+    fn push_and_pull_report_byte_progress_and_stop_when_cancelled() {
+        // #379: progress per blob, a total known up front, and cancellation that leaves no
+        // manifest pushed and nothing registered or tagged.
+        let reg = MockRegistry::start(MockOptions::default());
+        let store1 = new_store();
+        let id = build_blog(&store1, "blog:1");
+        let tag_as = |repo: &str| {
+            let remote = format!("{}/{repo}:1", reg.host);
+            store1.tag(&id, &parse_local_ref(&remote).unwrap()).unwrap();
+            remote
+        };
+        type Seen = Arc<Mutex<Vec<TransferProgress>>>;
+        let collect = |seen: &Seen| -> ProgressCallback {
+            let seen = seen.clone();
+            Arc::new(move |p: &TransferProgress| seen.lock().unwrap().push(p.clone()))
+        };
+        let check = |seen: &Seen, moved: usize| {
+            let seen = seen.lock().unwrap();
+            assert!(!seen.is_empty());
+            let total = seen[0].total;
+            let mut last = 0;
+            for p in seen.iter() {
+                assert_eq!(p.total, total);
+                assert!(p.bytes <= p.size && p.transferred >= last && p.transferred <= total);
+                last = p.transferred;
+            }
+            assert_eq!(last, total, "the last call has moved everything");
+            let done: Vec<&TransferProgress> = seen.iter().filter(|p| p.bytes == p.size).collect();
+            let mut digests: Vec<&str> = done.iter().map(|p| p.digest.as_str()).collect();
+            digests.dedup();
+            assert_eq!(digests.len(), moved, "one completion per blob moved");
+            assert_eq!(done.iter().map(|p| p.size).sum::<u64>(), total);
+        };
+
+        // A push reports every blob it uploads.
+        let remote = tag_as("team/progress");
+        let seen: Seen = Arc::default();
+        let p = push(
+            &store1,
+            &remote,
+            &PushOptions {
+                env: Some(clean_env()),
+                on_progress: Some(collect(&seen)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.uploaded, 2);
+        check(&seen, 2);
+        // A second push moves nothing, so it reports nothing.
+        let again: Seen = Arc::default();
+        push(
+            &store1,
+            &remote,
+            &PushOptions {
+                env: Some(clean_env()),
+                on_progress: Some(collect(&again)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(again.lock().unwrap().is_empty());
+
+        // Cancelled before it starts, and from the first progress call: no manifest either way.
+        for (repo, early) in [("team/early", true), ("team/midway", false)] {
+            let remote = tag_as(repo);
+            let token = CancelToken::new();
+            if early {
+                token.cancel();
+            }
+            let t = token.clone();
+            let stop: ProgressCallback = Arc::new(move |_| t.cancel());
+            let e = push(
+                &store1,
+                &remote,
+                &PushOptions {
+                    env: Some(clean_env()),
+                    cancel: Some(token),
+                    on_progress: Some(stop),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                (e.code, e.message()),
+                (E_CANCELLED, "the push was cancelled".to_string())
+            );
+            assert!(!reg.has_manifest(&format!("{repo}@{id}")), "{repo}");
+        }
+
+        // A pull into a fresh store reports both blobs.
+        let store2 = new_store();
+        let seen: Seen = Arc::default();
+        pull(
+            &store2,
+            &remote,
+            &PullOptions {
+                env: Some(clean_env()),
+                on_progress: Some(collect(&seen)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        check(&seen, 2);
+
+        // Cancelled from the first progress call: nothing registered or tagged.
+        let store3 = new_store();
+        let token = CancelToken::new();
+        let t = token.clone();
+        let stop: ProgressCallback = Arc::new(move |_| t.cancel());
+        let e = pull(
+            &store3,
+            &remote,
+            &PullOptions {
+                env: Some(clean_env()),
+                cancel: Some(token.clone()),
+                on_progress: Some(stop),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.code, e.message()),
+            (E_CANCELLED, "the pull was cancelled".to_string())
+        );
+        assert!(!store3.has_image(&id).unwrap());
+        assert!(store3.resolve(&remote).is_err());
+        // And with the token already cancelled, not a request is made.
+        let before = reg.requests().len();
+        let e = pull(
+            &new_store(),
+            &remote,
+            &PullOptions {
+                env: Some(clean_env()),
+                cancel: Some(token),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(e.code, E_CANCELLED);
+        assert_eq!(reg.requests().len(), before);
+    }
+
+    #[test]
+    fn a_metered_blob_reports_its_first_bytes_and_fails_a_read_once_cancelled() {
+        let d = Descriptor {
+            media_type: String::new(),
+            digest: "sha256:00".into(),
+            size: 10,
+            annotations: None,
+        };
+        let seen: Arc<Mutex<Vec<TransferProgress>>> = Arc::default();
+        let s = seen.clone();
+        let token = CancelToken::new();
+        let mut m = Metered::new(
+            &b"0123456789"[..],
+            Some(token.clone()),
+            Some(Arc::new(move |p: &TransferProgress| {
+                s.lock().unwrap().push(p.clone())
+            })),
+            &d,
+            5,
+            20,
+        );
+        let mut buf = [0u8; 4];
+        assert_eq!(m.read(&mut buf).unwrap(), 4);
+        // Within the interval: no second call.
+        assert_eq!(m.read(&mut buf).unwrap(), 4);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [TransferProgress {
+                digest: "sha256:00".into(),
+                bytes: 4,
+                size: 10,
+                transferred: 9,
+                total: 20,
+            }]
+        );
+        token.cancel();
+        assert!(m.read(&mut buf).is_err());
+    }
+
+    #[test]
     fn uncompressed_images_push_and_pull() {
         use crate::language::ast::OciCompression;
         let reg = MockRegistry::start(MockOptions::default());
@@ -4548,6 +4735,45 @@ mod tests {
         // secrets never in Debug output
         let dbg = format!("{:?}", Credentials::basic("user", SECRET));
         assert!(!dbg.contains(SECRET) && dbg.contains("user"));
+    }
+
+    #[test]
+    fn the_source_of_credentials_is_named_and_host_keys_are_public() {
+        // #379
+        let cfg = docker_config(json!({
+            "auths": { "https://index.docker.io/v1/": { "auth": b64("hubuser:hubpass") } },
+        }));
+        let env = env_with(&[
+            ("DOCKER_CONFIG", &cfg),
+            ("SITEFILE_REGISTRY_AUTH", r#"{"https://ghcr.io/v2/":"e:f"}"#),
+        ]);
+        let source = |r: &str, explicit: Option<&Credentials>| {
+            resolve_credentials_with_source(r, explicit, &env, 1000)
+                .unwrap()
+                .map(|(_, s)| s)
+        };
+        let x = Credentials::basic("x", "y");
+        assert_eq!(
+            source("ghcr.io", Some(&x)),
+            Some(CredentialSource::Explicit)
+        );
+        assert_eq!(
+            source("ghcr.io", None),
+            Some(CredentialSource::Environment {
+                key: "https://ghcr.io/v2/".into()
+            })
+        );
+        assert_eq!(
+            source("registry-1.docker.io", None),
+            Some(CredentialSource::Auths {
+                key: "https://index.docker.io/v1/".into()
+            })
+        );
+        assert_eq!(source("other.example.com", None), None);
+        assert_eq!(host_key("https://Index.Docker.io/v1/"), "docker.io");
+        assert_eq!(host_key("reg.example.com:5000/x"), "reg.example.com:5000");
+        assert!(key_matches("https://registry-1.docker.io", "docker.io"));
+        assert!(!key_matches("ghcr.io", "gcr.io"));
     }
 
     #[test]
