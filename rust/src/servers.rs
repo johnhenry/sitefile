@@ -446,9 +446,7 @@ impl ServerRegistry {
                 site: m
                     .get("image")
                     .and_then(|i| i.as_str())
-                    .filter(|i| {
-                        !i.is_empty() && !i.chars().any(|c| c < '\u{20}' || c == '\u{7f}')
-                    })
+                    .filter(|i| !i.is_empty() && !i.chars().any(|c| c < '\u{20}' || c == '\u{7f}'))
                     .map(str::to_string),
             })
         }))
@@ -2232,7 +2230,10 @@ mod tests {
         );
         assert_eq!(reg.all().unwrap().len(), 1);
         assert_eq!(reg.read("aaaaaaaaaaaa").unwrap(), None);
-        assert_eq!(reg.update("aaaaaaaaaaaa", |s| s.ready = false).unwrap(), None);
+        assert_eq!(
+            reg.update("aaaaaaaaaaaa", |s| s.ready = false).unwrap(),
+            None
+        );
         for key in ["api", "aaaaaaaaaaaa", "aaa"] {
             let e = reg.find(key).unwrap_err();
             assert_eq!(e.code, E_SERVER);
