@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Server records say what kind of worker serves them** (johnhenry/sitefile#373, PR #PRNUM): a detached server's
+- **Server records say what kind of worker serves them** (johnhenry/sitefile#373, PR #375): a detached server's
   record (`$SITEFILE_HOME/servers/<id>.json`) has a `runtime` field, after `name`. sitefile's own worker writes
   `"site"`, and a record without the field (every record written so far) is read as `site`, so nothing is
   migrated and an old record lists, stops, restarts and is removed as before. `servers --json` includes it, and
