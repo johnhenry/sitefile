@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **Registry transfers for embedders: cancel, byte progress, credentials for `BASE`** (johnhenry/sitefile#379,
-  PR #PRNUM). Rust: `cancel` and `on_progress` on `registry::PullOptions`, `PushOptions` and `PullImageOptions`,
+  PR #383). Rust: `cancel` and `on_progress` on `registry::PullOptions`, `PushOptions` and `PullImageOptions`,
   and `push_image_with` with `PushImageOptions`. A cancelled pull or push fails with `E_CANCELLED`; a pull
   registers and tags nothing, and a push does not push the manifest. `TransferProgress` gives the bytes moved
   per blob and the total of the transfer. `BuildOptions::registry_credentials` supplies credentials to
