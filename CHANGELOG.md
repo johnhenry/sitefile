@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #PRNUM; the design is
+- **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #377; the design is
   docs/design/attachments.md, from #341): `serve --attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]`
   runs an import-free WebAssembly module on every request the site answers, in the order the flags are given. A
   module gets the method, the path (after `--base`), the query, the headers and the client's address as JSON,
