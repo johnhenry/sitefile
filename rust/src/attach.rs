@@ -1945,6 +1945,252 @@ mod tests {
         assert_eq!(get(&options, "/docs/secret.txt").status, 500);
     }
 
+    fn example(name: &str) -> String {
+        root()
+            .join("examples/attachments")
+            .join(name)
+            .display()
+            .to_string()
+    }
+    fn example_spec(module: String, config: &str) -> AttachSpec {
+        AttachSpec {
+            module,
+            config: config.to_string(),
+            ..spec("")
+        }
+    }
+    fn with(options: &SiteServerOptions, target: &str, headers: &[(&str, &str)]) -> Response {
+        let h: HashMap<String, String> = headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        handle_site_request(&site(), options, "GET", target, &h)
+    }
+
+    /// examples/attachments: the gate and the HTML-only policy, as test/attach-examples.test.ts has them.
+    #[test]
+    fn example_attachments() {
+        let (options, log) = probes(
+            vec![example_spec(example("gate.wasm"), "keys=k1,k2")],
+            SiteServerOptions::default(),
+        );
+        let r = with(&options, "/", &[]);
+        assert_eq!((r.status, body(&r).as_str()), (403, "403 Forbidden\n"));
+        assert_eq!(r.header("cache-control"), Some("no-store"));
+        assert_eq!(with(&options, "/", &[("x-api-key", "k")]).status, 403);
+        assert_eq!(with(&options, "/old", &[]).status, 403, "before _redirects");
+        let r = with(&options, "/", &[("x-api-key", "k2")]);
+        assert_eq!((r.status, body(&r).as_str()), (200, "<h1>home</h1>"));
+        assert_eq!(r.header("cache-control"), Some("private, no-store"));
+        assert!(log.lock().unwrap().is_empty());
+        let (options, log) = probes(
+            vec![example_spec(example("gate.wasm"), "")],
+            SiteServerOptions::default(),
+        );
+        assert_eq!(with(&options, "/", &[("x-api-key", "k1")]).status, 500);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["error[E_ATTACHMENT]: attachment 'gate': the module reported: config: no keys (keys=<key>,<key>,...)"]
+        );
+
+        let policy = "default-src 'self'; frame-ancestors 'none'";
+        let (options, _) = probes(
+            vec![example_spec(example("csp.wasm"), policy)],
+            SiteServerOptions::default(),
+        );
+        assert_eq!(
+            get(&options, "/").header("content-security-policy"),
+            Some(policy)
+        );
+        assert_eq!(
+            get(&options, "/secret.txt").header("content-security-policy"),
+            None
+        );
+        let r = get(&options, "/missing");
+        assert_eq!(
+            (r.status, r.header("content-security-policy")),
+            (404, Some(policy))
+        );
+    }
+
+    /// Labels suggest, `--attach <name>` applies, and the module must be the file the image's own
+    /// digest label describes; files under `/_attach/` are never served.
+    #[test]
+    fn image_suggestions() {
+        use std::collections::BTreeMap;
+        let d = format!("sha256:{}", "a".repeat(64));
+        let labels: BTreeMap<String, String> = [
+            (
+                "dev.sitefile.attach.csp.file",
+                "/_attach/csp.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.csp.digest", d.clone()),
+            (
+                "dev.sitefile.attach.csp.about",
+                format!("Adds a policy\u{1b}[31m {}", "x".repeat(200)),
+            ),
+            (
+                "dev.sitefile.attach.gate.file",
+                "/_attach/sub/gate.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.gate.digest", d.clone()),
+            (
+                "dev.sitefile.attach.nodigest.file",
+                "/_attach/a.wasm".to_string(),
+            ),
+            (
+                "dev.sitefile.attach.baddigest.file",
+                "/_attach/a.wasm".to_string(),
+            ),
+            (
+                "dev.sitefile.attach.baddigest.digest",
+                "sha256:abc".to_string(),
+            ),
+            (
+                "dev.sitefile.attach.outside.file",
+                "/assets/a.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.outside.digest", d.clone()),
+            (
+                "dev.sitefile.attach.up.file",
+                "/_attach/../a.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.up.digest", d.clone()),
+            (
+                "dev.sitefile.attach.encoded.file",
+                "/_attach/%2e%2e/a.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.encoded.digest", d.clone()),
+            (
+                "dev.sitefile.attach.Bad Name.file",
+                "/_attach/a.wasm".to_string(),
+            ),
+            ("dev.sitefile.attach.Bad Name.digest", d.clone()),
+            ("dev.sitefile.attach.file", "/_attach/a.wasm".to_string()),
+            ("org.opencontainers.image.title", "site".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let got = attach_suggestions(&labels);
+        assert_eq!(
+            got,
+            [
+                AttachSuggestion {
+                    name: "csp".into(),
+                    digest: d.clone(),
+                    file: "/_attach/csp.wasm".into(),
+                    about: Some(format!("Adds a policy?[31m {}", "x".repeat(101))),
+                },
+                AttachSuggestion {
+                    name: "gate".into(),
+                    digest: d.clone(),
+                    file: "/_attach/sub/gate.wasm".into(),
+                    about: None,
+                },
+            ]
+        );
+        assert_eq!(
+            suggestion_note(&got[1]),
+            format!(
+                "this image suggests the attachment 'gate' ({d}); it runs only with --attach gate"
+            )
+        );
+
+        let csp = std::fs::read(example("csp.wasm")).unwrap();
+        let digest = sha256(&csp);
+        let tree = Tree::from_files(
+            [
+                ("/index.html", b"<h1>home</h1>".to_vec()),
+                ("/_attach/csp.wasm", csp.clone()),
+                ("/_attach/notes/index.html", b"notes".to_vec()),
+                ("/_attachments/a.txt", b"fine".to_vec()),
+            ]
+            .into_iter()
+            .map(|(p, c)| (p.to_string(), make_file(c, "t", 0o644))),
+        )
+        .unwrap();
+        let labelled = |digest: &str| -> BTreeMap<String, String> {
+            [
+                ("dev.sitefile.attach.csp.file", "/_attach/csp.wasm"),
+                ("dev.sitefile.attach.csp.digest", digest),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        };
+        let load = |module: &str, labels: Option<&BTreeMap<String, String>>, tree: &Tree| {
+            load_attachments(
+                &[example_spec(module.to_string(), "default-src 'self'")],
+                LoadAttachmentsOptions {
+                    image: labels.map(|labels| ImageSuggestions { labels, tree }),
+                    ..Default::default()
+                },
+            )
+        };
+        let good = labelled(&digest);
+        let (chain, list) = load("csp", Some(&good), &tree).unwrap();
+        assert_eq!(
+            (
+                list[0].name.as_str(),
+                list[0].file.to_str(),
+                list[0].suggested,
+                list[0].pinned
+            ),
+            ("csp", Some("/_attach/csp.wasm"), true, true)
+        );
+        let options = SiteServerOptions {
+            attachments: Some(Arc::new(chain)),
+            ..Default::default()
+        };
+        let h = HashMap::new();
+        let ask = |target: &str| handle_site_request(&tree, &options, "GET", target, &h);
+        assert_eq!(
+            ask("/").header("content-security-policy"),
+            Some("default-src 'self'")
+        );
+        // The module is a file of the image and is never served; neither is anything else under /_attach/.
+        assert_eq!(ask("/_attach/csp.wasm").status, 404);
+        assert_eq!(ask("/_attach/notes/").status, 404);
+        assert_eq!(ask("/_attach/notes/index.html").status, 404);
+        assert_eq!(ask("/_attachments/a.txt").status, 200);
+
+        let refused = |r: Result<(AttachmentChain, Vec<LoadedAttachment>)>,
+                       code: ErrorCode,
+                       message: &str| {
+            let e = r.err().expect("refused");
+            assert_eq!(e.code, code, "{}", e.message());
+            assert_eq!(e.message(), message);
+        };
+        let other = format!("sha256:{}", "0".repeat(64));
+        refused(
+            load("csp", Some(&labelled(&other)), &tree),
+            ErrorCode::E_INTEGRITY,
+            &format!("attachment 'csp': integrity mismatch: the image's label says {other}, its file /_attach/csp.wasm is {digest}"),
+        );
+        refused(
+            load("csp", Some(&good), &site()),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'csp': the image's label names /_attach/csp.wasm, which is not a file of the image",
+        );
+        refused(
+            load("gate", Some(&good), &tree),
+            ErrorCode::E_NOT_FOUND,
+            "attachment 'gate': the image suggests no attachment 'gate' (it suggests: csp); to attach a file, write its path (./gate.wasm)",
+        );
+        refused(
+            load("csp", Some(&BTreeMap::new()), &tree),
+            ErrorCode::E_NOT_FOUND,
+            "attachment 'csp': the image suggests no attachment 'csp'; to attach a file, write its path (./csp.wasm)",
+        );
+        // A directory, an archive or a bucket suggests nothing, whatever it holds under /_attach/.
+        refused(
+            load("csp", None, &tree),
+            ErrorCode::E_NOT_FOUND,
+            "attachment 'csp': 'csp' is not a module file, and only an image suggests attachments by name; to attach a file, write its path (./csp.wasm)",
+        );
+    }
+
     fn http(port: u16, path: &str, extra: &[(&str, &str)]) -> (u16, String) {
         let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         let mut r = format!("GET {path} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n");
