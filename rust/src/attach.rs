@@ -2382,4 +2382,30 @@ mod tests {
         assert!(text.ends_with("the file\n"));
         server.close();
     }
+
+    #[test]
+    fn a_record_entry_keeps_what_differs_and_reads_back() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let spec = parse_attach_spec(&format!(
+            "./g.wasm@{digest},phases=request,headers=sensitive,cookies=set,memory=8,timeout=9,max-result=10,max-module=11:k=v"
+        ))
+        .unwrap();
+        let resolved = attach_resolved(&spec, Path::new("/srv"));
+        let rec = attach_record(&resolved, true);
+        assert_eq!(
+            serde_json::to_string(&rec).unwrap(),
+            format!(
+                r#"{{"module":"/srv/g.wasm","integrity":"{digest}","config":"k=v","phases":"request","headers":"sensitive","cookies":"set","memory":8,"timeout":9,"maxResult":10,"maxModule":11}}"#
+            )
+        );
+        assert!(attach_record(&spec, false).get("config").is_none());
+        assert_eq!(attach_of_record(&rec), Some(resolved));
+        let name = parse_attach_spec("gate").unwrap();
+        assert_eq!(
+            serde_json::to_string(&attach_record(&name, true)).unwrap(),
+            r#"{"module":"gate"}"#
+        );
+        assert_eq!(attach_resolved(&name, Path::new("/srv")).module, "gate");
+        assert_eq!(attach_of_record(&serde_json::json!({"config": "x"})), None);
+    }
 }

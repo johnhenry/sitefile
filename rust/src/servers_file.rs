@@ -432,4 +432,49 @@ mod tests {
             assert_eq!((e.code, e.detail.as_str()), (E_DATA, msg), "{json}");
         }
     }
+
+    #[test]
+    fn attach_entries_and_their_errors() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let json = format!(
+            r#"{{"servers":{{"a":{{"source":"./a","attach":["./x.wasm,phases=response:c",{{"file":"./y.wasm","integrity":"{digest}","config":"k=v","phases":["request"]}}]}}}}}}"#
+        );
+        let f = parse(&json).unwrap();
+        let a = &f.servers[0].attach;
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            (
+                a[0].module.as_str(),
+                a[0].config.as_str(),
+                a[0].request,
+                a[0].response
+            ),
+            ("./x.wasm", "c", false, true)
+        );
+        assert_eq!(
+            (
+                a[1].module.as_str(),
+                a[1].integrity.as_deref(),
+                a[1].config.as_str(),
+                a[1].request,
+                a[1].response
+            ),
+            ("./y.wasm", Some(digest.as_str()), "k=v", true, false)
+        );
+        for (attach, msg) in [
+            (r#""x""#, "f.yaml: server 'a': attach must be a list"),
+            ("[1]", "f.yaml: server 'a': attach[0] must be an --attach value or a mapping with a file"),
+            (r#"["x.wasm,bad=1"]"#, "f.yaml: server 'a': attach[0]: --attach x.wasm: unknown option 'bad=1' (headers=sensitive, cookies=set, phases=request|response|request+response, memory=<MiB>, timeout=<ms>, max-result=<bytes>, max-module=<bytes>)"),
+            (r#"[{"file":"x.wasm","memory":1}]"#, "f.yaml: server 'a': attach[0]: unknown key 'memory' (expected file, integrity, config, phases)"),
+            (r#"[{"file":""}]"#, "f.yaml: server 'a': attach[0]: file must be a non-empty string"),
+            (r#"[{"file":"x.wasm","integrity":"abc"}]"#, "f.yaml: server 'a': attach[0]: integrity must be sha256: and 64 hex digits"),
+            (r#"[{"file":"x.wasm","config":1}]"#, "f.yaml: server 'a': attach[0]: config must be a string"),
+            (r#"[{"file":"x.wasm","phases":[]}]"#, "f.yaml: server 'a': attach[0]: phases must be a list of request and response"),
+            (r#"[{"file":"x.wasm","phases":"request"}]"#, "f.yaml: server 'a': attach[0]: phases must be a list of request and response"),
+        ] {
+            let json = format!(r#"{{"servers":{{"a":{{"source":"x","attach":{attach}}}}}}}"#);
+            let e = parse(&json).unwrap_err();
+            assert_eq!((e.code, e.detail.as_str()), (E_DATA, msg), "{json}");
+        }
+    }
 }
