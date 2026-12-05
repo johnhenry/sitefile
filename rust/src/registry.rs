@@ -2405,6 +2405,13 @@ struct PushBlob {
     mount: Option<String>,
 }
 
+/// One manifest of a push: a platform manifest of an index (its descriptor and bytes) or `None` for
+/// a single manifest, and its blobs.
+type PushManifest = (
+    Option<(crate::export::oci::IndexChild, Vec<u8>)>,
+    Vec<PushBlob>,
+);
+
 /// [`push_image`] with cancellation and byte progress. Every blob is checked with the registry
 /// (`HEAD`) before the first upload, so that the total is known.
 pub fn push_image_with(
@@ -2510,11 +2517,7 @@ pub fn push_image_with(
         Ok(out)
     };
     let manifest_bytes = root_bytes;
-    // (child descriptor and its bytes, or None for a single manifest; its blobs)
-    let mut plan: Vec<(
-        Option<(crate::export::oci::IndexChild, Vec<u8>)>,
-        Vec<PushBlob>,
-    )> = Vec::new();
+    let mut plan: Vec<PushManifest> = Vec::new();
     match &children {
         Some(children) => {
             for c in children {
