@@ -1,0 +1,30 @@
+# One file for two tools (docs/CLI.md, "A Compose file").
+#
+#   sitefile up          # here: starts `app` and `notes`, and says it left `db`
+#   sitefile ps          # what runs, and where
+#   sitefile down        # stops and removes both servers
+#
+# `docker compose config` accepts the same file: for Docker, `notes` is nginx with the folder mounted and `db` is a
+# database. sitefile brings up the services that are sites and never starts a container.
+name: sitefile-compose-example
+services:
+  # A build context with a Sitefile (./Sitefile): built in memory, served, rebuilt when a file changes.
+  app:
+    build: .
+    ports: ["80"]                     # a free port on 127.0.0.1; "8080:80" would be 127.0.0.1:8080
+    labels:
+      dev.sitefile.serve.spa: "true"  # as serve --spa
+  # A folder of files, written so that both tools can run it: Docker runs nginx with the folder mounted,
+  # sitefile sees the label and the bind mount and serves the folder itself (the image is never looked up).
+  notes:
+    image: nginx:alpine
+    volumes: ["./notes:/usr/share/nginx/html:ro"]
+    ports: ["80"]
+    labels:
+      dev.sitefile.site: "true"
+    depends_on: [app]                 # started after app
+  # Not a site: left for a container engine.
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: example

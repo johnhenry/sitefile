@@ -2401,6 +2401,9 @@ recipe and `./notes` is a folder of files. `sitefile ps -f compose.yaml` shows w
 `up` would do without starting anything, and `sitefile down -f compose.yaml` stops the three servers.
 `docker compose -f compose.yaml config` accepts the same file.
 
+`examples/compose/` is a small project of this shape that runs as it is (`cd examples/compose && sitefile up`): a
+build context, a folder and a database service, checked by `npm run examples`.
+
 | Compose | Meaning here |
 | --- | --- |
 | `services.<name>` | the server's name (as `serve -d --name`; the same rules as in a servers file) |

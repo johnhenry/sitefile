@@ -95,6 +95,8 @@ function cases() {
     ex('buckets'),
     // Its Sitefile puts an attachment module under /_attach/ (serving it is the attach-example-* and attach-suggested cases').
     ex('attachments'),
+    // The build context of the Compose example (`sitefile up` on its compose.yaml is examples/run.mjs's and the compose-* cases').
+    ex('compose'),
     ex('hello', { suffix: ':build-arg', args: ['--build-arg', 'TITLE=Tom & <Jerry>'] }),
     ex('inline'),
     ex('multistage'),
