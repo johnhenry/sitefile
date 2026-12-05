@@ -20,14 +20,20 @@
 //!     image: postgres:16                  # not a site: left for a container engine
 //! ```
 //!
-//! This module only reads the file. Whether a service is a site can depend on
-//! the image store and on the build context, so that is decided by the caller
-//! (`cli/up.rs`) with [`ComposeService`]; the keys that describe a site are
-//! then read strictly by [`compose_site`], and a service that is not a site is
-//! never checked beyond its name, labels, profiles and dependencies.
+//! Whether a service is a site can depend on the image store and on the build
+//! context, so [`is_site`] takes the store (issue #378: the one rule `up`, `ps`
+//! and an embedder use); the keys that describe a site are then read strictly
+//! by [`compose_site`], and a service that is not a site is never checked
+//! beyond its name, labels, profiles and dependencies. What `up`, `down` and
+//! `ps` do with the file is `compose_up.rs`.
+//!
+//! Labels sitefile does not know (anything outside `dev.sitefile.*`) are kept
+//! on [`ComposeService::labels`], in file order, so that a caller can show
+//! them; this is intended and stable.
 
 use crate::error::{ErrorCode::*, Result, SitefileError};
 use crate::servers::Bind;
+use crate::store::Store;
 use crate::values::js_string_of;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -95,7 +101,9 @@ pub struct ComposeService {
 }
 
 impl ComposeService {
-    fn label(&self, name: &str) -> Option<&Option<String>> {
+    /// The value of a label: `None` when the service has no such label, `Some(None)` when its value
+    /// is neither a string nor a boolean. A later entry wins.
+    pub fn label(&self, name: &str) -> Option<&Option<String>> {
         // A later entry of a list wins, as a Map's set does.
         self.labels
             .iter()
@@ -109,6 +117,9 @@ impl ComposeService {
 pub struct ComposeFile {
     /// The file as given (for messages).
     pub label: String,
+    /// The top-level `name` (the project's name), when it is a string; `None` otherwise and for a
+    /// file read for its names only.
+    pub name: Option<String>,
     /// The directory relative paths are resolved against.
     pub dir: PathBuf,
     pub services: Vec<ComposeService>,
@@ -269,6 +280,7 @@ pub fn compose_names_only(value: &Value, label: &str, dir: &Path) -> ComposeFile
         .unwrap_or_default();
     ComposeFile {
         label: label.to_string(),
+        name: None,
         dir: dir.to_path_buf(),
         services,
         ignored: Vec::new(),
@@ -399,6 +411,7 @@ pub fn parse_compose_definition_in(
         .collect();
     Ok(ComposeFile {
         label: label.to_string(),
+        name: top.get("name").and_then(Value::as_str).map(str::to_string),
         dir: dir.to_path_buf(),
         services,
         ignored,
@@ -530,6 +543,40 @@ pub fn compose_has_volumes(s: &ComposeService) -> bool {
 }
 
 /// What a service that is not a site is, for messages: `image postgres:16`, `build ./worker` or `no image`.
+/// Whether an image reference names a site image of the store (its manifest has a site layer).
+/// Nothing is pulled: an image that is not in the store is not a site image.
+pub fn is_site_image(store: &Store, reference: &str) -> bool {
+    store
+        .resolve(reference)
+        .and_then(|id| store.details(&id))
+        .map(|d| !crate::export::oci::site_layer_indices(&d.manifest, &d.config).is_empty())
+        .unwrap_or(false)
+}
+
+/// Whether a Compose service is a site (issue #378: the rule of `up` and `ps`). The
+/// `dev.sitefile.site` label decides when it is there. Without it: a `build` is a site when its
+/// context holds a recipe (and `build.dockerfile` names no other file), an `image` when it is a
+/// site image of the store ([`is_site_image`]; nothing is pulled to find out), and a service with
+/// neither when it lists a volume.
+pub fn is_site(store: &Store, s: &ComposeService) -> bool {
+    if let Some(site) = s.site {
+        return site;
+    }
+    if compose_has_build(s) {
+        return match compose_build_context(s) {
+            Some(context) if !compose_build_names_file(s) => {
+                let dir = crate::export::exporter::resolve_path(&s.dir.join(context));
+                crate::recipe::find_recipe_name(&dir, None).is_some()
+            }
+            _ => false,
+        };
+    }
+    match &s.image {
+        Some(image) => is_site_image(store, image),
+        None => compose_has_volumes(s),
+    }
+}
+
 pub fn compose_describe(s: &ComposeService) -> String {
     if let Some(image) = &s.image {
         return format!("image {image}");
@@ -995,6 +1042,19 @@ mod tests {
 
     fn parse(value: &Value) -> Result<ComposeFile> {
         parse_compose_definition(value, "c.yaml", Path::new("/d"))
+    }
+
+    /// The top-level `name` when it is a string (#378; test/compose.test.ts checks the same).
+    #[test]
+    fn the_project_name_is_kept() {
+        let services = json!({ "web": { "image": "docs:1" } });
+        let name = |v: Value| parse(&v).unwrap().name;
+        assert_eq!(
+            name(json!({ "name": "demo", "services": services })).as_deref(),
+            Some("demo")
+        );
+        assert_eq!(name(json!({ "name": 3, "services": services })), None);
+        assert_eq!(name(json!({ "services": services })), None);
     }
 
     /// rust/tests/fixtures/compose/cases.json: what src/compose-file.ts makes of each input

@@ -82,6 +82,8 @@ export interface ComposeService {
 export interface ComposeFile {
   /** The file as given (for messages). */
   readonly label: string;
+  /** The top-level `name` (the project's name), when it is a string; undefined otherwise and for a file read for its names only (#378). */
+  readonly name: string | undefined;
   /** The directory relative paths are resolved against. */
   readonly dir: string;
   readonly services: readonly ComposeService[];
@@ -196,7 +198,8 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
   const cycle = findCycle(services);
   if (cycle) fail(label, `depends_on forms a cycle: ${cycle.join(' -> ')}`);
   const ignored = Object.keys(value).filter((k) => !TOP_KEYS.includes(k) && !k.startsWith('x-'));
-  return { label, dir, services, ignored, unset: [], composeProfiles: undefined };
+  const name = typeof value['name'] === 'string' ? value['name'] : undefined;
+  return { label, name, dir, services, ignored, unset: [], composeProfiles: undefined };
 }
 
 /**
@@ -206,7 +209,7 @@ export function parseComposeDefinition(value: unknown, label: string, dir: strin
 export function composeNamesOnly(value: unknown, label: string, dir: string): ComposeFile {
   const raw = isMapping(value) ? value['services'] : undefined;
   const services = Object.keys(isMapping(raw) ? raw : {}).map((name): ComposeService => ({ name, dir, raw: {}, image: undefined, site: undefined, labels: new Map(), profiles: [], dependsOn: [] }));
-  return { label, dir, services, ignored: [], unset: [], composeProfiles: undefined };
+  return { label, name: undefined, dir, services, ignored: [], unset: [], composeProfiles: undefined };
 }
 
 /** The first dependency cycle, as `a, b, a`, searching services in file order and dependencies as written. */
