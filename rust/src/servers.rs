@@ -2123,7 +2123,7 @@ mod tests {
         reg.write(&s).unwrap();
         let text = fs::read_to_string(reg.state_path(&s.id).unwrap()).unwrap();
         let expected = format!(
-            "{{\n  \"id\": \"0123456789ab\",\n  \"name\": \"web\",\n  \"image\": \"./site\",\n  \"source\": {{\n    \"kind\": \"image\",\n    \"imageId\": \"sha256:{}\"\n  }},\n  \"spa\": false,\n  \"bind\": {{\n    \"host\": \"127.0.0.1\",\n    \"port\": 0\n  }},\n  \"host\": \"127.0.0.1\",\n  \"port\": 0,\n  \"pid\": 0,\n  \"started\": \"2024-01-01T00:00:00.000Z\",\n  \"logFile\": {},\n  \"ready\": false\n}}\n",
+            "{{\n  \"id\": \"0123456789ab\",\n  \"name\": \"web\",\n  \"runtime\": \"site\",\n  \"image\": \"./site\",\n  \"source\": {{\n    \"kind\": \"image\",\n    \"imageId\": \"sha256:{}\"\n  }},\n  \"spa\": false,\n  \"bind\": {{\n    \"host\": \"127.0.0.1\",\n    \"port\": 0\n  }},\n  \"host\": \"127.0.0.1\",\n  \"port\": 0,\n  \"pid\": 0,\n  \"started\": \"2024-01-01T00:00:00.000Z\",\n  \"logFile\": {},\n  \"ready\": false\n}}\n",
             "a".repeat(64),
             serde_json::to_string(&s.log_file).unwrap()
         );
