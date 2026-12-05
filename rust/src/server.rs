@@ -4438,8 +4438,12 @@ fn answer_site(
             }
         ),
     );
-    let is_file =
-        |p: &str| tree.is_file(p) && !(site_files && (p == "/_redirects" || p == "/_headers"));
+    // `/_attach/` holds the attachment modules an image suggests (docs/CLI.md, "Attachments"): never served.
+    let is_file = |p: &str| {
+        tree.is_file(p)
+            && !(site_files && (p == "/_redirects" || p == "/_headers"))
+            && !p.starts_with("/_attach/")
+    };
 
     let send_file = |status: u16, served: &str| -> Response {
         let file = tree.get(served).cloned().expect("resolved file");

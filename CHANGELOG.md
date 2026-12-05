@@ -11,6 +11,25 @@
   `UpEvent`; `compose_up::down` and `compose_up::ps` return `DownOutcome` and `PsRow`; `compose_serve`,
   `same_config` and the other parts are public. `ComposeFile::name` (TypeScript: `ComposeFile.name`) is the
   file's top-level `name`, and `ComposeService::label` is public. docs/RUST.md, "Embedding the crate".
+- **Attachments an image suggests, and example attachments** (johnhenry/sitefile#374, PR #380): an image can
+  carry an attachment module under `/_attach/` and suggest it with the labels
+  `dev.sitefile.attach.<name>.file`, `.digest` and `.about` (`build --label`). `serve <image>` never applies a
+  suggestion: it prints a `note:` for each (`this image suggests the attachment 'csp' (sha256:…): …; it runs only
+  with --attach csp`), and `--attach <name>` (no path) applies the one of that name, after checking that the
+  file is the one its digest label describes (`E_INTEGRITY` and no server otherwise). Labels that do not have the
+  shape of a suggestion suggest nothing and are not printed; only an image in the local store suggests.
+  **Behaviour change: files under `/_attach/` are never served**, by any server and by `createSiteHandler` /
+  `handle_site_request` (a `404`, as for `_redirects`); a site that published files in a directory of that name
+  has to rename it.
+  `examples/attachments/` has two attachments with their sources (dependency-free Rust crates) and built
+  modules: `gate.wasm`, an access gate keyed on a request header (`header=<name>;keys=<key>,<key>`: a `403`
+  before any rule without a key, and a `500` for every request when the config has no keys), and `csp.wasm`, a
+  Content-Security-Policy for HTML responses only, whatever path served them. docs/CLI.md gains "The gateway
+  pattern": what belongs in a reverse proxy in front of `serve` rather than in an attachment, how to run
+  `serve` behind one (`-p 127.0.0.1:…`, `--allowed-host`, `--base`; `serve` reads no `X-Forwarded-*` header), and
+  Caddy and nginx sketches. Rust: `attach::attach_suggestions`, `AttachSuggestion`, `ImageSuggestions`,
+  `LoadAttachmentsOptions::image`, `LoadedAttachment::suggested`. TypeScript: `attachSuggestions`,
+  `suggestionNote` and the `image` option of `loadAttachments`.
 - **Serve-time attachments, first version** (johnhenry/sitefile#374, PR #377; the design is
   docs/design/attachments.md, from #341): `serve --attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]`
   runs an import-free WebAssembly module on every request the site answers, in the order the flags are given. A

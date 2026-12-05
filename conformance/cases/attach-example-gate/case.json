@@ -1,0 +1,83 @@
+{
+  "command": "serve",
+  "args": [
+    "--attach",
+    "../../../examples/attachments/gate.wasm,timeout=20000:header=X-Key;keys=k1,k2"
+  ],
+  "requests": [
+    {
+      "target": "/",
+      "expect": {
+        "status": 403,
+        "body": "403 Forbidden\n",
+        "headers": {
+          "cache-control": "no-store",
+          "content-type": "text/plain; charset=utf-8"
+        }
+      }
+    },
+    {
+      "target": "/",
+      "headers": {
+        "x-key": "k3"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "target": "/",
+      "headers": {
+        "x-api-key": "k1"
+      },
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "target": "/",
+      "headers": {
+        "X-Key": "k2"
+      },
+      "expect": {
+        "status": 200,
+        "body": "<h1>home</h1>\n",
+        "headers": {
+          "cache-control": "private, no-store"
+        }
+      }
+    },
+    {
+      "target": "/old",
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "target": "/old",
+      "headers": {
+        "x-key": "k1"
+      },
+      "expect": {
+        "status": 301,
+        "headers": {
+          "location": "/index.html"
+        }
+      }
+    },
+    {
+      "target": "/missing",
+      "expect": {
+        "status": 403
+      }
+    },
+    {
+      "method": "HEAD",
+      "target": "/",
+      "expect": {
+        "status": 403,
+        "body": ""
+      }
+    }
+  ]
+}

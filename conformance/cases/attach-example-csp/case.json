@@ -1,0 +1,57 @@
+{
+  "command": "serve",
+  "args": [
+    "--spa",
+    "--attach",
+    "../../../examples/attachments/csp.wasm,timeout=20000,phases=response:default-src 'self'; frame-ancestors 'none'"
+  ],
+  "requests": [
+    {
+      "target": "/",
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-security-policy": "default-src 'self'; frame-ancestors 'none'"
+        }
+      }
+    },
+    {
+      "target": "/style.css",
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-security-policy": "default-src *"
+        }
+      }
+    },
+    {
+      "target": "/missing",
+      "expect": {
+        "status": 404,
+        "headers": {
+          "content-security-policy": "default-src 'self'; frame-ancestors 'none'"
+        }
+      }
+    },
+    {
+      "target": "/app/route",
+      "headers": {
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-dest": "document",
+        "accept": "text/html"
+      },
+      "expect": {
+        "status": 200,
+        "headers": {
+          "content-security-policy": "default-src 'self'; frame-ancestors 'none'"
+        }
+      }
+    },
+    {
+      "target": "/old",
+      "expect": {
+        "status": 301
+      }
+    }
+  ]
+}
