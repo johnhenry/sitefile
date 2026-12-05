@@ -118,7 +118,7 @@
     ],
     [
       9,
-      "error: --attach expects a module file (a path, or a name ending in .wasm), got 'gate'"
+      "error[E_NOT_FOUND]: attachment 'gate': 'gate' is not a module file, and only an image suggests attachments by name; to attach a file, write its path (./gate.wasm)"
     ],
     [
       13,

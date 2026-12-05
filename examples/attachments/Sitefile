@@ -1,0 +1,7 @@
+# sitefile=1
+# A site that brings an attachment with it: ./csp.wasm goes into the image under /_attach/, where it is never
+# served, and the image's labels (given on the command line, see README.md) suggest it. `sitefile serve` runs it
+# only when asked: --attach csp.
+COPY ./public/ /
+COPY ./csp.wasm /_attach/csp.wasm
+EXPORT / AS directory
