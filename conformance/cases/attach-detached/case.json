@@ -46,9 +46,6 @@
       "g"
     ],
     [
-      "servers"
-    ],
-    [
       "server",
       "rm",
       "-f",
@@ -110,19 +107,15 @@
       "--attach",
       "gate",
       "suggests:1"
-    ],
-    [
-      "servers",
-      "-a"
     ]
   ],
   "expectError": [
     [
-      5,
+      4,
       "error[E_SERVER]: error[E_NOT_FOUND]: attachment 'missing': '${TMP}/ctx/missing.wasm' does not exist"
     ],
     [
-      12,
+      11,
       "error[E_SERVER]: error[E_NOT_FOUND]: attachment 'gate': the image suggests no attachment 'gate' (it suggests: csp); to attach a file, write its path (./gate.wasm)"
     ]
   ]
