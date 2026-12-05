@@ -1,0 +1,2 @@
+/old /new 301
+/moved/* /fr/:splat 200

@@ -1,0 +1,128 @@
+{
+  "continue": true,
+  "steps": [
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/wasm/imports.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/wasm/const.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "${CTX}/notwasm.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "./missing.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm,max-module=1000",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm,headers=all",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm@sha256:abc",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm,timeout=0",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "gate",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      ":config",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach-memory",
+      "8",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach-timeout",
+      "soon",
+      "--attach",
+      "./x.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "-d",
+      "--attach",
+      "test/fixtures/attach/probe.wasm",
+      "${CTX}/site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/attach/probe.wasm",
+      "${CTX}/no-such-site"
+    ]
+  ],
+  "expectError": [
+    [
+      0,
+      "error[E_ATTACHMENT]: attachment 'imports': an attachment can't import anything, so it can't reach files, the network or the clock; this module imports env.now (function)"
+    ],
+    [
+      1,
+      "error[E_ATTACHMENT]: attachment 'const': an attachment must export function 'sitefile_attach' (it exports sitefile_transform: it is a build plugin, for PLUGIN and TRANSFORM)"
+    ],
+    [
+      2,
+      "error[E_ATTACHMENT]: attachment 'notwasm': not a valid WebAssembly module"
+    ],
+    [
+      3,
+      "error[E_NOT_FOUND]: attachment 'missing': './missing.wasm' does not exist"
+    ],
+    [
+      6,
+      "error: --attach test/fixtures/attach/probe.wasm: unknown option 'headers=all' (headers=sensitive, cookies=set, phases=request|response|request+response, memory=<MiB>, timeout=<ms>, max-result=<bytes>, max-module=<bytes>)"
+    ],
+    [
+      9,
+      "error: --attach expects a module file (a path, or a name ending in .wasm), got 'gate'"
+    ],
+    [
+      13,
+      "error: --attach is for a server in the foreground (or --watch), not -d"
+    ]
+  ]
+}

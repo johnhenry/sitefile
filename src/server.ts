@@ -27,8 +27,10 @@ import {
   siteBaseHeaders,
   UNAUTHORIZED_PAGE,
   type SiteCoreOptions,
+  type SiteCoreReply,
   type SiteHandlerOptions,
   type SiteProxy,
+  type SiteRequest,
 } from './site-core.js';
 
 // The pure rules live in the site handler's implementation (`site-core.ts`); the names `server.ts` always exported
@@ -833,14 +835,27 @@ export function handlerOptionsOf(options: SiteServerOptions): SiteCoreOptions {
 
 /**
  * The Node adapter for the site handler ({@link createSiteResponder}): an HTTP (or HTTPS) server for an
- * immutable Tree. It owns what needs a socket or Node: the listener, the IP rules, the connection cap,
- * the `Host` allow-list, basic authentication, throttling, `103 Early Hints`, the access log, and the
- * live-reload endpoints (event stream, client script, console and client reports). Everything that
- * decides what a path answers is the handler's.
+ * immutable Tree. {@link createHandlerServer} with the site handler (and, inside it, the attachment chain of
+ * `options.attachments`).
  */
 export function createSiteServer(site: Tree | (() => Tree), options: SiteServerOptions = {}): http.Server {
+  return createHandlerServer(createSiteResponder(site, handlerOptionsOf(options)), options);
+}
+
+/** What a listener hands on: the request as the site handler takes it, answered with a reply and its log note. */
+export type SiteResponder = (request: SiteRequest) => Promise<SiteCoreReply>;
+
+/**
+ * The listener, for any handler: an HTTP (or HTTPS) server that answers with `respond`. It owns what needs a
+ * socket or Node, in this order, before the handler is asked: the IP rules, the connection cap, the `Host`
+ * allow-list, basic authentication and the live-reload endpoints (event stream, client script, console and
+ * client reports); and around it throttling, `103 Early Hints` and the access log. Everything that decides what
+ * a path answers is the handler's. Of `options` it reads only what is its own (`ipRules`, `maxConnectionsPerIp`,
+ * `allowedHosts`, `auth`, `liveReload`, `throttle`, `tls`, the logging options) and the options behind the
+ * headers of its own answers (`serverId`, `cors`, `noindex`, `isolate`).
+ */
+export function createHandlerServer(respond: SiteResponder, options: SiteServerOptions = {}): http.Server {
   const base = siteBaseHeaders(options);
-  const respond = createSiteResponder(site, handlerOptionsOf(options));
   /** Connections over --max-connections-per-ip: they get one 503. */
   const busy = new WeakSet<object>();
   const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
@@ -1034,7 +1049,7 @@ export function createSiteServer(site: Tree | (() => Tree), options: SiteServerO
     } catch {
       return page(400, BAD_REQUEST_PAGE);
     }
-    void respond({ method, target, headers }).then(
+    void respond({ method, target, headers, remoteAddress: req.socket.remoteAddress }).then(
       (reply) => {
         const r = reply.response;
         const out: Record<string, string | string[]> = {};

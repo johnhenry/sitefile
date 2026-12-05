@@ -1,0 +1,282 @@
+{
+  "command": "serve",
+  "log": true,
+  "args": [
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:at=/trap@request@trap;;at=/big@request@big=1048577;;at=/outside@request@outside;;at=/notjson@request@raw=nope;;at=/array@request@raw=[];;at=/error@request@raw={\"error\":\"config: missing key\"};;at=/two@request@raw={\"pass\":true,\"rewrite\":\"/x\"};;at=/unknown@request@raw={\"pass\":true,\"extra\":1};;at=/own@request@raw={\"pass\":true,\"set\":[[\"content-length\",\"0\"]]};;at=/probe-header@request@raw={\"pass\":true,\"remove\":[\"X-Sitefile-Server\"]};;at=/cookie@request@raw={\"pass\":true,\"set\":[[\"set-cookie\",\"a=b\"]]};;at=/crlf@request@raw={\"pass\":true,\"set\":[[\"x-a\",\"b\\r\\nx-injected: 1\"]]};;at=/escape@request@raw={\"rewrite\":\"/../secret.txt\"};;at=/encoded@request@raw={\"rewrite\":\"/%2e%2e/secret.txt\"};;at=/query@request@raw={\"rewrite\":\"/secret.txt?x\"};;at=/status@request@raw={\"respond\":{\"status\":99}};;at=/both@request@raw={\"respond\":{\"status\":200,\"text\":\"a\",\"bytes\":\"YQ==\"}};;at=/nobody@request@raw={\"respond\":{\"status\":304,\"text\":\"body\"}};;at=/late@response@raw={\"rewrite\":\"/x\"};;at=/before@response@raw={\"pass\":true,\"before\":true}",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=1000:at=/loop@loop",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000,memory=4:at=/grow@grow=8;;at=/grow-ok@request@grow=1"
+  ],
+  "expectLog": [
+    "error[E_ATTACHMENT]: attachment 'probe': the module trapped",
+    "error[E_ATTACHMENT]: attachment 'probe': the result is larger than 1048576 bytes",
+    "error[E_ATTACHMENT]: attachment 'probe': sitefile_attach returned a result outside memory",
+    "error[E_ATTACHMENT]: attachment 'probe': the result is not UTF-8 JSON",
+    "error[E_ATTACHMENT]: attachment 'probe': the module reported: config: missing key",
+    "error[E_ATTACHMENT]: attachment 'probe': timed out after 1000 ms",
+    "error[E_ATTACHMENT]: attachment 'probe': used more than 4 MiB of memory"
+  ],
+  "requests": [
+    {
+      "target": "/trap",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/big",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/outside",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/notjson",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/array",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/error",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/two",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/unknown",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/own",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/probe-header",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/cookie",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/crlf",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/escape",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/encoded",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/query",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/status",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/both",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/nobody",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n",
+        "headers": {
+          "etag": null,
+          "x-injected": null
+        }
+      }
+    },
+    {
+      "target": "/late",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/before",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/loop",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/grow",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/trap",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/loop",
+      "expect": {
+        "status": 500,
+        "body": "<!doctype html><meta charset=\"utf-8\"><title>500 Internal Server Error</title><h1>500 Internal Server Error</h1>\n"
+      }
+    },
+    {
+      "target": "/secret.txt",
+      "expect": {
+        "status": 200,
+        "body": "the file\n",
+        "headers": {
+          "x-grew": null
+        }
+      }
+    },
+    {
+      "target": "/grow-ok",
+      "expect": {
+        "status": 404,
+        "headers": {
+          "x-grew": "true"
+        }
+      }
+    }
+  ]
+}

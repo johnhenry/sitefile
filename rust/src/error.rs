@@ -83,6 +83,7 @@ codes!(
     E_DATA,
     E_SCHEMA,
     E_PLUGIN,
+    E_ATTACHMENT,
     E_BROKEN_LINK,
     E_EXPORT,
     E_EXPORT_UNSAFE,

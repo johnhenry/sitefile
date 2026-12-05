@@ -32,6 +32,23 @@ A general-purpose static artifact composer, initially optimized for websites. Do
     reload, in that order, before the handler); other hosts call `createSiteHandler` for a `(Request) => Response`.
     Its public surface is that function, `createSiteResponder` and their types; `site-core.ts` is not an entry point. docs/CLI.md, "The site handler".
 
+    **The seam** (johnhenry/sitefile#374) has three parts, the same in both implementations:
+    - the **listener** takes a handler and nothing else about a site: `createHandlerServer(respond, options)` in
+      `src/server.ts`, `server::listen_handler(handler, options, host, port)` in Rust. It owns the socket and, in
+      this order before the handler is asked, the IP rules, the connection cap, the `Host` allow-list, basic
+      authentication and the live-reload endpoints; around it, throttling, `103 Early Hints` and the access log.
+    - the **handler** is a function from a request (`method`, `target`, lower-case `headers`, and the client's
+      address when the listener knows it) to a response: `SiteResponder` / `server::SiteHandler`. The site
+      handler is one (`createSiteResponder`, `server::site_handler`); `createSiteServer` and `listen_shared` are
+      the listener given the site handler.
+    - the **attachment chain** (`src/attach.ts`, `rust/src/attach.rs`; an option of the site handler,
+      `attachments`) runs inside the site handler at two fixed points: its request phase after the method check
+      and `--base`, before `--proxy` routes, `_redirects`, `_headers` and any lookup; its response phase on the
+      final response. The chain is given the request and gives back a decision; it never sees the tree. What
+      runs a module under limits is behind one interface (`AttachmentRunner`: worker threads in
+      `src/attach-node.ts`, wasmtime in Rust), so the chain itself has no `node:` import. docs/CLI.md,
+      "Attachments".
+
 12. buckets (`src/bucket.ts`, `rust/src/bucket.rs`): named, mutable file trees owned by the store (`$SITEFILE_HOME/buckets/<name>/`, plain files), served by name through the site handler and snapshotted to images. A bucket is a tree that is read through `lstat` and never through a link, written by temp file and rename under the store lock, and its metadata sits beside it, never in it. docs/CLI.md, "Buckets".
 
 ## Resource types

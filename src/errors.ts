@@ -62,6 +62,8 @@ export type ErrorCode =
   /** A document of an `IMPORT … SCHEMA` does not match the schema, or the schema itself is invalid. */
   | 'E_SCHEMA'
   | 'E_PLUGIN'
+  /** A serve-time attachment (`serve --attach`) was refused when the server started, or one of its calls failed. */
+  | 'E_ATTACHMENT'
   /** CHECKLINKS found references to files that do not exist (or, with --external, URLs that do not answer). */
   | 'E_BROKEN_LINK'
   // export

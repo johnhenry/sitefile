@@ -426,9 +426,10 @@ test('allowedHosts: the Host header is checked (403 for others) and then is the 
 
 // ---- 4. the public surface
 
-test('the ./site-handler subpath exports createSiteHandler and createSiteResponder, nothing else', async () => {
+test('the ./site-handler subpath exports createSiteHandler, createSiteResponder and the attachment chain, nothing else', async () => {
   const sub = (await import('../src/site-handler.js')) as Record<string, unknown>;
-  assert.deepEqual(Object.keys(sub).sort(), ['createSiteHandler', 'createSiteResponder']);
+  // The two handlers, and what an `attachments` option is made of (johnhenry/sitefile#374).
+  assert.deepEqual(Object.keys(sub).sort(), ['AttachmentFailure', 'createAttachmentChain', 'createSiteHandler', 'createSiteResponder']);
   const main = (await import('../src/index.js')) as Record<string, unknown>;
   assert.equal(main.createSiteHandler, sub.createSiteHandler);
   assert.equal(main.createSiteResponder, sub.createSiteResponder);

@@ -612,6 +612,69 @@ fn log_writer(json: bool) -> crate::server::LogFn {
     })
 }
 
+const ATTACH_FLAGS: [&str; 3] = ["attach", "attach-memory", "attach-timeout"];
+
+/// `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server,
+/// loaded and checked (a module that is refused stops the server from starting); `None` without
+/// `--attach`. The TypeScript twin is `attachmentsOf` in src/cli/servers.ts.
+fn attachments_of(
+    v: &Parsed,
+    warn: &dyn Fn(&str),
+    log: crate::server::LogFn,
+) -> Result<Option<Arc<crate::attach::AttachmentChain>>> {
+    use crate::attach::{attach_number, is_module_path, load_attachments, parse_attach_spec};
+    let memory = v.str("attach-memory");
+    let timeout = v.str("attach-timeout");
+    let memory_mib = match memory {
+        Some(m) => Some(attach_number("--attach-memory", "a number of MiB", 4096, m)? as usize),
+        None => None,
+    };
+    let timeout_ms = match timeout {
+        Some(t) => Some(attach_number(
+            "--attach-timeout",
+            "a number of milliseconds",
+            600000,
+            t,
+        )?),
+        None => None,
+    };
+    let given = v.strs("attach");
+    if given.is_empty() {
+        if memory.is_some() || timeout.is_some() {
+            return usage(format!(
+                "--attach-{} needs --attach",
+                if memory.is_some() {
+                    "memory"
+                } else {
+                    "timeout"
+                }
+            ));
+        }
+        return Ok(None);
+    }
+    let mut specs = Vec::new();
+    for g in given {
+        specs.push(parse_attach_spec(&g)?);
+    }
+    if let Some(spec) = specs.iter().find(|s| !is_module_path(&s.module)) {
+        return usage(format!(
+            "--attach expects a module file (a path, or a name ending in .wasm), got '{}'",
+            spec.module
+        ));
+    }
+    let (chain, _) = load_attachments(
+        &specs,
+        crate::attach::LoadAttachmentsOptions {
+            memory_mib,
+            timeout_ms,
+            cwd: None,
+            warn: Some(warn),
+            log: Some(log),
+        },
+    )?;
+    Ok(Some(Arc::new(chain)))
+}
+
 fn allowed_hosts_of(v: &Parsed) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
     for raw in v.strs("allowed-host") {
@@ -639,6 +702,9 @@ const SERVE_OPTS: &[OptSpec] = &[
     flag("no-rewrite-base"),
     string("country"),
     flag("strict-site-files"),
+    strings("attach"),
+    string("attach-memory"),
+    string("attach-timeout"),
     flag("keep-os-metadata"),
     string("max-bytes"),
     strings("allowed-host"),
@@ -759,6 +825,9 @@ pub const SERVE: Command = Command {
         "--html-handling <mode>       auto, force-slash, drop-slash or none: canonical page URLs (Cloudflare's modes)",
         "--country <code>  the country _redirects Country= conditions match (there is no geolocation locally)",
         "--strict-site-files  refuse to serve when a _redirects or _headers line would be ignored",
+        "--attach <module.wasm>[@sha256:<digest>][,option=value...][:<config>]  run this attachment on every request (repeatable, in order; docs/CLI.md \"Attachments\")",
+        "--attach-memory <MiB>        linear memory an attachment may use per call (default 64)",
+        "--attach-timeout <ms>        time one call of an attachment may take (default 50)",
         "--max-bytes <n>  a bucket: most bytes it may hold in memory (default 2147483648; a larger bucket is an error)",
         "--keep-os-metadata  serve __MACOSX, ._*, Thumbs.db and desktop.ini of a directory or archive (default: skipped)",
         "--open[=<path>]   open the site (at <path>) in the browser once it is served ($BROWSER, else the system default)",
@@ -1104,7 +1173,20 @@ fn run_serve(v: &Parsed) -> Result<i32> {
         let n = tree.len();
         catch_signals();
         let shared: crate::server::SharedTree = Arc::new(std::sync::RwLock::new(Arc::new(tree)));
+        let proxy = proxy_option(v)?;
+        // `--respond-stdin` prints its answers on standard output: an attachment's failure goes to
+        // standard error there.
+        let attachments = attachments_of(
+            v,
+            &warn,
+            if v.flag("respond-stdin") {
+                Arc::new(|l: &str| err(&format!("{l}\n")))
+            } else {
+                log_writer(log_json)
+            },
+        )?;
         let site_options = SiteServerOptions {
+            attachments,
             log: Some(log_writer(log_json)),
             spa,
             spa_exclude,
@@ -1128,7 +1210,7 @@ fn run_serve(v: &Parsed) -> Result<i32> {
                 Arc::new(|m: &str| err(&format!("warning: {m}\n")))
             }),
             allowed_hosts: Some(allowed_hosts.clone()),
-            proxy: Some(proxy_option(v)?),
+            proxy: Some(proxy),
             cors: v.flag("cors"),
             isolate: isolate.clone(),
             cache: cache.clone(),
@@ -1328,6 +1410,13 @@ fn run_serve(v: &Parsed) -> Result<i32> {
 
     if v.has("open") || v.flag("qr") {
         return usage("--open and --qr are for a server in the foreground, not -d");
+    }
+    for f in ATTACH_FLAGS {
+        if v.has(f) {
+            return usage(format!(
+                "--{f} is for a server in the foreground (or --watch), not -d"
+            ));
+        }
     }
     for f in PROXY_FLAGS {
         if v.has(f) {
@@ -1610,10 +1699,17 @@ fn serve_watch(v: &Parsed) -> Result<i32> {
             Err(e) => failed(&e),
         }
     };
+    // After every other option was checked, as the TypeScript CLI does.
+    let attachments = attachments_of(
+        v,
+        &|m: &str| err(&format!("warning: {m}\n")),
+        log_writer(log_json),
+    )?;
     let keys: std::cell::RefCell<Option<super::serve_keys::Keys>> = std::cell::RefCell::new(None);
     let rebuild = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut on_started = || -> Result<()> {
         let opts = SiteServerOptions {
+            attachments: attachments.clone(),
             log: Some(log_writer(log_json)),
             spa,
             spa_exclude: spa_exclude.clone(),

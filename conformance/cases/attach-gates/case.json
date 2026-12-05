@@ -1,0 +1,56 @@
+{
+  "command": "serve",
+  "handler": false,
+  "args": [
+    "--auth",
+    "alice:s3cret",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@saw=x-saw",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000,headers=sensitive:request@saw=x-saw-sensitive",
+    "--attach",
+    "../../../test/fixtures/attach/probe.wasm,timeout=20000:request@client=x-client"
+  ],
+  "requests": [
+    {
+      "target": "/secret.txt",
+      "expect": {
+        "status": 401,
+        "headers": {
+          "x-saw": null,
+          "x-client": null
+        }
+      }
+    },
+    {
+      "target": "/secret.txt",
+      "headers": {
+        "authorization": "Basic YWxpY2U6czNjcmV0",
+        "host": "evil.example"
+      },
+      "expect": {
+        "status": 403,
+        "headers": {
+          "x-saw": null
+        }
+      }
+    },
+    {
+      "target": "/secret.txt",
+      "headers": {
+        "authorization": "Basic YWxpY2U6czNjcmV0",
+        "cookie": "k=v",
+        "x-api-key": "k1"
+      },
+      "expect": {
+        "status": 200,
+        "body": "the file\n",
+        "headers": {
+          "x-saw": "request GET path=/secret.txt raw=/secret.txt query= headers=host,x-api-key random=true now=true",
+          "x-saw-sensitive": "request GET path=/secret.txt raw=/secret.txt query= headers=authorization,cookie,host,x-api-key random=true now=true",
+          "x-client": "127.0.0.1"
+        }
+      }
+    }
+  ]
+}
