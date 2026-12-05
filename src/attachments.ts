@@ -96,6 +96,68 @@ export function parseAttachSpec(spec: string): AttachSpec {
   return { module, ...(integrity !== undefined ? { integrity } : {}), config, request, response, sensitiveHeaders, setCookies, ...numbers };
 }
 
+/**
+ * One attachment as a server record keeps it (`attach` in `$SITEFILE_HOME/servers/<id>.json`, #374): `module` (an
+ * absolute path, or the name of an attachment the image suggests), then only what differs from the defaults. The
+ * record keeps `config` (it is a private file, mode 0600); `servers --json` leaves it out. Rust twin: `attach_record`.
+ */
+export interface AttachRecord {
+  readonly module: string;
+  readonly integrity?: string;
+  readonly config?: string;
+  readonly phases?: 'request' | 'response';
+  readonly headers?: 'sensitive';
+  readonly cookies?: 'set';
+  readonly memory?: number;
+  readonly timeout?: number;
+  readonly maxResult?: number;
+  readonly maxModule?: number;
+}
+
+/** A spec as its record entry; `withConfig` false leaves `config` out (what `servers --json` shows). */
+export function attachRecord(spec: AttachSpec, withConfig: boolean): AttachRecord {
+  return {
+    module: spec.module,
+    ...(spec.integrity !== undefined ? { integrity: spec.integrity } : {}),
+    ...(withConfig && spec.config !== '' ? { config: spec.config } : {}),
+    ...(spec.request !== spec.response ? { phases: spec.request ? ('request' as const) : ('response' as const) } : {}),
+    ...(spec.sensitiveHeaders ? { headers: 'sensitive' as const } : {}),
+    ...(spec.setCookies ? { cookies: 'set' as const } : {}),
+    ...(spec.memoryMiB !== undefined ? { memory: spec.memoryMiB } : {}),
+    ...(spec.timeoutMs !== undefined ? { timeout: spec.timeoutMs } : {}),
+    ...(spec.maxResultBytes !== undefined ? { maxResult: spec.maxResultBytes } : {}),
+    ...(spec.maxModuleBytes !== undefined ? { maxModule: spec.maxModuleBytes } : {}),
+  };
+}
+
+/** A record entry ({@link attachRecord}) as a spec; undefined for an entry that is not one (a record written by hand). */
+export function attachOfRecord(v: unknown): AttachSpec | undefined {
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const m = v as Record<string, unknown>;
+  const text = (k: string): string | undefined => (typeof m[k] === 'string' ? (m[k] as string) : undefined);
+  const num = (k: string): number | undefined => (typeof m[k] === 'number' && Number.isSafeInteger(m[k]) && (m[k] as number) >= 0 ? (m[k] as number) : undefined);
+  const module = text('module');
+  if (module === undefined) return undefined;
+  const phases = text('phases');
+  const integrity = text('integrity');
+  const numbers = { memoryMiB: num('memory'), timeoutMs: num('timeout'), maxResultBytes: num('maxResult'), maxModuleBytes: num('maxModule') };
+  return {
+    module,
+    ...(integrity !== undefined ? { integrity } : {}),
+    config: text('config') ?? '',
+    request: phases !== 'response',
+    response: phases !== 'request',
+    sensitiveHeaders: text('headers') === 'sensitive',
+    setCookies: text('cookies') === 'set',
+    ...Object.fromEntries(Object.entries(numbers).filter(([, n]) => n !== undefined)),
+  };
+}
+
+/** A spec whose module path is made absolute against `dir` (a name the image suggests is left as it is): what a detached server records. */
+export function attachResolved(spec: AttachSpec, dir: string): AttachSpec {
+  return isModulePath(spec.module) ? { ...spec, module: path.resolve(dir, spec.module) } : spec;
+}
+
 /** Whether a module spec names a file (a path, or a name ending in `.wasm`) rather than an attachment an image suggests. */
 export function isModulePath(module: string): boolean {
   return /[\\/]/.test(module) || /\.wasm$/i.test(module);

@@ -1,0 +1,12 @@
+# servers file attach: (johnhenry/sitefile#374): a bare name is an attachment the image suggests
+servers:
+  web:
+    source: suggests:1
+    attach:
+      - file: csp
+        config: "default-src 'self'"
+        phases: [response]
+  plain:
+    source: suggests:1
+    attach:
+      - csp,phases=response:default-src 'none'

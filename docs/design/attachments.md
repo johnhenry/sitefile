@@ -314,7 +314,8 @@ servers:
 ```
 
 The server record keeps the attachment list (file, digest, phases, but **not** `config` values, which may
-hold keys), so `server restart` and `up` reproduce it and `servers --json` lists what is attached.
+hold keys), so `server restart` and `up` reproduce it and `servers --json` lists what is attached. (As built,
+the record keeps `config` too and `servers --json` leaves it out: see "As built" below.)
 
 ## What an attachment cannot do (on purpose)
 
@@ -401,9 +402,12 @@ Where the sketch left a detail open, or the implementation chose differently, th
 - **Only an image in the local store suggests.** An OCI archive file served directly, a directory and a bucket
   do not, even with a `/_attach/` directory: their labels are either absent or not read by `serve` today.
 - **`--attach <name>@sha256:…`** is accepted and checked in addition to the image's own digest label.
-- **Not yet built**: `-d`, the servers file and the server record (`--attach` with `-d` is a usage error). The
-  record is to keep the attachment list without `config` values, as sketched above, which leaves one question
-  for the owner: a detached worker and `server restart` start from the record alone, so a config that is not
-  in it has to reach them some other way (handed over when the server is created, and asked for again by
-  `server restart`), or be kept after all in the record, which is already a private file (mode 0600) holding
-  password verifiers. The first version does neither.
+- **`-d`, the servers file and the server record** (part 3). The record keeps the attachment list **with** its
+  `config` values, unlike the sketch above: a detached worker and `server restart` start from the record alone,
+  and the record is already a private file (mode 0600) that holds password verifiers. Handing the config over at
+  creation and asking for it again on every restart was the alternative; it would make `up` and `restart`
+  interactive. What leaves the record is without config: `servers --json` lists `module`, `integrity`, `phases`
+  and the limits, never `config`. Module paths are made absolute when the server is created (against the current
+  directory, or the servers file's directory), and the worker loads the modules before it listens, so a refused
+  module is the error of `serve -d` and `up`. A Compose file has no place for attachments, so `up --export
+  compose` refuses a server that has them.

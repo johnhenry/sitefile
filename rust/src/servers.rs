@@ -2005,6 +2005,9 @@ mod tests {
             no_overlay: false,
             navigate_to_changed: false,
             keep_service_workers: false,
+            attach: Vec::new(),
+            attach_memory: None,
+            attach_timeout: None,
             bind: Bind {
                 host: "127.0.0.1".into(),
                 port: 0,

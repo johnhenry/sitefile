@@ -1,0 +1,121 @@
+{
+  "continue": true,
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\b[0-9a-f]{12}\\b",
+      "ID"
+    ],
+    [
+      "127\\.0\\.0\\.1:\\d+",
+      "127.0.0.1:PORT"
+    ],
+    [
+      "\"(port|pid)\": \\d+",
+      "\"$1\": N"
+    ],
+    [
+      "\"started\": \"[^\"]+\"",
+      "\"started\": \"T\""
+    ]
+  ],
+  "steps": [
+    [
+      "build",
+      "examples/attachments",
+      "-t",
+      "suggests:1",
+      "--no-lockfile",
+      "--label",
+      "dev.sitefile.attach.csp.file=/_attach/csp.wasm",
+      "--label",
+      "dev.sitefile.attach.csp.digest=sha256:121c0427ea9b6886be499434430d918190ce15005fa3f96efa23f1af5e1f899a"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml"
+    ],
+    [
+      "ps",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--json"
+    ],
+    [
+      "servers",
+      "--json"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/sitefile.servers.yaml",
+      "--export",
+      "compose"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/changed.yaml",
+      "web"
+    ],
+    [
+      "down",
+      "-f",
+      "${CTX}/sitefile.servers.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/missing.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/bad-key.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/bad-phases.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/bad-spec.yaml"
+    ],
+    [
+      "up",
+      "-f",
+      "${CTX}/bad-list.yaml"
+    ]
+  ],
+  "expectError": [
+    [
+      5,
+      "error: --export compose: server 'web' has attachments, which a Compose file cannot carry"
+    ],
+    [
+      9,
+      "error[E_DATA]: ${TMP}/ctx/bad-key.yaml: server 'a': attach[0]: unknown key 'timeout' (expected file, integrity, config, phases)"
+    ],
+    [
+      10,
+      "error[E_DATA]: ${TMP}/ctx/bad-phases.yaml: server 'a': attach[0]: phases must be a list of request and response"
+    ],
+    [
+      11,
+      "error[E_DATA]: ${TMP}/ctx/bad-spec.yaml: server 'a': attach[0]: --attach ./x.wasm: a digest is sha256: and 64 hex digits, got 'sha256:abc'"
+    ],
+    [
+      12,
+      "error[E_DATA]: ${TMP}/ctx/bad-list.yaml: server 'a': attach must be a list"
+    ]
+  ]
+}

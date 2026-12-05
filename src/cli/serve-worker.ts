@@ -7,7 +7,8 @@ import { SitefileError } from '../errors.js';
 import { build } from '../executor.js';
 import { watchMemo } from '../memo.js';
 import { transformCacheDir } from './cache.js';
-import { exportBasePath, productionUrl } from './servers.js';
+import { attachmentsFrom, exportBasePath, imageSuggestions, productionUrl } from './servers.js';
+import { attachOfRecord } from '../attachments.js';
 import { watchLoop, type BuildOutcome } from './watch.js';
 import { BasicAuth, parseHtpasswd } from '../serve-auth.js';
 import { BUILDING_EVENT, closeServer, createSiteServer, errorEvent, formatUrl, jsonLogLine, listen, LiveReload, type LiveReloadOptions, OK_EVENT, parseCidr, parseThrottle, reloadEventFor, startedLogLine, stoppedLogLine, routingFor } from '../server.js';
@@ -49,8 +50,22 @@ async function main(): Promise<void> {
     const watching = !!state.watch && state.source.kind === 'dir';
     // `-d --reload` (without --watch too): the script and stream, so open pages reload after a restart.
     const live = watching || state.reload !== undefined ? new LiveReload(liveOptionsOf(state)) : undefined;
+    // `serve -d --attach` (#374): loaded and checked before anything listens, from the record; a bare name is
+    // looked up in the served image.
+    const attachSpecs = (state.attach ?? []).flatMap((r) => attachOfRecord(r) ?? []);
+    const attached =
+      attachSpecs.length === 0
+        ? undefined
+        : await attachmentsFrom(attachSpecs, {
+            memoryMiB: state.attachMemory,
+            timeoutMs: state.attachTimeout,
+            warn: (m) => stamp(`warning: ${m}`),
+            note: (m) => stamp(`note: ${m}`),
+            log: stamp,
+            image: await imageSuggestions(reg.store, state.source, tree),
+          });
     const authEntries = [...(state.auth ?? []), ...(state.authFile !== undefined ? parseHtpasswd(await readFile(state.authFile, 'utf8'), state.authFile) : [])];
-    const server = createSiteServer(() => current, { ...(live ? { liveReload: live, warn: (m: string) => stamp(`warning: ${m}`) } : {}), spa: state.spa, allowedHosts: state.allowedHosts ?? [], cors: !!state.cors, ...(state.isolate ? { isolate: state.isolate } : {}), ...(state.cache ? { cache: state.cache } : {}), ...(json ? { logFormat: 'json' as const } : {}), logIp: !!state.logIp, quiet: !!state.quiet, ...(authEntries.length > 0 || state.authFile !== undefined ? { auth: new BasicAuth(authEntries) } : {}), ...(state.maxConnectionsPerIp ? { maxConnectionsPerIp: state.maxConnectionsPerIp } : {}), ...(state.hideBase ? { hideBase: true } : {}), ...(ipRules ? { ipRules } : {}), ...(loopback ? {} : { noindex: true }), clientInfo: true, compress: !!state.compress, ...(state.mime ? { mime: new Map(Object.entries(state.mime)) } : {}), ...(state.throttle !== undefined && parseThrottle(state.throttle) ? { throttle: parseThrottle(state.throttle)! } : {}), ...(state.tlsCert !== undefined && state.tlsKey !== undefined ? { tls: { cert: await readFile(state.tlsCert), key: await readFile(state.tlsKey) } } : {}), serverId: id, lastModified: () => modified, log: stamp, ...(content ? { content } : {}), ...(state.country !== undefined ? { country: state.country } : {}), ...(state.spaExclude ? { spaExclude: state.spaExclude } : {}), ...(state.spaFallback !== undefined ? { spaFallback: state.spaFallback } : {}), ...(building ? { base: () => base, rewriteBase: () => rewriteBase } : { ...(state.base !== undefined ? { base: state.base } : {}), ...(state.rewriteBase !== undefined ? { rewriteBase: state.rewriteBase } : {}) }), ...(routingFor(state) ? { profile: routingFor(state)! } : {}) });
+    const server = createSiteServer(() => current, { ...(attached ? { attachments: attached.chain } : {}), ...(live ? { liveReload: live, warn: (m: string) => stamp(`warning: ${m}`) } : {}), spa: state.spa, allowedHosts: state.allowedHosts ?? [], cors: !!state.cors, ...(state.isolate ? { isolate: state.isolate } : {}), ...(state.cache ? { cache: state.cache } : {}), ...(json ? { logFormat: 'json' as const } : {}), logIp: !!state.logIp, quiet: !!state.quiet, ...(authEntries.length > 0 || state.authFile !== undefined ? { auth: new BasicAuth(authEntries) } : {}), ...(state.maxConnectionsPerIp ? { maxConnectionsPerIp: state.maxConnectionsPerIp } : {}), ...(state.hideBase ? { hideBase: true } : {}), ...(ipRules ? { ipRules } : {}), ...(loopback ? {} : { noindex: true }), clientInfo: true, compress: !!state.compress, ...(state.mime ? { mime: new Map(Object.entries(state.mime)) } : {}), ...(state.throttle !== undefined && parseThrottle(state.throttle) ? { throttle: parseThrottle(state.throttle)! } : {}), ...(state.tlsCert !== undefined && state.tlsKey !== undefined ? { tls: { cert: await readFile(state.tlsCert), key: await readFile(state.tlsKey) } } : {}), serverId: id, lastModified: () => modified, log: stamp, ...(content ? { content } : {}), ...(state.country !== undefined ? { country: state.country } : {}), ...(state.spaExclude ? { spaExclude: state.spaExclude } : {}), ...(state.spaFallback !== undefined ? { spaFallback: state.spaFallback } : {}), ...(building ? { base: () => base, rewriteBase: () => rewriteBase } : { ...(state.base !== undefined ? { base: state.base } : {}), ...(state.rewriteBase !== undefined ? { rewriteBase: state.rewriteBase } : {}) }), ...(routingFor(state) ? { profile: routingFor(state)! } : {}) });
     /**
      * Bind, record the address and report ready. A build context (#354) does this only after its first build
      * has finished, so no request is answered from the empty tree and `serve -d` returns when the site is there.
@@ -115,6 +130,7 @@ async function main(): Promise<void> {
       if (json) stamp(stoppedLogLine(new Date().toISOString(), signal));
       else stamp(`received ${signal}, shutting down`);
       void closeServer(server).then(async () => {
+        attached?.close();
         await reg.update(id, { ready: false }).catch(() => undefined);
         process.exit(0);
       });
@@ -126,6 +142,7 @@ async function main(): Promise<void> {
         if (json) stamp(stoppedLogLine(new Date().toISOString(), 'expired'));
         else stamp('--stop-after reached, shutting down');
         void closeServer(server).then(async () => {
+          attached?.close();
           await reg.update(id, { ready: false }).catch(() => undefined);
           process.exit(0);
         });

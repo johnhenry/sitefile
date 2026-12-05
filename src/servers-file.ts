@@ -5,6 +5,7 @@ import type { InterpolationState } from './compose-env.js';
 import { loadComposeDocument, readFailure } from './compose-include.js';
 import { COMPOSE_FILES, composeNamesOnly, isComposeDefinition, parseComposeDefinition, type ComposeFile } from './compose-file.js';
 import { parseYaml } from './yaml.js';
+import { parseAttachSpec, type AttachSpec } from './attachments.js';
 
 /**
  * The servers file (issue #223), for `sitefile up`, `down` and `ps`: several detached site servers
@@ -16,6 +17,12 @@ import { parseYaml } from './yaml.js';
  *     source: ./docs/dist     # a directory or archive file (relative to this file), or an image
  *     publish: 8081           # [host:]port, as serve -p (default 127.0.0.1, a free port)
  *     spa: true               # as serve --spa (default false)
+ *     attach:                 # as serve --attach, in order (#374)
+ *       - file: ./attach/gate.wasm      # relative to this file; a bare name: one the image suggests
+ *         integrity: sha256:...
+ *         config: "header=x-key;keys=a1"
+ *         phases: [request]
+ *       - ./attach/csp.wasm,phases=response   # or an --attach value
  * ```
  *
  * Each key under `servers` is the server's name (as `serve -d --name`).
@@ -29,6 +36,8 @@ export interface ServerSpec {
   /** `[host:]port` as written (a number is its decimal form); undefined: 127.0.0.1 and a free port. */
   readonly publish: string | undefined;
   readonly spa: boolean;
+  /** `attach:` (#374), module paths as written (relative to the file). */
+  readonly attach: readonly AttachSpec[];
 }
 
 export interface ServersFile {
@@ -40,12 +49,52 @@ export interface ServersFile {
 }
 
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
-const SERVER_KEYS = ['source', 'publish', 'spa'] as const;
+const SERVER_KEYS = ['source', 'publish', 'spa', 'attach'] as const;
+const ATTACH_KEYS = ['file', 'integrity', 'config', 'phases'] as const;
 
 const isMapping = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function fail(label: string, detail: string): never {
   throw new SitefileError('E_DATA', `${label}: ${detail}`);
+}
+
+/** One `attach:` entry: an `--attach` value, or a mapping with a `file` (and `integrity`, `config`, `phases`), which can name any path. */
+function attachEntry(label: string, at: string, v: unknown): AttachSpec {
+  if (typeof v === 'string') {
+    try {
+      return parseAttachSpec(v);
+    } catch (e) {
+      if (e instanceof SitefileError) fail(label, `${at}: ${e.detail}`);
+      throw e;
+    }
+  }
+  if (!isMapping(v)) fail(label, `${at} must be an --attach value or a mapping with a file`);
+  for (const key of Object.keys(v)) {
+    if (!(ATTACH_KEYS as readonly string[]).includes(key)) fail(label, `${at}: unknown key '${key}' (expected ${ATTACH_KEYS.join(', ')})`);
+  }
+  const file = v['file'];
+  if (typeof file !== 'string' || file === '') fail(label, `${at}: file must be a non-empty string`);
+  const integrity = v['integrity'];
+  if (integrity !== undefined && integrity !== null && !(typeof integrity === 'string' && /^sha256:[0-9a-f]{64}$/.test(integrity))) fail(label, `${at}: integrity must be sha256: and 64 hex digits`);
+  const config = v['config'];
+  if (config !== undefined && config !== null && typeof config !== 'string') fail(label, `${at}: config must be a string`);
+  const phases = v['phases'];
+  let request = true;
+  let response = true;
+  if (phases !== undefined && phases !== null) {
+    if (!Array.isArray(phases) || phases.length === 0 || !phases.every((p) => p === 'request' || p === 'response')) fail(label, `${at}: phases must be a list of request and response`);
+    request = phases.includes('request');
+    response = phases.includes('response');
+  }
+  return {
+    module: file,
+    ...(typeof integrity === 'string' ? { integrity } : {}),
+    config: typeof config === 'string' ? config : '',
+    request,
+    response,
+    sensitiveHeaders: false,
+    setCookies: false,
+  };
 }
 
 /**
@@ -99,7 +148,10 @@ export function parseServersDefinition(value: unknown, label: string, dir: strin
     }
     const spa = s['spa'];
     if (spa !== undefined && spa !== null && typeof spa !== 'boolean') fail(label, `${where}: spa must be true or false`);
-    servers.push({ name, source, publish: publish === undefined || publish === null ? undefined : String(publish), spa: spa === true });
+    const rawAttach = s['attach'];
+    if (rawAttach !== undefined && rawAttach !== null && !Array.isArray(rawAttach)) fail(label, `${where}: attach must be a list`);
+    const attach = (Array.isArray(rawAttach) ? (rawAttach as unknown[]) : []).map((entry, i) => attachEntry(label, `${where}: attach[${i}]`, entry));
+    servers.push({ name, source, publish: publish === undefined || publish === null ? undefined : String(publish), spa: spa === true, attach });
   }
   return { label, dir, servers };
 }

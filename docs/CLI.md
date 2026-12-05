@@ -2078,8 +2078,28 @@ given.
 - `--attach-memory <MiB>` and `--attach-timeout <ms>` set the memory and time limits of every attachment that does
   not set its own.
 
-Attachments are for a server in the foreground (also `--watch`); they are not part of an image and never change a
-build's output. With `-d` and in a servers file they are a usage error for now.
+Attachments are not part of an image and never change a build's output.
+
+**Detached servers** (part 3 of johnhenry/sitefile#374). `serve -d` takes `--attach`, `--attach-memory` and
+`--attach-timeout` as the foreground does:
+
+```sh
+sitefile serve -d --name docs --attach ./gate.wasm@sha256:5d0c…:header=x-key;keys=k1,k2 ./dist
+```
+
+- A module path is made absolute against the current directory when the server is created; a bare name stays a
+  name and is looked up in the served image when the worker starts.
+- The worker loads and checks every attachment before it listens, so a module that is refused is the error of
+  `serve -d` (`error[E_SERVER]: error[E_NOT_FOUND]: attachment 'gate': '/srv/gate.wasm' does not exist`), and
+  no server is left. Its warnings (no digest) and the `note:` lines for suggestions go to the server's log.
+- The server record (`$SITEFILE_HOME/servers/<id>.json`, mode 0600, like the password verifiers of `--auth`)
+  keeps each attachment as `{"module", "integrity", "config", "phases", "headers", "cookies", "memory",
+  "timeout", "maxResult", "maxModule"}`, each key only when it is not the default, and `attachMemory` and
+  `attachTimeout`. The config is kept there because `server restart` and `up` start the worker from the record
+  alone. **`servers --json` lists the attachments without `config`**, which may hold keys.
+- `server restart` starts the server with the same attachments, and reads the module files again (a pinned
+  digest is checked again).
+- In a servers file, a server takes `attach:` ([below](#several-servers-up-down-ps)).
 
 **What a module is.** The rules of a WebAssembly build plugin (docs/PLUGINS.md), with other export names so that
 neither can be used as the other:
@@ -2321,10 +2341,25 @@ servers:
     source: theme:1           # an image from the local store
   files:
     source: bucket:docs       # a bucket of the store (see Buckets), followed as it changes
+  api:
+    source: ./api/dist
+    attach:                   # as serve --attach, in order (see Attachments)
+      - file: ./attach/gate.wasm          # relative to this file; a bare name: one the image suggests
+        integrity: sha256:5d0c…
+        config: "header=x-key;keys=k1,k2"
+        phases: [request]
+      - ./attach/csp.wasm,phases=response # or an --attach value
 ```
 
 - `servers` is the only top-level key; each server takes `source` (required), `publish` (a string, or a port
-  number) and `spa`. Unknown keys, bad names and bad values are `E_DATA` naming the file and server. Names
+  number), `spa` and `attach`.
+- `attach` is a list of attachments in the order they run ([Attachments](#attachments)). An entry is an
+  `--attach` value, or a mapping with `file` (required), `integrity` (`sha256:` and 64 hex digits), `config` (a
+  string) and `phases` (a list of `request` and `response`). A mapping can name any path, including one with a
+  `,` or a `:`. Module paths are relative to the servers file's directory. A server is up to date only when its
+  attachments are the same, config included; any change replaces it. `up --export compose` refuses a server
+  with attachments (`--export compose: server 'api' has attachments, which a Compose file cannot carry`): a
+  Compose file has no place for them. A Compose file cannot ask for attachments either. Unknown keys, bad names and bad values are `E_DATA` naming the file and server. Names
   follow `serve --name` (letters, digits, `_`, `.`, `-`), and a name of digits only is refused.
 - A `source` written as a path (starting with `./`, `../`, `/` or `~`, or ending in `/`) is relative to the
   servers file's directory, not the current one. `bucket:<name>[/prefix]` is a [bucket](#buckets). A bare name is an image reference or ID, else an archive file
@@ -2332,8 +2367,8 @@ servers:
 - `up` resolves every entry first, so a typo or a missing directory starts nothing, then starts the servers in
   file order as `serve -d` would, recorded with the servers file's real path (`"project"` in the server record).
   It is idempotent:
-  - a server that is running with the same source (the same image ID, or the same real path), `publish` and
-    `spa` is left alone: `docs (<id>) is up to date at <url>`;
+  - a server that is running with the same source (the same image ID, or the same real path), `publish`,
+    `spa` and `attach` is left alone: `docs (<id>) is up to date at <url>`;
   - an exited one is restarted with the same ID (`Restarted …`);
   - one whose entry changed is stopped and replaced (`Recreated …`);
   - a new one is started (`Started …`).
