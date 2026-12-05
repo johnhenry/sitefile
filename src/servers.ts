@@ -45,9 +45,32 @@ export interface WatchBuild {
   readonly noRewriteBase?: boolean;
 }
 
+/** The runtime of sitefile's own worker: a files-and-rules server (`serve -d`, `up`). */
+export const SITE_RUNTIME = 'site';
+
+/**
+ * A record of `$SITEFILE_HOME/servers` whose `runtime` is not sitefile's own: another kind of worker wrote it and
+ * drives it. sitefile lists it and never stops, restarts or removes it (johnhenry/sitefile#373). Only these
+ * fields of such a record are read.
+ */
+export interface ForeignServer {
+  /** From the record's file name. */
+  readonly id: string;
+  /** The record's `name` when it is a valid server name, else the id. */
+  readonly name: string;
+  /** The record's `runtime` when it is a short lower-case name, else `unknown`. */
+  readonly runtime: string;
+  /** The record's `image` when it is a string without control characters. */
+  readonly site?: string;
+}
+
+const RUNTIME_RE = /^[a-z][a-z0-9._-]{0,31}$/;
+
 export interface ServerState {
   readonly id: string;
   readonly name: string;
+  /** What kind of worker serves it. sitefile's own writes `site`; a record without the field is read as `site`. */
+  readonly runtime: string;
   /** What the user asked to serve: the image reference as typed, or the directory. */
   readonly image: string;
   readonly source:
@@ -169,13 +192,37 @@ export class ServerRegistry {
     return path.join(this.dir, `${id}.log`);
   }
 
-  async read(id: string): Promise<ServerState | undefined> {
+  /** The record as written: a JSON object, or undefined when missing or not one. */
+  private async raw(id: string): Promise<Record<string, unknown> | undefined> {
     try {
-      return JSON.parse(await fs.readFile(this.statePath(id), 'utf8')) as ServerState;
+      const v = JSON.parse(await fs.readFile(this.statePath(id), 'utf8')) as unknown;
+      return typeof v === 'object' && v !== null && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === 'ENOENT' || e instanceof SyntaxError) return undefined;
       throw e;
     }
+  }
+
+  /** A server of sitefile's own runtime (a record without `runtime` is one); undefined for any other record. */
+  async read(id: string): Promise<ServerState | undefined> {
+    const v = await this.raw(id);
+    if (v === undefined || (Object.hasOwn(v, 'runtime') && v.runtime !== SITE_RUNTIME)) return undefined;
+    // `runtime` sits after `name` whether or not the record had it, so both implementations print the same order.
+    return { id: v.id, name: v.name, runtime: SITE_RUNTIME, ...v } as unknown as ServerState;
+  }
+
+  /** The record of another runtime, or undefined (missing, unreadable, or sitefile's own). */
+  async readForeign(id: string): Promise<ForeignServer | undefined> {
+    const v = await this.raw(id);
+    if (v === undefined || !Object.hasOwn(v, 'runtime') || v.runtime === SITE_RUNTIME) return undefined;
+    // eslint-disable-next-line no-control-regex
+    const site = typeof v.image === 'string' && v.image !== '' && !/[\u0000-\u001f\u007f]/.test(v.image) ? v.image : undefined;
+    return {
+      id,
+      name: typeof v.name === 'string' && NAME_RE.test(v.name) ? v.name : id,
+      runtime: typeof v.runtime === 'string' && RUNTIME_RE.test(v.runtime) ? v.runtime : 'unknown',
+      ...(site !== undefined ? { site } : {}),
+    };
   }
 
   async write(state: ServerState): Promise<void> {
@@ -198,6 +245,18 @@ export class ServerRegistry {
     await fs.rm(this.logPath(id), { force: true });
   }
 
+  /** Every record of another runtime, by id. */
+  async foreign(): Promise<ForeignServer[]> {
+    const out: ForeignServer[] = [];
+    for (const f of (await fs.readdir(this.dir)).sort()) {
+      const m = /^([0-9a-f]{12})\.json$/.exec(f);
+      const s = m ? await this.readForeign(m[1] as string) : undefined;
+      if (s) out.push(s);
+    }
+    return out;
+  }
+
+  /** Every server of sitefile's own runtime, oldest first. */
   async all(): Promise<ServerState[]> {
     const out: ServerState[] = [];
     for (const f of await fs.readdir(this.dir)) {
@@ -208,13 +267,20 @@ export class ServerRegistry {
     return out.sort((a, b) => (a.started < b.started ? -1 : a.started > b.started ? 1 : 0));
   }
 
-  /** Find by exact ID, exact name, or unique ID prefix. */
+  /**
+   * Find by exact ID, exact name, or unique ID prefix. A record of another runtime is found the same way and
+   * refused: no command that takes a server acts on one.
+   */
   async find(key: string): Promise<ServerState> {
-    const all = await this.all();
+    const all: Array<ServerState | ForeignServer> = [...(await this.all()), ...(await this.foreign())];
+    const mine = (s: ServerState | ForeignServer): ServerState => {
+      if (!('source' in s)) throw new SitefileError('E_SERVER', unmanaged(s as ForeignServer));
+      return s;
+    };
     const hit = all.find((s) => s.id === key) ?? all.find((s) => s.name === key);
-    if (hit) return hit;
+    if (hit) return mine(hit);
     const pre = key.length >= 3 ? all.filter((s) => s.id.startsWith(key)) : [];
-    if (pre.length === 1) return pre[0] as ServerState;
+    if (pre.length === 1) return mine(pre[0] as ServerState | ForeignServer);
     if (pre.length > 1) throw new SitefileError('E_SERVER', `ambiguous server '${key}' matches ${pre.length} servers`);
     throw new SitefileError('E_NOT_FOUND', `no such server: ${key}`);
   }
@@ -225,6 +291,8 @@ export class ServerRegistry {
     if (name !== undefined) {
       if (!NAME_RE.test(name)) throw new SitefileError('E_USAGE', `invalid server name '${name}' (letters, digits, '_', '.', '-')`);
       if (all.some((s) => s.name === name)) throw new SitefileError('E_SERVER', `a server named '${name}' already exists; remove it with "sitefile server rm ${name}"`);
+      const other = (await this.foreign()).find((s) => s.name === name);
+      if (other) throw new SitefileError('E_SERVER', nameTaken(other));
     }
     const id = randomBytes(6).toString('hex');
     return { id, name: name ?? `site-${id.slice(0, 6)}` };
@@ -235,6 +303,17 @@ export class ServerRegistry {
     return { ...s, status: running ? 'running' : 'exited', url: s.ready ? urlOf(s) + (s.base ?? '/').slice(1) : '' };
   }
 }
+
+/** Why no command acts on a record of another runtime. */
+export function unmanaged(s: ForeignServer): string {
+  return `${s.name} (${s.id}) is run by the runtime '${s.runtime}', which sitefile does not manage; it was left as it is`;
+}
+
+/** Why a name held by a record of another runtime cannot be given to a new server. */
+export function nameTaken(s: ForeignServer): string {
+  return `a server named '${s.name}' already exists, run by the runtime '${s.runtime}', which sitefile does not manage; choose another name`;
+}
+
 function urlOf(s: Pick<ServerState, 'host' | 'port' | 'tlsCert'>): string {
   const shown = s.host === '0.0.0.0' ? '127.0.0.1' : s.host === '::' ? '::1' : s.host;
   return `${s.tlsCert !== undefined ? 'https' : 'http'}://${shown.includes(':') ? `[${shown}]` : shown}:${s.port}/`;

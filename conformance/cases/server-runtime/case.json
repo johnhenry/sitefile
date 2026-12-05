@@ -1,0 +1,235 @@
+{
+  "steps": [
+    {
+      "args": [
+        "servers",
+        "-a"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "servers",
+        "-a",
+        "--json"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "servers"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "stop",
+        "old"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "stop",
+        "api"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "stop",
+        "aaaaaaaaaaaa"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "restart",
+        "api"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "rm",
+        "-f",
+        "api"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "logs",
+        "api"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "stop",
+        "ccc"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "serve",
+        "-d",
+        "--name",
+        "api",
+        "${CTX}/site"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "up",
+        "-f",
+        "${CTX}/sitefile.servers.yaml"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "ps",
+        "-f",
+        "${CTX}/sitefile.servers.yaml",
+        "--json"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "server",
+        "rm",
+        "old",
+        "api"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "up",
+        "-f",
+        "${CTX}/web.servers.yaml"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "ps",
+        "-f",
+        "${CTX}/web.servers.yaml",
+        "--json"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "servers",
+        "--json"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "down",
+        "-f",
+        "${CTX}/web.servers.yaml"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    },
+    {
+      "args": [
+        "servers",
+        "-a",
+        "--json"
+      ],
+      "env": {
+        "SITEFILE_HOME": "${CTX}/home"
+      }
+    }
+  ],
+  "continue": true,
+  "stdout": true,
+  "stderr": true,
+  "scrub": [
+    [
+      "\\b(?!aaaaaaaaaaaa|bbbbbbbbbbbb|cccccccccccc)[0-9a-f]{12}\\b",
+      "ID"
+    ],
+    [
+      "127\\.0\\.0\\.1:\\d+",
+      "127.0.0.1:PORT"
+    ],
+    [
+      "\"(port|pid)\": \\d+",
+      "\"$1\": N"
+    ],
+    [
+      "\"started\": \"[^\"]+\"",
+      "\"started\": \"T\""
+    ]
+  ],
+  "expectError": [
+    [
+      4,
+      "error[E_SERVER]: api (aaaaaaaaaaaa) is run by the runtime 'worker', which sitefile does not manage; it was left as it is"
+    ],
+    [
+      9,
+      "error[E_SERVER]: cccccccccccc (cccccccccccc) is run by the runtime 'unknown', which sitefile does not manage; it was left as it is"
+    ],
+    [
+      10,
+      "error[E_SERVER]: a server named 'api' already exists, run by the runtime 'worker', which sitefile does not manage; choose another name"
+    ],
+    [
+      11,
+      "error[E_SERVER]: ${TMP}/ctx/sitefile.servers.yaml: a server named 'api' already exists, run by the runtime 'worker', which sitefile does not manage; choose another name"
+    ]
+  ]
+}

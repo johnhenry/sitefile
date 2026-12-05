@@ -735,8 +735,15 @@ fn run_up(v: &Parsed) -> Result<i32> {
     }
     let reg = ServerRegistry::open(Some(store))?;
     let all = reg.all()?;
+    let foreign = reg.foreign()?;
     for (w, _) in &wanted {
         let name = w.name.as_deref().unwrap_or_default();
+        if let Some(taken) = foreign.iter().find(|s| s.name == name) {
+            return Err(SitefileError::plain(
+                E_SERVER,
+                format!("{}: {}", file.label, crate::servers::name_taken(taken)),
+            ));
+        }
         if all
             .iter()
             .any(|s| s.name == name && s.project.as_deref() != Some(project.as_str()))
@@ -894,6 +901,7 @@ struct Row {
     url: String,
     status: String,
     id: Option<String>,
+    runtime: Option<String>,
     listed: bool,
 }
 
@@ -930,6 +938,7 @@ fn run_ps(v: &Parsed) -> Result<i32> {
                     "left for a container engine".into()
                 },
                 id: None,
+                runtime: None,
                 listed: true,
             }),
             Some(rec) => {
@@ -940,6 +949,7 @@ fn run_ps(v: &Parsed) -> Result<i32> {
                     url: view.url,
                     status: view.status.into(),
                     id: Some(rec.id.clone()),
+                    runtime: Some(rec.runtime.clone()),
                     listed: true,
                 });
             }
@@ -953,6 +963,7 @@ fn run_ps(v: &Parsed) -> Result<i32> {
             url: view.url,
             status: view.status.into(),
             id: Some(rec.id.clone()),
+            runtime: Some(rec.runtime.clone()),
             listed: false,
         });
     }
@@ -966,6 +977,7 @@ fn run_ps(v: &Parsed) -> Result<i32> {
                     "url": r.url,
                     "status": r.status,
                     "id": r.id,
+                    "runtime": r.runtime,
                     "listed": r.listed,
                 })
             })

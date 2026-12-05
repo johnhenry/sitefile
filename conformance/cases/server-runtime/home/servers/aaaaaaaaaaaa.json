@@ -1,0 +1,9 @@
+{
+  "id": "aaaaaaaaaaaa",
+  "name": "api",
+  "runtime": "worker",
+  "image": "./api",
+  "pid": 0,
+  "ready": true,
+  "entry": "a field only that runtime reads"
+}

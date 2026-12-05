@@ -50,7 +50,8 @@ export async function stopLeftServers(): Promise<string[]> {
     const listed = await spawnCli(home, ['servers', '-a', '--json']);
     let servers: Array<{ id: string; name: string }> = [];
     try {
-      servers = JSON.parse(listed.stdout) as Array<{ id: string; name: string }>;
+      // A record of another runtime (a test wrote it) is not a server of ours to stop.
+      servers = (JSON.parse(listed.stdout) as Array<{ id: string; name: string; status: string }>).filter((s) => s.status !== 'unmanaged');
     } catch {
       /* no list: nothing this can stop */
     }

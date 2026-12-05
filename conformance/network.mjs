@@ -91,7 +91,8 @@ async function stopServers(ctx, cmd, env) {
   if (!records.some((n) => n.endsWith('.json'))) return;
   let ids = [];
   try {
-    ids = JSON.parse((await ctx.run(cmd, ['servers', '-a', '--json'], env)).stdout).map((s) => s.id);
+    // A record of another runtime (a case's fixture) is not a server of ours to stop.
+    ids = JSON.parse((await ctx.run(cmd, ['servers', '-a', '--json'], env)).stdout).filter((s) => s.status !== 'unmanaged').map((s) => s.id);
   } catch {
     /* no list: nothing this can stop (the run's final check reports a worker that is left) */
   }

@@ -12,6 +12,21 @@
   folder service (`./notes`, a stock image beside a bind mount and the `dev.sitefile.site` label) and a database
   left for a container engine. `npm run examples` starts it, fetches both sites, checks the `spa` label and
   stops it again; `npm run conformance` builds its Sitefile with both implementations.
+- **Server records say what kind of worker serves them** (johnhenry/sitefile#373, PR #375): a detached server's
+  record (`$SITEFILE_HOME/servers/<id>.json`) has a `runtime` field, after `name`. sitefile's own worker writes
+  `"site"`, and a record without the field (every record written so far) is read as `site`, so nothing is
+  migrated and an old record lists, stops, restarts and is removed as before. `servers --json` includes it, and
+  `ps --json` has it per row (`null` where there is no record); the tables are unchanged. A record naming any
+  other runtime belongs to another kind of worker: `servers` lists it (with and without `-a`, after sitefile's
+  own, STATUS `unmanaged (runtime <name>)`; `--json`: `id`, `name`, `runtime`, `status: "unmanaged"`, `site`) and
+  nothing acts on it. `server stop`, `restart`, `rm` (also `-f`) and `logs` refuse it by name, ID or ID prefix
+  (`error[E_SERVER]: api (aaaaaaaaaaaa) is run by the runtime 'worker', which sitefile does not manage; it was
+  left as it is`), its record and log are never rewritten or deleted, its process is never signalled, and its
+  name cannot be given to a new server (`serve -d --name`, `up`). Only its `name`, `runtime` and `image` are
+  read, each checked before it is printed. The servers file and the Compose reader do not accept a runtime.
+  Rust: `ServerState::runtime`, `servers::SITE_RUNTIME`, `ForeignServer`, `ServerRegistry::foreign` and
+  `read_foreign` (a struct literal of `ServerState` needs the new field). TypeScript: the same on
+  `ServerRegistry` (`foreign`, `readForeign`), which is not part of the package's public API.
 - **`createSiteHandler` checks `isolate`** (johnhenry/sitefile#366, PR #372): `isolate: true` answered every request with
   `500` and `cross-origin-embedder-policy: true`, and any other string was sent as the policy, which a browser
   ignores, so the page was silently not isolated. `true` now means `'require-corp'` (what `--isolate` alone means),
