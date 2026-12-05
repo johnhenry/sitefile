@@ -102,6 +102,13 @@ fn run_up(v: &Parsed) -> Result<i32> {
         };
         let mut servers = Vec::new();
         for s in &file.servers {
+            // A Compose file has no place for them: refused rather than dropped (#374).
+            if !s.attach.is_empty() {
+                return usage(format!(
+                    "--export compose: server '{}' has attachments, which a Compose file cannot carry",
+                    s.name
+                ));
+            }
             let bind = match s.publish.as_deref() {
                 None => None,
                 publish => Some(parse_publish_for(

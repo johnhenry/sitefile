@@ -612,20 +612,12 @@ fn log_writer(json: bool) -> crate::server::LogFn {
     })
 }
 
-const ATTACH_FLAGS: [&str; 3] = ["attach", "attach-memory", "attach-timeout"];
-
-/// `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server,
-/// loaded and checked (a module that is refused stops the server from starting); `None` without
-/// `--attach`. The TypeScript twin is `attachmentsOf` in src/cli/servers.ts.
-fn attachments_of(
+/// `--attach`, `--attach-memory`, `--attach-timeout`, parsed: the specs as written and the two
+/// defaults. The TypeScript twin is `attachOptions` in src/cli/servers.ts.
+fn attach_options(
     v: &Parsed,
-    warn: &dyn Fn(&str),
-    log: crate::server::LogFn,
-    image: Option<crate::attach::ImageSuggestions>,
-) -> Result<Option<Arc<crate::attach::AttachmentChain>>> {
-    use crate::attach::{
-        attach_number, attach_suggestions, load_attachments, parse_attach_spec, suggestion_note,
-    };
+) -> Result<(Vec<crate::attach::AttachSpec>, Option<usize>, Option<u64>)> {
+    use crate::attach::{attach_number, parse_attach_spec};
     let memory = v.str("attach-memory");
     let timeout = v.str("attach-timeout");
     let memory_mib = match memory {
@@ -656,11 +648,47 @@ fn attachments_of(
     for g in given {
         specs.push(parse_attach_spec(&g)?);
     }
+    Ok((specs, memory_mib, timeout_ms))
+}
+
+/// `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server,
+/// loaded and checked (a module that is refused stops the server from starting); `None` without
+/// `--attach`. The TypeScript twin is `attachmentsOf` in src/cli/servers.ts.
+fn attachments_of(
+    v: &Parsed,
+    warn: &dyn Fn(&str),
+    log: crate::server::LogFn,
+    image: Option<crate::attach::ImageSuggestions>,
+) -> Result<Option<Arc<crate::attach::AttachmentChain>>> {
+    let (specs, memory_mib, timeout_ms) = attach_options(v)?;
+    attachments_from(
+        &specs,
+        memory_mib,
+        timeout_ms,
+        warn,
+        &|m| err(&format!("note: {m}\n")),
+        log,
+        image,
+    )
+}
+
+/// The attachments of `specs`, loaded and checked, and a `note:` for each suggestion of the image
+/// that was not asked for (the foreground server and the detached worker).
+fn attachments_from(
+    specs: &[crate::attach::AttachSpec],
+    memory_mib: Option<usize>,
+    timeout_ms: Option<u64>,
+    warn: &dyn Fn(&str),
+    note: &dyn Fn(&str),
+    log: crate::server::LogFn,
+    image: Option<crate::attach::ImageSuggestions>,
+) -> Result<Option<Arc<crate::attach::AttachmentChain>>> {
+    use crate::attach::{attach_suggestions, load_attachments, suggestion_note};
     let loaded = if specs.is_empty() {
         None
     } else {
         Some(load_attachments(
-            &specs,
+            specs,
             crate::attach::LoadAttachmentsOptions {
                 memory_mib,
                 timeout_ms,
@@ -680,7 +708,7 @@ fn attachments_of(
             .as_ref()
             .is_some_and(|(_, list)| list.iter().any(|a| a.suggested && a.name == s.name));
         if !attached {
-            err(&format!("note: {}\n", suggestion_note(&s)));
+            note(&suggestion_note(&s));
         }
     }
     Ok(loaded.map(|(chain, _)| Arc::new(chain)))
@@ -1436,13 +1464,14 @@ fn run_serve(v: &Parsed) -> Result<i32> {
     if v.has("open") || v.flag("qr") {
         return usage("--open and --qr are for a server in the foreground, not -d");
     }
-    for f in ATTACH_FLAGS {
-        if v.has(f) {
-            return usage(format!(
-                "--{f} is for a server in the foreground (or --watch), not -d"
-            ));
-        }
-    }
+    // The worker loads and checks them when it starts (#374): a refused module is the error of
+    // `serve -d`, and its warnings and notes go to the server's log.
+    let (attach_specs, attach_memory, attach_timeout) = attach_options(v)?;
+    let here = std::env::current_dir().unwrap_or_default();
+    let attach: Vec<crate::attach::AttachSpec> = attach_specs
+        .iter()
+        .map(|a| crate::attach::attach_resolved(a, &here))
+        .collect();
     for f in PROXY_FLAGS {
         if v.has(f) {
             return usage(format!(
@@ -1500,6 +1529,9 @@ fn run_serve(v: &Parsed) -> Result<i32> {
             build: watch_build,
             page: watch_page,
             project: None,
+            attach,
+            attach_memory,
+            attach_timeout,
         },
         None,
         &warn,
@@ -2321,9 +2353,37 @@ pub fn serve_worker(id: &str) -> i32 {
         }
         let n = current.read().map(|t| t.len()).unwrap_or(n);
         let log: crate::server::LogFn = Arc::new(stamp);
+        // `serve -d --attach` (#374): loaded and checked before anything listens, from the record;
+        // a bare name is looked up in the served image.
+        let attachments = if state.attach.is_empty() {
+            None
+        } else {
+            let labels = match &state.source {
+                crate::servers::ServerSource::Image { image_id } => {
+                    Some(reg.store.details(image_id)?.config.labels)
+                }
+                _ => None,
+            };
+            let tree = current.read().map(|t| t.clone()).unwrap_or_default();
+            attachments_from(
+                &state.attach,
+                state.attach_memory,
+                state.attach_timeout,
+                &warn,
+                &|m| stamp(&format!("note: {m}")),
+                log.clone(),
+                labels
+                    .as_ref()
+                    .map(|labels| crate::attach::ImageSuggestions {
+                        labels,
+                        tree: &tree,
+                    }),
+            )?
+        };
         let server = listen_shared(
             current.clone(),
             SiteServerOptions {
+                attachments,
                 spa: state.spa,
                 spa_exclude: state.spa_exclude.clone(),
                 spa_fallback: state.spa_fallback.clone(),
@@ -2631,6 +2691,19 @@ fn run_ps(v: &Parsed) -> Result<i32> {
                 }
                 if !s.state.auth.is_empty() || s.state.auth_file.is_some() {
                     m.insert("auth".into(), Value::Bool(true));
+                }
+                // An attachment's config may hold keys: listed without it (#374).
+                if !s.state.attach.is_empty() {
+                    m.insert(
+                        "attach".into(),
+                        Value::Array(
+                            s.state
+                                .attach
+                                .iter()
+                                .map(|a| crate::attach::attach_record(a, false))
+                                .collect(),
+                        ),
+                    );
                 }
                 m.insert("site".into(), Value::String(s.state.image.clone()));
                 Value::Object(m)

@@ -1,0 +1,6 @@
+servers:
+  a:
+    source: ./site
+    attach:
+      - file: ./x.wasm
+        phases: request

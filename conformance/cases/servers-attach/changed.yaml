@@ -1,0 +1,7 @@
+servers:
+  web:
+    source: suggests:1
+    attach:
+      - file: csp
+        config: "default-src 'none'"
+        phases: [response]

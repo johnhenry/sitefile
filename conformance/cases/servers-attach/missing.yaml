@@ -1,0 +1,5 @@
+servers:
+  gone:
+    source: ./site
+    attach:
+      - file: ./attach/missing.wasm

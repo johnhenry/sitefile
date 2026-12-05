@@ -1056,6 +1056,11 @@ pub fn attach_number(flag: &str, what: &str, max: u64, value: &str) -> Result<u6
     Ok(n)
 }
 
+/// Whether `s` is `sha256:` and 64 lower-case hex digits (an `--attach` or `integrity:` digest).
+pub fn is_attach_digest(s: &str) -> bool {
+    is_digest(s)
+}
+
 fn is_digest(s: &str) -> bool {
     s.strip_prefix("sha256:").is_some_and(|h| {
         h.len() == 64
@@ -1150,6 +1155,105 @@ pub fn parse_attach_spec(spec: &str) -> Result<AttachSpec> {
         }
     }
     Ok(out)
+}
+
+/// One attachment as a server record keeps it (`attach` in `$SITEFILE_HOME/servers/<id>.json`,
+/// #374): `module` (an absolute path, or the name of an attachment the image suggests), then only
+/// what differs from the defaults: `integrity`, `config`, `phases` (`request` or `response`),
+/// `headers` (`sensitive`), `cookies` (`set`), `memory`, `timeout`, `maxResult`, `maxModule`.
+/// `with_config` false leaves `config` out: what `servers --json` shows, since a config may hold
+/// keys (the record itself is a private file).
+pub fn attach_record(spec: &AttachSpec, with_config: bool) -> Value {
+    let mut m = serde_json::Map::new();
+    m.insert("module".into(), Value::String(spec.module.clone()));
+    if let Some(i) = &spec.integrity {
+        m.insert("integrity".into(), Value::String(i.clone()));
+    }
+    if with_config && !spec.config.is_empty() {
+        m.insert("config".into(), Value::String(spec.config.clone()));
+    }
+    if spec.request != spec.response {
+        m.insert(
+            "phases".into(),
+            Value::String(if spec.request { "request" } else { "response" }.into()),
+        );
+    }
+    if spec.sensitive_headers {
+        m.insert("headers".into(), Value::String("sensitive".into()));
+    }
+    if spec.set_cookies {
+        m.insert("cookies".into(), Value::String("set".into()));
+    }
+    let mut num = |k: &str, n: Option<u64>| {
+        if let Some(n) = n {
+            m.insert(k.into(), Value::from(n));
+        }
+    };
+    num("memory", spec.memory_mib.map(|n| n as u64));
+    num("timeout", spec.timeout_ms);
+    num("maxResult", spec.max_result_bytes.map(|n| n as u64));
+    num("maxModule", spec.max_module_bytes.map(|n| n as u64));
+    Value::Object(m)
+}
+
+/// An attachment of a server record ([`attach_record`]) as a spec; `None` for an entry that is not
+/// one (a record written by hand).
+pub fn attach_of_record(v: &Value) -> Option<AttachSpec> {
+    let m = v.as_object()?;
+    let text = |k: &str| m.get(k).and_then(Value::as_str);
+    let num = |k: &str| m.get(k).and_then(Value::as_u64);
+    let phases = text("phases");
+    Some(AttachSpec {
+        module: text("module")?.to_string(),
+        integrity: text("integrity").map(str::to_string),
+        config: text("config").unwrap_or("").to_string(),
+        request: phases != Some("response"),
+        response: phases != Some("request"),
+        sensitive_headers: text("headers") == Some("sensitive"),
+        set_cookies: text("cookies") == Some("set"),
+        memory_mib: num("memory").map(|n| n as usize),
+        timeout_ms: num("timeout"),
+        max_result_bytes: num("maxResult").map(|n| n as usize),
+        max_module_bytes: num("maxModule").map(|n| n as usize),
+    })
+}
+
+/// `#[serde(with = "crate::attach::attach_records")]`: a list of specs as the record's
+/// [`attach_record`] objects.
+pub mod attach_records {
+    use super::{attach_of_record, attach_record, AttachSpec};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde_json::Value;
+
+    pub fn serialize<S: Serializer>(specs: &[AttachSpec], s: S) -> Result<S::Ok, S::Error> {
+        specs
+            .iter()
+            .map(|a| attach_record(a, true))
+            .collect::<Vec<Value>>()
+            .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<AttachSpec>, D::Error> {
+        let list = Vec::<Value>::deserialize(d)?;
+        list.iter()
+            .map(|v| {
+                attach_of_record(v)
+                    .ok_or_else(|| serde::de::Error::custom("an attach entry needs a module"))
+            })
+            .collect()
+    }
+}
+
+/// A spec whose module path is made absolute against `dir` (a name the image suggests is left as
+/// it is): what a detached server records, since its worker runs elsewhere.
+pub fn attach_resolved(spec: &AttachSpec, dir: &std::path::Path) -> AttachSpec {
+    let mut out = spec.clone();
+    if is_module_path(&spec.module) {
+        out.module = crate::export::exporter::resolve_path(&dir.join(&spec.module))
+            .display()
+            .to_string();
+    }
+    out
 }
 
 /// Whether a module spec names a file (a path, or a name ending in `.wasm`) rather than an
@@ -2277,5 +2381,38 @@ mod tests {
         assert!(text.contains("\r\nx-client: 127.0.0.1\r\n"), "{text}");
         assert!(text.ends_with("the file\n"));
         server.close();
+    }
+
+    #[test]
+    fn a_record_entry_keeps_what_differs_and_reads_back() {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let spec = parse_attach_spec(&format!(
+            "./g.wasm@{digest},phases=request,headers=sensitive,cookies=set,memory=8,timeout=9,max-result=10,max-module=11:k=v"
+        ))
+        .unwrap();
+        let resolved = attach_resolved(&spec, Path::new("/srv"));
+        let rec = attach_record(&resolved, true);
+        // Absolute as the platform makes it (`D:\srv\g.wasm` on Windows).
+        let module = crate::export::exporter::resolve_path(&Path::new("/srv").join("./g.wasm"))
+            .display()
+            .to_string();
+        assert_eq!(resolved.module, module);
+        let mut shown = rec.clone();
+        shown["module"] = Value::String("/srv/g.wasm".into());
+        assert_eq!(
+            serde_json::to_string(&shown).unwrap(),
+            format!(
+                r#"{{"module":"/srv/g.wasm","integrity":"{digest}","config":"k=v","phases":"request","headers":"sensitive","cookies":"set","memory":8,"timeout":9,"maxResult":10,"maxModule":11}}"#
+            )
+        );
+        assert!(attach_record(&spec, false).get("config").is_none());
+        assert_eq!(attach_of_record(&rec), Some(resolved));
+        let name = parse_attach_spec("gate").unwrap();
+        assert_eq!(
+            serde_json::to_string(&attach_record(&name, true)).unwrap(),
+            r#"{"module":"gate"}"#
+        );
+        assert_eq!(attach_resolved(&name, Path::new("/srv")).module, "gate");
+        assert_eq!(attach_of_record(&serde_json::json!({"config": "x"})), None);
     }
 }

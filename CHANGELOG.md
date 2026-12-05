@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Attachments of detached servers** (johnhenry/sitefile#374, part 3, PR #384): `serve -d` takes `--attach`,
+  `--attach-memory` and `--attach-timeout` (until now a usage error). Module paths are made absolute when the server
+  is created; the worker loads and checks every attachment before it listens, so a refused module is the error of
+  `serve -d`, and its warnings and notes go to the server's log. The server record (mode 0600) keeps the
+  attachments with their config, so `server restart` and `up` start them again; **`servers --json` lists them
+  without `config`**. A servers file's server takes `attach:`, a list of `--attach` values or of mappings with
+  `file`, `integrity`, `config` and `phases` (paths relative to the file); `up` replaces a server whose
+  attachments changed, and `up --export compose` refuses a server that has any. Rust: `DetachedServe` and
+  `ServerState` gain `attach`, `attach_memory` and `attach_timeout`, with `attach::attach_record`,
+  `attach_of_record` and `attach_resolved`, and `servers_file::ServerSpec::attach`. TypeScript: `attachRecord`,
+  `attachOfRecord`, `attachResolved` and `AttachRecord`; `ServerState.attach`, `attachMemory` and `attachTimeout`.
 - **Registry transfers for embedders: cancel, byte progress, credentials for `BASE`** (johnhenry/sitefile#379,
   PR #383). Rust: `cancel` and `on_progress` on `registry::PullOptions`, `PushOptions` and `PullImageOptions`,
   and `push_image_with` with `PushImageOptions`. A cancelled pull or push fails with `E_CANCELLED`; a pull

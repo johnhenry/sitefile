@@ -30,8 +30,13 @@ use std::time::Duration;
 /// What a site of the file is: a server of a servers file, or a site service of a Compose file.
 #[derive(Debug, Clone)]
 pub enum SiteKind {
-    /// A server of a servers file: its `source` as written and `spa`.
-    Server { source: String, spa: bool },
+    /// A server of a servers file: its `source` as written, `spa` and `attach` (module paths as
+    /// written, relative to the file).
+    Server {
+        source: String,
+        spa: bool,
+        attach: Vec<crate::attach::AttachSpec>,
+    },
     /// A site service of a Compose file, read strictly.
     Service(Box<ComposeSite>),
 }
@@ -123,6 +128,7 @@ pub fn project_plan(store: &Store, f: &ProjectFile) -> Result<ProjectPlan> {
                             kind: SiteKind::Server {
                                 source: s.source.clone(),
                                 spa: s.spa,
+                                attach: s.attach.clone(),
                             },
                         }),
                     })
@@ -238,6 +244,9 @@ pub fn plain_serve(label: String, source: ServerSource, spa: bool) -> DetachedSe
         build: None,
         page: Default::default(),
         project: None,
+        attach: Vec::new(),
+        attach_memory: None,
+        attach_timeout: None,
     }
 }
 
@@ -361,16 +370,25 @@ pub fn compose_serve(store: &Store, site: &ComposeSite) -> Result<DetachedServe>
 /// are set (a servers-file source is resolved against `plan.dir`).
 pub fn resolve_site(store: &Store, plan: &ProjectPlan, site: &PlanSite) -> Result<DetachedServe> {
     match &site.kind {
-        SiteKind::Server { source, spa } => {
+        SiteKind::Server {
+            source,
+            spa,
+            attach,
+        } => {
             let (label, source) = servers_file_source(store, &plan.dir, source)?;
-            Ok(plain_serve(label, source, *spa))
+            let mut d = plain_serve(label, source, *spa);
+            d.attach = attach
+                .iter()
+                .map(|a| crate::attach::attach_resolved(a, &plan.dir))
+                .collect();
+            Ok(d)
         }
         SiteKind::Service(s) => compose_serve(store, s),
     }
 }
 
 /// Whether a server already is what the file describes: same source, address, `spa`, `isolate`,
-/// `reload`, watch and build. `up` leaves such a server running (or restarts it when it exited) and
+/// `reload`, watch, build and attachments. `up` leaves such a server running (or restarts it when it exited) and
 /// replaces any other.
 pub fn same_config(cur: &ServerState, w: &DetachedServe) -> bool {
     let build = |b: &Option<WatchBuild>| {
@@ -385,6 +403,9 @@ pub fn same_config(cur: &ServerState, w: &DetachedServe) -> bool {
         && cur.reload.as_deref() == w.reload.map(|morph| if morph { "morph" } else { "full" })
         && cur.watch == w.watch
         && build(&cur.build) == build(&w.build)
+        && cur.attach == w.attach
+        && cur.attach_memory == w.attach_memory
+        && cur.attach_timeout == w.attach_timeout
 }
 
 /// The names given, checked: one that is not in `known` is `E_NOT_FOUND` listing the known ones

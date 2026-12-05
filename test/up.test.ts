@@ -62,8 +62,8 @@ const psJson = async (h: string, cwd: string): Promise<Row[]> => JSON.parse((awa
 test('the servers file: shape, names, publish and spa', () => {
   const f = parseServersDefinition({ servers: { b: { source: './b', publish: 8081, spa: true }, a: { source: 'img:1', publish: '0.0.0.0:80' } } }, 'f.yaml', '/d');
   assert.deepEqual(f.servers, [
-    { name: 'b', source: './b', publish: '8081', spa: true },
-    { name: 'a', source: 'img:1', publish: '0.0.0.0:80', spa: false },
+    { name: 'b', source: './b', publish: '8081', spa: true, attach: [] },
+    { name: 'a', source: 'img:1', publish: '0.0.0.0:80', spa: false, attach: [] },
   ]);
   for (const [v, msg] of [
     [[], 'f.yaml: a servers file must be a mapping with a servers key'],
@@ -72,7 +72,7 @@ test('the servers file: shape, names, publish and spa', () => {
     [{ servers: { '-a': { source: 'x' } } }, "f.yaml: '-a' is not a valid server name (letters, digits, '_', '.', '-'; at most 63)"],
     [{ servers: { '12': { source: 'x' } } }, "f.yaml: '12' is not a valid server name here: use at least one letter"],
     [{ servers: { a: 'x' } }, "f.yaml: server 'a' must be a mapping with a source"],
-    [{ servers: { a: { source: 'x', port: 1 } } }, "f.yaml: server 'a': unknown key 'port' (expected source, publish, spa)"],
+    [{ servers: { a: { source: 'x', port: 1 } } }, "f.yaml: server 'a': unknown key 'port' (expected source, publish, spa, attach)"],
     [{ servers: { a: {} } }, "f.yaml: server 'a': source must be a non-empty string"],
     [{ servers: { a: { source: 'x', publish: 1.5 } } }, "f.yaml: server 'a': publish must be [host:]port (a string or a port number)"],
     [{ servers: { a: { source: 'x', spa: 'yes' } } }, "f.yaml: server 'a': spa must be true or false"],

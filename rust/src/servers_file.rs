@@ -8,6 +8,12 @@
 //!     source: ./docs/dist     # a directory or archive file (relative to this file), or an image
 //!     publish: 8081           # [host:]port, as serve -p (default 127.0.0.1, a free port)
 //!     spa: true               # as serve --spa (default false)
+//!     attach:                 # as serve --attach, in order (#374)
+//!       - file: ./attach/gate.wasm      # relative to this file; a bare name: one the image suggests
+//!         integrity: sha256:...
+//!         config: "header=x-key;keys=a1"
+//!         phases: [request]
+//!       - ./attach/csp.wasm,phases=response   # or an --attach value
 //! ```
 
 use crate::compose_env::InterpolationState;
@@ -36,6 +42,8 @@ pub struct ServerSpec {
     /// `[host:]port` as written (a number in its decimal form); None: 127.0.0.1 and a free port.
     pub publish: Option<String>,
     pub spa: bool,
+    /// `attach:` (#374), module paths as written (relative to the file).
+    pub attach: Vec<crate::attach::AttachSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +55,85 @@ pub struct ServersFile {
     pub servers: Vec<ServerSpec>,
 }
 
-const SERVER_KEYS: [&str; 3] = ["source", "publish", "spa"];
+const SERVER_KEYS: [&str; 4] = ["source", "publish", "spa", "attach"];
+const ATTACH_KEYS: [&str; 4] = ["file", "integrity", "config", "phases"];
+
+/// One `attach:` entry: an `--attach` value, or a mapping with a `file` (and `integrity`, `config`,
+/// `phases`), which can name any path.
+fn attach_entry(label: &str, at: &str, v: &Value) -> Result<crate::attach::AttachSpec> {
+    let m = match v {
+        Value::String(spec) => {
+            return crate::attach::parse_attach_spec(spec)
+                .or_else(|e| fail(label, format!("{at}: {}", e.detail)))
+        }
+        Value::Object(m) => m,
+        _ => {
+            return fail(
+                label,
+                format!("{at} must be an --attach value or a mapping with a file"),
+            )
+        }
+    };
+    if let Some(k) = m.keys().find(|k| !ATTACH_KEYS.contains(&k.as_str())) {
+        return fail(
+            label,
+            format!(
+                "{at}: unknown key '{k}' (expected {})",
+                ATTACH_KEYS.join(", ")
+            ),
+        );
+    }
+    let module = match m.get("file") {
+        Some(Value::String(x)) if !x.is_empty() => x.clone(),
+        _ => return fail(label, format!("{at}: file must be a non-empty string")),
+    };
+    let integrity = match m.get("integrity") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(d)) if crate::attach::is_attach_digest(d) => Some(d.clone()),
+        _ => {
+            return fail(
+                label,
+                format!("{at}: integrity must be sha256: and 64 hex digits"),
+            )
+        }
+    };
+    let config = match m.get("config") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(c)) => c.clone(),
+        _ => return fail(label, format!("{at}: config must be a string")),
+    };
+    let (request, response) = match m.get("phases") {
+        None | Some(Value::Null) => (true, true),
+        Some(Value::Array(list))
+            if !list.is_empty()
+                && list
+                    .iter()
+                    .all(|p| matches!(p.as_str(), Some("request" | "response"))) =>
+        {
+            let has = |n: &str| list.iter().any(|p| p.as_str() == Some(n));
+            (has("request"), has("response"))
+        }
+        _ => {
+            return fail(
+                label,
+                format!("{at}: phases must be a list of request and response"),
+            )
+        }
+    };
+    Ok(crate::attach::AttachSpec {
+        module,
+        integrity,
+        config,
+        request,
+        response,
+        sensitive_headers: false,
+        set_cookies: false,
+        memory_mib: None,
+        timeout_ms: None,
+        max_result_bytes: None,
+        max_module_bytes: None,
+    })
+}
 
 fn fail<T>(label: &str, detail: impl AsRef<str>) -> Result<T> {
     Err(SitefileError::plain(
@@ -177,11 +263,23 @@ pub fn parse_servers_definition(value: &Value, label: &str, dir: &Path) -> Resul
             Some(Value::Bool(b)) => *b,
             _ => return fail(label, format!("{at}: spa must be true or false")),
         };
+        let attach = match m.get("attach") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(list)) => {
+                let mut out = Vec::new();
+                for (i, entry) in list.iter().enumerate() {
+                    out.push(attach_entry(label, &format!("{at}: attach[{i}]"), entry)?);
+                }
+                out
+            }
+            _ => return fail(label, format!("{at}: attach must be a list")),
+        };
         servers.push(ServerSpec {
             name: name.clone(),
             source,
             publish,
             spa,
+            attach,
         });
     }
     Ok(ServersFile {
@@ -302,13 +400,15 @@ mod tests {
                     name: "b".into(),
                     source: "./b".into(),
                     publish: Some("8081".into()),
-                    spa: true
+                    spa: true,
+                    attach: Vec::new(),
                 },
                 ServerSpec {
                     name: "a".into(),
                     source: "img:1".into(),
                     publish: Some("0.0.0.0:80".into()),
-                    spa: false
+                    spa: false,
+                    attach: Vec::new(),
                 },
             ]
         );
@@ -323,12 +423,57 @@ mod tests {
             (r#"{"servers":{"-a":{"source":"x"}}}"#, "f.yaml: '-a' is not a valid server name (letters, digits, '_', '.', '-'; at most 63)"),
             (r#"{"servers":{"12":{"source":"x"}}}"#, "f.yaml: '12' is not a valid server name here: use at least one letter"),
             (r#"{"servers":{"a":"x"}}"#, "f.yaml: server 'a' must be a mapping with a source"),
-            (r#"{"servers":{"a":{"source":"x","port":1}}}"#, "f.yaml: server 'a': unknown key 'port' (expected source, publish, spa)"),
+            (r#"{"servers":{"a":{"source":"x","port":1}}}"#, "f.yaml: server 'a': unknown key 'port' (expected source, publish, spa, attach)"),
             (r#"{"servers":{"a":{}}}"#, "f.yaml: server 'a': source must be a non-empty string"),
             (r#"{"servers":{"a":{"source":"x","publish":1.5}}}"#, "f.yaml: server 'a': publish must be [host:]port (a string or a port number)"),
             (r#"{"servers":{"a":{"source":"x","spa":"yes"}}}"#, "f.yaml: server 'a': spa must be true or false"),
         ] {
             let e = parse(json).unwrap_err();
+            assert_eq!((e.code, e.detail.as_str()), (E_DATA, msg), "{json}");
+        }
+    }
+
+    #[test]
+    fn attach_entries_and_their_errors() {
+        let digest = format!("sha256:{}", "b".repeat(64));
+        let json = format!(
+            r#"{{"servers":{{"a":{{"source":"./a","attach":["./x.wasm,phases=response:c",{{"file":"./y.wasm","integrity":"{digest}","config":"k=v","phases":["request"]}}]}}}}}}"#
+        );
+        let f = parse(&json).unwrap();
+        let a = &f.servers[0].attach;
+        assert_eq!(a.len(), 2);
+        assert_eq!(
+            (
+                a[0].module.as_str(),
+                a[0].config.as_str(),
+                a[0].request,
+                a[0].response
+            ),
+            ("./x.wasm", "c", false, true)
+        );
+        assert_eq!(
+            (
+                a[1].module.as_str(),
+                a[1].integrity.as_deref(),
+                a[1].config.as_str(),
+                a[1].request,
+                a[1].response
+            ),
+            ("./y.wasm", Some(digest.as_str()), "k=v", true, false)
+        );
+        for (attach, msg) in [
+            (r#""x""#, "f.yaml: server 'a': attach must be a list"),
+            ("[1]", "f.yaml: server 'a': attach[0] must be an --attach value or a mapping with a file"),
+            (r#"["x.wasm,bad=1"]"#, "f.yaml: server 'a': attach[0]: --attach x.wasm: unknown option 'bad=1' (headers=sensitive, cookies=set, phases=request|response|request+response, memory=<MiB>, timeout=<ms>, max-result=<bytes>, max-module=<bytes>)"),
+            (r#"[{"file":"x.wasm","memory":1}]"#, "f.yaml: server 'a': attach[0]: unknown key 'memory' (expected file, integrity, config, phases)"),
+            (r#"[{"file":""}]"#, "f.yaml: server 'a': attach[0]: file must be a non-empty string"),
+            (r#"[{"file":"x.wasm","integrity":"abc"}]"#, "f.yaml: server 'a': attach[0]: integrity must be sha256: and 64 hex digits"),
+            (r#"[{"file":"x.wasm","config":1}]"#, "f.yaml: server 'a': attach[0]: config must be a string"),
+            (r#"[{"file":"x.wasm","phases":[]}]"#, "f.yaml: server 'a': attach[0]: phases must be a list of request and response"),
+            (r#"[{"file":"x.wasm","phases":"request"}]"#, "f.yaml: server 'a': attach[0]: phases must be a list of request and response"),
+        ] {
+            let json = format!(r#"{{"servers":{{"a":{{"source":"x","attach":{attach}}}}}}}"#);
+            let e = parse(&json).unwrap_err();
             assert_eq!((e.code, e.detail.as_str()), (E_DATA, msg), "{json}");
         }
     }

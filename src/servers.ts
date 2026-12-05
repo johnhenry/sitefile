@@ -17,6 +17,7 @@ import { Tree } from './tree.js';
 import { bucketLabel, Buckets, scanDirectory, type BucketReadCache } from './bucket.js';
 import type { CachePreview } from './server.js';
 import type { AuthEntry } from './serve-auth.js';
+import type { AttachRecord } from './attachments.js';
 
 /**
  * Detached site servers ("containers"). One state file per server:
@@ -151,6 +152,14 @@ export interface ServerState {
   readonly noOverlay?: boolean;
   readonly navigateToChanged?: boolean;
   readonly keepServiceWorkers?: boolean;
+  /**
+   * `--attach` (#374): the attachments, in order, with module paths made absolute. Kept with their `config` (this
+   * file is private, mode 0600); `servers --json` leaves the config out (absent: none).
+   */
+  readonly attach?: readonly AttachRecord[];
+  /** `--attach-memory` (MiB) and `--attach-timeout` (ms): the defaults of its attachments (absent: the built-in ones). */
+  readonly attachMemory?: number;
+  readonly attachTimeout?: number;
   /** The requested bind address (port 0 = pick a free port). */
   readonly bind: { readonly host: string; readonly port: number };
   readonly host: string;

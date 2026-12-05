@@ -5,6 +5,7 @@ import { formatUrl } from '../server.js';
 import { collectBuildArgs } from '../build-args.js';
 import { COMPOSE_FOLDER_IMAGE, composeBuildContext, composeBuildNamesFile, composeClosure, composeDescribe, composeFolderOnly, composeFromServers, composeHasVolumes, composeOrder, composeSite, profileSelected, type ComposeFile, type ComposeService, type ComposeSite } from '../compose-file.js';
 import { siteLayerIndices } from '../oci.js';
+import { attachRecord, attachResolved } from '../attachments.js';
 import { findRecipeName, isFileSync, resolveRecipe } from '../recipe.js';
 import { isRunning, nameTaken, ServerRegistry, type ServerState, type WatchBuild } from '../servers.js';
 import { findServersFile, loadProjectFile, type ProjectFile } from '../servers-file.js';
@@ -161,7 +162,7 @@ async function composeServe(store: Store, site: ComposeSite): Promise<Serve> {
 async function planOf(store: Store, f: ProjectFile): Promise<Plan> {
   if (f.kind === 'servers') {
     const file = f.file;
-    const sites = file.servers.map((s): Site => ({ name: s.name, shown: s.source, publish: s.publish, profiles: [], dependsOn: [], resolve: async () => ({ ...(await fileSource(store, file.dir, s.source)), spa: s.spa }) }));
+    const sites = file.servers.map((s): Site => ({ name: s.name, shown: s.source, publish: s.publish, profiles: [], dependsOn: [], resolve: async () => ({ ...(await fileSource(store, file.dir, s.source)), spa: s.spa, ...(s.attach.length > 0 ? { attach: s.attach.map((a) => attachRecord(attachResolved(a, file.dir), true)) } : {}) }) }));
     return { label: file.label, what: 'server', compose: undefined, rows: sites.map((s) => ({ name: s.name, shown: s.shown, site: true })), sites, skipped: [], ignored: [], folderOnly: [] };
   }
   const file = f.file;
@@ -223,7 +224,10 @@ function sameConfig(cur: ServerState, w: DetachedServe): boolean {
     (cur.build === undefined) === (w.build === undefined) &&
     cur.build?.sitefile === w.build?.sitefile &&
     cur.build?.target === w.build?.target &&
-    args(cur.build) === args(w.build)
+    args(cur.build) === args(w.build) &&
+    JSON.stringify(cur.attach ?? []) === JSON.stringify(w.attach ?? []) &&
+    cur.attachMemory === w.attachMemory &&
+    cur.attachTimeout === w.attachTimeout
   );
 }
 
@@ -255,7 +259,11 @@ const up: Command = {
     if (format !== undefined) {
       if (pos.length > 0) usage(`--export compose takes no names: unexpected arguments: ${pos.join(' ')}`);
       if (read.kind !== 'servers') usage(`--export compose: '${read.file.label}' is already a Compose file`);
-      const servers = read.file.servers.map((s) => ({ name: s.name, source: s.source, spa: s.spa, bind: s.publish === undefined ? undefined : parsePublishFor(read.file.label, 'server', s.name, 'publish', s.publish) }));
+      const servers = read.file.servers.map((s) => {
+        // A Compose file has no place for them: refused rather than dropped (#374).
+        if (s.attach.length > 0) usage(`--export compose: server '${s.name}' has attachments, which a Compose file cannot carry`);
+        return { name: s.name, source: s.source, spa: s.spa, bind: s.publish === undefined ? undefined : parsePublishFor(read.file.label, 'server', s.name, 'publish', s.publish) };
+      });
       process.stdout.write(composeFromServers(servers));
       return 0;
     }

@@ -1,0 +1,5 @@
+servers:
+  a:
+    source: ./site
+    attach:
+      - ./x.wasm@sha256:abc

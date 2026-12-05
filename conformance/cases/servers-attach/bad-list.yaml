@@ -1,0 +1,4 @@
+servers:
+  a:
+    source: ./site
+    attach: ./x.wasm

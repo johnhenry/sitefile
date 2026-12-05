@@ -15,4 +15,4 @@ export { extractArchive } from './resources/archive.js';
 export { createSiteHandler, createSiteResponder, type CachePreview, type HtmlHandling, type RoutingProfile, type SiteContent, type SiteFile, type SiteHandlerOptions, type SiteProxy, type SiteProxyResponse, type SiteReply, type SiteRequest, type SiteTree } from './site-handler.js';
 export { AttachmentFailure, createAttachmentChain, type AttachedRequest, type AttachedResponse, type AttachmentChain, type AttachmentChainOptions, type AttachmentDeclaration, type AttachmentLimits, type AttachmentRunner, type HeaderEdit, type RequestPhase, type ResponsePhase } from './site-handler.js';
 export { checkAttachmentModule, NodeAttachmentRunner, type AttachmentModule } from './attach-node.js';
-export { loadAttachments, parseAttachSpec, type AttachSpec, type LoadAttachmentsOptions, type LoadedAttachment, type LoadedAttachments } from './attachments.js';
+export { attachOfRecord, attachRecord, attachResolved, loadAttachments, parseAttachSpec, type AttachRecord, type AttachSpec, type LoadAttachmentsOptions, type LoadedAttachment, type LoadedAttachments } from './attachments.js';

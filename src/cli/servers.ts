@@ -11,7 +11,7 @@ import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
 import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
-import { attachNumber, attachSuggestions, loadAttachments, parseAttachSpec, suggestionNote, type ImageSuggestions, type LoadedAttachments } from '../attachments.js';
+import { attachNumber, attachRecord, attachResolved, attachSuggestions, loadAttachments, parseAttachSpec, suggestionNote, type AttachRecord, type AttachSpec, type ImageSuggestions, type LoadedAttachments } from '../attachments.js';
 import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, SITE_RUNTIME, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
@@ -446,39 +446,62 @@ const run: Command = {
     }
 
     if (v.open !== undefined || v.qr) usage('--open and --qr are for a server in the foreground, not -d');
-    for (const f of ATTACH_FLAGS) if (v[f] !== undefined) usage(`--${f} is for a server in the foreground (or --watch), not -d`);
+    // The worker loads and checks them when it starts (#374): a refused module is the error of `serve -d`, and its
+    // warnings and notes go to the server's log.
+    const attach = attachOptions(v);
+    const attachRecords = attach.specs.map((a) => attachRecord(attachResolved(a, process.cwd()), true));
     const reg = await ServerRegistry.open(store);
     for (const f of PROXY_FLAGS) if (v[f] !== undefined) usage(`--${f} is for a server in the foreground (or --watch), not -d`);
-    const up = await serveDetached(reg, { label, source, name, bind, keepOsMetadata, allowedHosts, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...auth.record, ...perIp, ...sharing.record, ...tls.record, ...(v.compress ? { compress: true } : {}), ...(throttle ? { throttle: throttle.spec } : {}), ...(mime ? { mime: Object.fromEntries(mime) } : {}), country, strictSiteFiles, ...spa, base, rewriteBase, ...profiles, ...(watchDetached ? { watch: true, pollMs, sync } : {}), ...(reload !== undefined ? { reload } : {}), ...watchRecord }, warn);
+    const up = await serveDetached(reg, { label, source, name, bind, keepOsMetadata, allowedHosts, cors: !!v.cors, ...(isolate ? { isolate } : {}), ...(cache ? { cache } : {}), ...logging, ...auth.record, ...perIp, ...sharing.record, ...tls.record, ...(v.compress ? { compress: true } : {}), ...(throttle ? { throttle: throttle.spec } : {}), ...(mime ? { mime: Object.fromEntries(mime) } : {}), country, strictSiteFiles, ...spa, base, rewriteBase, ...profiles, ...(watchDetached ? { watch: true, pollMs, sync } : {}), ...(reload !== undefined ? { reload } : {}), ...watchRecord, ...(attachRecords.length > 0 ? { attach: attachRecords } : {}), attachMemory: attach.memoryMiB, attachTimeout: attach.timeoutMs }, warn);
     process.stdout.write(`Started ${up.name} (${up.id}) serving ${label} at ${siteUrl(up.host, up.port, up.base, up.tlsCert ? 'https' : 'http')}\n${networkLines(up.host, up.port, up.base, up.tlsCert ? 'https' : 'http')}${throttleLine(up.throttle)}`);
     return 0;
   },
 };
 
-const ATTACH_FLAGS = ['attach', 'attach-memory', 'attach-timeout'] as const;
-
-/**
- * `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server, loaded and checked
- * (a module that is refused stops the server from starting); undefined without `--attach`.
- */
-async function attachmentsOf(v: ParsedValues, warn: (m: string) => void, log: (line: string) => void, image?: ImageSuggestions): Promise<LoadedAttachments | undefined> {
+/** `--attach`, `--attach-memory`, `--attach-timeout`, parsed: the specs as written and the two defaults. Rust twin: `attach_options`. */
+export function attachOptions(v: ParsedValues): { specs: AttachSpec[]; memoryMiB: number | undefined; timeoutMs: number | undefined } {
   const memory = str(v['attach-memory']);
   const timeout = str(v['attach-timeout']);
   const memoryMiB = memory === undefined ? undefined : attachNumber('--attach-memory', 'a number of MiB', 4096, memory);
   const timeoutMs = timeout === undefined ? undefined : attachNumber('--attach-timeout', 'a number of milliseconds', 600000, timeout);
   const given = (v.attach as string[] | undefined) ?? [];
   if (given.length === 0 && (memory !== undefined || timeout !== undefined)) usage(`--attach-${memory !== undefined ? 'memory' : 'timeout'} needs --attach`);
-  const specs = given.map(parseAttachSpec);
-  const loaded = specs.length === 0 ? undefined : await loadAttachments(specs, { memoryMiB, timeoutMs, warn, log, image });
+  return { specs: given.map(parseAttachSpec), memoryMiB, timeoutMs };
+}
+
+/** A record entry as `servers --json` shows it: without `config`, which may hold keys. */
+function withoutConfig(r: AttachRecord): AttachRecord {
+  const { config: _config, ...shown } = r;
+  return shown;
+}
+
+/**
+ * `--attach`, `--attach-memory`, `--attach-timeout`: the attachments of a foreground server, loaded and checked
+ * (a module that is refused stops the server from starting); undefined without `--attach`.
+ */
+async function attachmentsOf(v: ParsedValues, warn: (m: string) => void, log: (line: string) => void, image?: ImageSuggestions): Promise<LoadedAttachments | undefined> {
+  const { specs, memoryMiB, timeoutMs } = attachOptions(v);
+  return attachmentsFrom(specs, { memoryMiB, timeoutMs, warn, note: (m) => void process.stderr.write(`note: ${m}\n`), log, image });
+}
+
+/**
+ * The attachments of `specs`, loaded and checked, and a `note:` for each suggestion of the image that was not asked
+ * for (the foreground server and the detached worker). Rust twin: `attachments_from`.
+ */
+export async function attachmentsFrom(
+  specs: readonly AttachSpec[],
+  o: { memoryMiB: number | undefined; timeoutMs: number | undefined; warn: (m: string) => void; note: (m: string) => void; log: (line: string) => void; image: ImageSuggestions | undefined },
+): Promise<LoadedAttachments | undefined> {
+  const loaded = specs.length === 0 ? undefined : await loadAttachments(specs, { memoryMiB: o.memoryMiB, timeoutMs: o.timeoutMs, warn: o.warn, log: o.log, image: o.image });
   // What the image suggests and was not asked for: said, never applied.
-  for (const s of image === undefined ? [] : attachSuggestions(image.labels)) {
-    if (!loaded?.list.some((a) => a.suggested && a.name === s.name)) process.stderr.write(`note: ${suggestionNote(s)}\n`);
+  for (const s of o.image === undefined ? [] : attachSuggestions(o.image.labels)) {
+    if (!loaded?.list.some((a) => a.suggested && a.name === s.name)) o.note(suggestionNote(s));
   }
   return loaded;
 }
 
 /** The labels and files of a served image, for the attachments it suggests; undefined for any other source. */
-async function imageSuggestions(store: Store, source: ServerState['source'], tree: Tree): Promise<ImageSuggestions | undefined> {
+export async function imageSuggestions(store: Store, source: ServerState['source'], tree: Tree): Promise<ImageSuggestions | undefined> {
   if (source.kind !== 'image') return undefined;
   const { config } = await store.details(source.imageId);
   return { labels: config.labels, read: (p) => tree.get(p)?.bytes };
@@ -597,6 +620,10 @@ export interface DetachedServe {
   readonly noOverlay?: boolean | undefined;
   readonly navigateToChanged?: boolean | undefined;
   readonly keepServiceWorkers?: boolean | undefined;
+  /** `--attach` (#374): record entries, module paths absolute ({@link attachResolved}); `--attach-memory`, `--attach-timeout`. */
+  readonly attach?: readonly AttachRecord[] | undefined;
+  readonly attachMemory?: number | undefined;
+  readonly attachTimeout?: number | undefined;
   /** The servers file it belongs to (`sitefile up`). */
   readonly project?: string | undefined;
 }
@@ -661,6 +688,9 @@ export async function serveDetached(reg: ServerRegistry, d: DetachedServe, warn?
     ...(d.watch && d.noOverlay ? { noOverlay: true } : {}),
     ...(d.watch && d.navigateToChanged ? { navigateToChanged: true } : {}),
     ...(d.watch && d.keepServiceWorkers ? { keepServiceWorkers: true } : {}),
+    ...(d.attach !== undefined && d.attach.length > 0 ? { attach: d.attach } : {}),
+    ...(d.attachMemory !== undefined ? { attachMemory: d.attachMemory } : {}),
+    ...(d.attachTimeout !== undefined ? { attachTimeout: d.attachTimeout } : {}),
     bind: d.bind,
     host: d.bind.host,
     port: d.bind.port,
@@ -1168,9 +1198,10 @@ const ps: Command = {
       // 'site' is the image reference or directory being served.
       // A server bound to all interfaces also lists the URLs other machines use (networkUrls).
       // Credentials never leave the record: a server that needs them shows auth: true.
+      // An attachment's config may hold keys: listed without it (#374).
       const out = shown.map(({ image, auth, ...rest }) => {
         const net = rest.status === 'running' ? networkUrls(rest.host, rest.port, rest.tlsCert !== undefined ? 'https' : 'http') : [];
-        return { ...rest, ...(net.length > 0 ? { networkUrls: net } : {}), ...(auth !== undefined || rest.authFile !== undefined ? { auth: true } : {}), site: image };
+        return { ...rest, ...(net.length > 0 ? { networkUrls: net } : {}), ...(auth !== undefined || rest.authFile !== undefined ? { auth: true } : {}), ...(rest.attach !== undefined ? { attach: rest.attach.map(withoutConfig) } : {}), site: image };
       });
       const others = foreign.map((s) => ({ id: s.id, name: s.name, runtime: s.runtime, status: 'unmanaged', ...(s.site !== undefined ? { site: s.site } : {}) }));
       process.stdout.write(JSON.stringify([...out, ...others], null, 2) + '\n');
