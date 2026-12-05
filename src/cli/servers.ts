@@ -11,7 +11,7 @@ import { build } from '../executor.js';
 import { networkOption } from './network.js';
 import { DEFAULT_FETCH_POLICY } from '../resources/types.js';
 import { BUILDING_EVENT, closeServer, createSiteResponder, createSiteServer, handlerOptionsOf, type SiteServerOptions, type ServeProxy, errorEvent, formatUrl, jsonLogLine, listen, logLineAsJson, networkUrls, parseCidr, parseMimeFlag, parseMimeTypes, parseThrottle, type Cidr, type Throttle, startedLogLine, type CachePreview, LiveReload, OK_EVENT, parseAllowedHost, reloadEventFor, normalizeBase, safeSegments, normalizeProductionUrl, routingFor, HOST_PROFILES, HTML_HANDLINGS, type HostProfileName, type HtmlHandling, type RoutingProfile, type SyncMode } from '../server.js';
-import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
+import { isRunning, loadDirectoryTree, loadServedTree, pidAlive, servedLastModified, ServerRegistry, SITE_RUNTIME, type ServerState, type WatchBuild, loadServedSite, checkSiteFiles, awaitReady } from '../servers.js';
 import { BasicAuth, makeVerifier, parseAuthPair, parseHtpasswd, type AuthEntry } from '../serve-auth.js';
 import type { Plan } from '../planner.js';
 import { Store } from '../store.js';
@@ -579,6 +579,7 @@ export async function serveDetached(reg: ServerRegistry, d: DetachedServe, warn?
   const state: ServerState = {
     id,
     name: finalName,
+    runtime: SITE_RUNTIME,
     image: d.label,
     source: d.source,
     spa: d.spa,
@@ -1110,7 +1111,7 @@ const ps: Command = {
   name: 'servers',
   summary: 'list site servers (also: server ls)',
   usage: 'servers [-a] [--json]',
-  description: 'List running site servers (-a: also exited ones). A server is running only if its process is alive\nand its port answers; stale entries show as exited.',
+  description: 'List running site servers (-a: also exited ones). A server is running only if its process is alive\nand its port answers; stale entries show as exited. A record written by another runtime is always listed,\nas unmanaged: sitefile never stops, restarts or removes it.',
   flags: ['-a, --all   include exited servers', '--json      machine-readable output'],
   options: { all: { type: 'boolean', short: 'a' }, json: { type: 'boolean' } },
   async run(v, pos) {
@@ -1118,6 +1119,8 @@ const ps: Command = {
     const reg = await ServerRegistry.open();
     const views = await Promise.all((await reg.all()).map((s) => reg.view(s)));
     const shown = views.filter((s) => v.all || s.status === 'running');
+    // Records of another runtime: sitefile cannot tell whether they run, so they are always listed, and never acted on.
+    const foreign = await reg.foreign();
     if (v.json) {
       // 'site' is the image reference or directory being served.
       // A server bound to all interfaces also lists the URLs other machines use (networkUrls).
@@ -1126,13 +1129,15 @@ const ps: Command = {
         const net = rest.status === 'running' ? networkUrls(rest.host, rest.port, rest.tlsCert !== undefined ? 'https' : 'http') : [];
         return { ...rest, ...(net.length > 0 ? { networkUrls: net } : {}), ...(auth !== undefined || rest.authFile !== undefined ? { auth: true } : {}), site: image };
       });
-      process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+      const others = foreign.map((s) => ({ id: s.id, name: s.name, runtime: s.runtime, status: 'unmanaged', ...(s.site !== undefined ? { site: s.site } : {}) }));
+      process.stdout.write(JSON.stringify([...out, ...others], null, 2) + '\n');
       return 0;
     }
     process.stdout.write(
       table([
         ['NAME', 'SITE', 'URL', 'STATUS', 'ID'],
         ...shown.map((s) => [s.name, s.image, s.url || '-', s.status, s.id]),
+        ...foreign.map((s) => [s.name, s.site ?? '-', '-', `unmanaged (runtime ${s.runtime})`, s.id]),
       ]),
     );
     return 0;
