@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Attachments an image suggests, and example attachments** (johnhenry/sitefile#374, PR #PRNUM): an image can
+- **Attachments an image suggests, and example attachments** (johnhenry/sitefile#374, PR #380): an image can
   carry an attachment module under `/_attach/` and suggest it with the labels
   `dev.sitefile.attach.<name>.file`, `.digest` and `.about` (`build --label`). `serve <image>` never applies a
   suggestion: it prints a `note:` for each (`this image suggests the attachment 'csp' (sha256:…): …; it runs only
