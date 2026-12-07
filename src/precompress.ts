@@ -58,6 +58,9 @@ const ENCODERS: Record<PrecompressFormat, { readonly ext: string; readonly encod
   br: { ext: '.br', encode: brotli },
 };
 
+/** Encoders that replace the built-in ones (the build core's `brotli` option: a host's Brotli encoder). */
+export type Encoders = Partial<Record<PrecompressFormat, (bytes: Uint8Array) => Uint8Array>>;
+
 /** The file a sidecar compresses: `path` without its `.gz` or `.br`. */
 export function sidecarSource(path: string): string {
   return path.endsWith('.gz') || path.endsWith('.br') ? path.slice(0, -3) : path;
@@ -78,14 +81,15 @@ export interface PrecompressOp {
  * file's mode and get the origin `origin`; one that would replace a different file is a conflict unless
  * `overwrite`. Warns when no file matches the patterns.
  */
-export function precompress(tree: Tree, op: PrecompressOp, origin: string, warn: (m: string) => void): Tree {
+export function precompress(tree: Tree, op: PrecompressOp, origin: string, warn: (m: string) => void, encoders: Encoders = {}): Tree {
   const matched = tree.entries().filter(([p]) => op.patterns.some((pat) => globMatches(pat, p)));
   if (matched.length === 0) warn(`${origin}: no files match ${op.patterns.join(' ')}`);
   const files: Array<[string, FileNode]> = [];
   for (const [p, node] of matched) {
     if (!compressible(p) || node.bytes.byteLength < op.min) continue;
     for (const format of op.formats) {
-      const { ext, encode } = ENCODERS[format];
+      const { ext } = ENCODERS[format];
+      const encode = encoders[format] ?? ENCODERS[format].encode;
       const out = encode(node.bytes);
       if (out.byteLength < node.bytes.byteLength) files.push([p + ext, makeFile(out, origin, node.mode)]);
     }

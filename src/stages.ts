@@ -14,19 +14,18 @@ import { makeFile, Tree, type FileNode } from './tree.js';
 import { IgnoreRules } from './resources/ignore.js';
 import type { FileResource, Resource, TreeResource } from './resources/resource.js';
 import type { Scalar } from './values.js';
-import type { FromImage } from './base-image.js';
 import type { BuildMemo } from './memo.js';
 import { memoKey, valueKey } from './memo-key.js';
 import { begin, type Profiler } from './profile.js';
 import { groupBy, paginate } from './pages.js';
-import { brokenLinks, reportBrokenLinks, type ExternalProbe } from './checklinks.js';
+import { brokenLinks, reportBrokenLinks } from './checklinks.js';
 import { canonical } from './canonical.js';
 import { alternates, isLanguageTag, type Languages, type Translation } from './hreflang.js';
 import { composeRenames, fingerprint, type Fingerprinted } from './fingerprint.js';
 import { exportForHost, type HostHeader, type HostRedirect } from './export-for.js';
 import { portabilityProblems } from './portable.js';
 import { precache } from './precache.js';
-import { precompress } from './precompress.js';
+import { precompress, type Encoders } from './precompress.js';
 import { atomXml, cacheHeaderRules, headersFile, pageUrl, parseFeedDate, redirectsFile, sitemapFiles, sitemapPages, SITEMAP_LIMITS, type FeedEntry, type HeaderRule } from './site.js';
 import { cspPages } from './csp.js';
 import { compareUtf8 } from './utf8.js';
@@ -67,6 +66,24 @@ export interface StageEnv {
   readonly transform?: (op: Extract<Operation, { kind: 'TRANSFORM' }>, env: RecEnv, opId: string) => Promise<Produced>;
   /** Request an external link for CHECKLINKS --external. Absent: the host has no network. */
   readonly checkExternal?: ExternalProbe;
+  /** PRECOMPRESS encoders in place of the built-in ones (a browser host's Brotli). Absent: the built-in ones. */
+  readonly encoders?: Encoders;
+}
+
+/**
+ * Request an external link (CHECKLINKS --external) and say why it is broken, or undefined when it is not. The
+ * host supplies it: the CLI requests the URL with its network policy (src/executor.ts); a host with no network
+ * gives none, and an `--external` check then fails.
+ */
+export type ExternalProbe = (url: string, span: SourceSpan) => Promise<string | undefined>;
+
+/** The files of an image a stage starts from (`FROM image <ref> [AT <dir>]`). */
+export interface FromImage {
+  readonly tree: Tree;
+  /** The platform manifest digest (the image ID). */
+  readonly digest: string;
+  /** `registry/name:tag` (or the local name as written), without a digest. */
+  readonly name: string;
 }
 
 /** The build context as the operations read it (`./resources/local.ts` implements it over a folder). */
@@ -426,8 +443,8 @@ function languagesOf(spec: LanguagesSpec, what: string, span: SourceSpan, env: S
   return { codes: spec.codes, ...(spec.default !== undefined ? { default: spec.default } : {}), docs };
 }
 
-function precompressOp(op: Extract<Operation, { kind: 'PRECOMPRESS' }>, tree: Tree, env: Pick<StageEnv, 'label' | 'warn'>): Tree {
-  return precompress(tree, op, `${env.label}:${op.span.line} PRECOMPRESS`, env.warn);
+function precompressOp(op: Extract<Operation, { kind: 'PRECOMPRESS' }>, tree: Tree, env: Pick<StageEnv, 'label' | 'warn' | 'encoders'>): Tree {
+  return precompress(tree, op, `${env.label}:${op.span.line} PRECOMPRESS`, env.warn, env.encoders);
 }
 
 function precacheOp(op: Extract<Operation, { kind: 'PRECACHE' }>, tree: Tree, env: Pick<StageEnv, 'label' | 'warn' | 'renames'>): Tree {

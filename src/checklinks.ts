@@ -6,6 +6,7 @@ import { resolveReference, scanFile } from './links.js';
 import { foldCase } from './paths.js';
 import type { FetchPolicy } from './resources/types.js';
 import type { Tree } from './tree.js';
+import type { ExternalProbe } from './stages.js';
 import { compareUtf8 } from './utf8.js';
 
 export interface CheckLinksOp {
@@ -80,12 +81,8 @@ export function externalReason(e: SitefileError, url: string, policy: FetchPolic
   }
 }
 
-/**
- * Request an external link (CHECKLINKS --external) and say why it is broken, or undefined when it is not. The
- * host supplies it: the CLI requests the URL with its network policy (src/executor.ts); a host with no network
- * gives none, and an `--external` check then fails.
- */
-export type ExternalProbe = (url: string, span: SourceSpan) => Promise<string | undefined>;
+// The host's probe for CHECKLINKS --external, declared with the stage runner (the build core's declarations name it).
+export type { ExternalProbe } from './stages.js';
 
 /**
  * Every broken link in the HTML and CSS files of `tree`, by file (in path order) and then in the order of the

@@ -153,16 +153,36 @@ const image = ociImage(result, { title: 'site' });   // what `--format oci` writ
   (`SOURCE_DATE_EPOCH`), `labels`, `refName`, and `title`, which the CLI takes from the context folder's name and a
   host has to give (no title by default).
 - **`planRecipe(text, { buildArgs, target, label })`** parses, validates and plans without building.
-- **What needs a host this one does not have fails with `E_UNSUPPORTED`**, before anything runs when it is a declaration:
-  `IMPORT`, `PLUGIN` and `TOOL` (no network, plugins or programs), `FROM image` and an OCI `BASE` (no image store),
-  `CHECKLINKS --external` (no network) and `PRECOMPRESS br` where the host has no Brotli encoder (a browser; Node, Deno
-  and Bun have one). The rest runs as in the CLI: COPY (all its flags), RENDER, ARG and LET, FINGERPRINT, CANONICAL,
-  CSP, SITEMAP, ROBOTS, SECURITY_TXT, PRECACHE, PRECOMPRESS gzip, CHECKLINKS of internal links, REDIRECT, HEADER and
-  EXPORT … FOR. FEED and `RENDER … FOR` run too, but their lists come from an IMPORT, so for now they have none.
-- **Hashing.** Digests are SHA-256, as everywhere in sitefile. The core computes them synchronously (a tree's file
-  digests are part of every step), so it does not take an asynchronous hash such as WebCrypto's: it uses Node's crypto
-  where the host has it (`process.getBuiltinModule`, never an import) and a built-in SHA-256 elsewhere, which a test
-  checks against Node's. The digests are the same in every host.
+- **What only a host can do comes in through optional hooks**, the ones the CLI build gives its own stage runner, so a
+  host that gives one gets the CLI's behaviour, and a build without it fails with `E_UNSUPPORTED`:
+  - `checkExternal(url, span)`: `CHECKLINKS --external`. Resolve with why the link is broken (`'HTTP 404'`) or
+    `undefined` when it is not. The CLI requests the URL under its network policy; without the hook, a recipe that asks
+    for an external check fails.
+  - `fromImage(base)`: `FROM image <ref> [AT <dir>]`. Resolve with `{ files, digest, name }`: the image's files (under
+    `base.at` when it is given) as `context` takes them, its platform manifest digest and its name. Pulling and
+    checking the image (lockfile, signatures, the network) is the host's work; the files are taken as they are, with
+    no `.git` or `.sitefileignore` skipping.
+  - `brotli(bytes)`: the encoder for `PRECOMPRESS br`. Default: Node's (quality 11, window 22) where the host has it;
+    a browser has none. The `.br` sidecars are the CLI's only when the encoder writes the same bytes.
+  - `hash(algorithm, bytes)`: see Hashing, below.
+- **What has no hook fails with `E_UNSUPPORTED`** before anything runs: `IMPORT` (local imports from the context:
+  johnhenry/sitefile#386), `PLUGIN` and `TOOL`, and an OCI `BASE` (`ociImage` would need the base image's layers).
+  **The build core never runs a plugin or a program**, whatever hooks it is given; a host that gives a hook runs what
+  the hook runs, and that code is the host's to trust and to sandbox. The rest runs as in the CLI: COPY (all its
+  flags), RENDER, ARG and LET, FINGERPRINT, CANONICAL, CSP, SITEMAP, ROBOTS, SECURITY_TXT, PRECACHE, PRECOMPRESS gzip,
+  CHECKLINKS of internal links, REDIRECT, HEADER and EXPORT … FOR. FEED and `RENDER … FOR` run too, but their lists
+  come from an IMPORT, so for now they have none.
+- **Hashing.** Digests are SHA-256 (and SHA-384 for `integrity`), as everywhere in sitefile, computed synchronously (a
+  tree's file digests are part of every step). By default the core uses Node's crypto where the host has it
+  (`process.getBuiltinModule`, never an import) and its own SHA-256/384 elsewhere, which a test checks against Node's,
+  so the digests are the same in every host. A host can give its own: `hash: (algorithm, bytes) => digest`, with
+  `algorithm` `'sha256'` (32 bytes back) or `'sha384'` (48), synchronous (an asynchronous one such as WebCrypto's
+  `subtle.digest` cannot be used). It is used for every digest of the build (file and tree digests, FINGERPRINT names,
+  `integrity`, CSP hashes, PRECACHE revisions) and by `ociImage` for that result (`ociImage`'s own `hash` option wins).
+  The output is the CLI's only when it computes those digests. The hash in effect is one per loaded module, so a build
+  with `hash` runs alone: other `buildFromContext` calls wait for it, and builds without one run together. Code outside
+  the core that hashes while such a build awaits (the CLI's `build()` in the same process, a later `tree.digest()`)
+  uses whichever hash is in effect at that moment, so keep it out of the same process or call it after.
 - The Rust crate has no such entry: it builds from a folder (see docs/RUST.md, "Known differences").
 
 ## Network: proxy, host rules and timeouts

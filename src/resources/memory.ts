@@ -50,9 +50,10 @@ export class MemoryContext {
   /**
    * The context of `files`. A path that escapes the context (`../x`) or is not a path is E_PATH_ESCAPE / E_PATH; two
    * paths that are one after normalization (NFC, `./`, repeated slashes), or a path that is both a file and a
-   * directory, are E_PATH_COLLISION. `ignore`: context-relative paths skipped in directory reads (default `.git`).
+   * directory, are E_PATH_COLLISION. `ignore`: context-relative paths skipped in directory reads (default `.git`);
+   * `sitefileignore: false` reads a `.sitefileignore` as any file instead of applying its rules (an image's files).
    */
-  static from(files: ContextFiles, options: { readonly ignore?: readonly string[] } = {}): MemoryContext {
+  static from(files: ContextFiles, options: { readonly ignore?: readonly string[]; readonly sitefileignore?: boolean } = {}): MemoryContext {
     const pairs: Iterable<readonly [string, Uint8Array | string | ContextFile]> =
       Symbol.iterator in Object(files) && !(files instanceof Uint8Array) ? (files as Iterable<readonly [string, Uint8Array | string | ContextFile]>) : Object.entries(files as Record<string, Uint8Array | string | ContextFile>);
     const out = new Map<string, { bytes: Uint8Array; mode: number }>();
@@ -77,7 +78,7 @@ export class MemoryContext {
     let rules = IgnoreRules.empty;
     if (dirs.has(SITEFILEIGNORE_NAME)) throw new SitefileError('E_UNSUPPORTED_FILE', `'${SITEFILEIGNORE_NAME}' is not a regular file`);
     const ignoreFile = out.get(SITEFILEIGNORE_NAME);
-    if (ignoreFile) rules = IgnoreRules.parse(nfc(new TextDecoder().decode(ignoreFile.bytes)));
+    if (ignoreFile && options.sitefileignore !== false) rules = IgnoreRules.parse(nfc(new TextDecoder().decode(ignoreFile.bytes)));
     return new MemoryContext(out, dirs, ignore, rules);
   }
 

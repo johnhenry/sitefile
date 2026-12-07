@@ -9,8 +9,10 @@
   worker can run the build itself. It runs the CLI's parser, planner and stage runner, so its output is what `sitefile
   build` writes for the same files (a test builds a recipe with COPY, REDIRECT, HEADER and EXPORT where `process`,
   `Buffer` and `node:` imports do not exist, and compares the files and the OCI layout and archive with the CLI's).
-  IMPORT, PLUGIN, TOOL, `FROM image`, an OCI BASE, `CHECKLINKS --external`, and `PRECOMPRESS br` without a Brotli
-  encoder fail with `E_UNSUPPORTED`. Under it: the stage loop, the operations and the site rules moved from
+  A host can give what only it has as optional hooks, the stage runner's own: `checkExternal` for `CHECKLINKS
+  --external`, `fromImage` for `FROM image`, `brotli` for `PRECOMPRESS br`, and `hash`, a synchronous hash function
+  used for every digest of the build and its image (commit HOOKSHA). Without a hook, and for IMPORT, PLUGIN, TOOL and
+  an OCI BASE, the build fails with `E_UNSUPPORTED`; the core never runs a plugin. Under it: the stage loop, the operations and the site rules moved from
   `src/executor.ts` into `src/stages.ts`, which both builds run; SHA-256 and SHA-384, POSIX paths, UTF-8 order and
   the tar writer no longer need `node:crypto`, `node:path` or `Buffer` (Node's crypto is still used where it is
   there); the OCI image reader and labels from the context folder moved to `src/oci-host.ts`. CLI output is

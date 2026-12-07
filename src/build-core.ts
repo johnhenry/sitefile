@@ -2,20 +2,24 @@
 // with no `node:` import anywhere in its graph, so a browser page, a service worker or an edge function can build a
 // recipe itself. It parses the recipe with the parser, plans it with the planner and runs the plan with the stage
 // runner (`./stages.ts`) that the CLI build runs too: the same code, so the same output, and an instruction added
-// there reaches every host. What needs a host this one does not have (IMPORT, PLUGIN and TOOL, FROM an image, a
-// BASE image, CHECKLINKS --external, PRECOMPRESS br) fails with E_UNSUPPORTED. Documented in docs/CLI.md, "The build
+// there reaches every host. What needs what only a host has (FROM an image, CHECKLINKS --external, a Brotli encoder,
+// a hash function of its own) comes in through optional hooks that are the stage runner's own (`StageEnv`), so a host
+// that gives one gets the CLI's behaviour; without it, or for what has no hook (IMPORT, PLUGIN and TOOL, a BASE
+// image), the build fails with E_UNSUPPORTED. The core never runs a plugin. Documented in docs/CLI.md, "The build
 // core".
 import { SitefileError, isSitefileError } from './errors.js';
 import { parseProgram } from './language/validate.js';
 import { plan as planProgram, targetPlan, type Plan } from './planner.js';
-import { exportedOutput, runStages, sitefileCompression, type StageEnv, type StageRun } from './stages.js';
+import { exportedOutput, runStages, sitefileCompression, type ExternalProbe, type FromImage, type StageEnv, type StageRun } from './stages.js';
+import type { ImageStageBase } from './planner.js';
+import { setHostHash, type HostHash } from './hash.js';
 import { MemoryContext, type ContextFile, type ContextFiles } from './resources/memory.js';
 import { Tree } from './tree.js';
 import { buildOciImage, buildOciIndex, layoutTree, layoutTreeIndex, ociArchive, ociIndexArchive, parsePlatforms, MEDIA } from './oci.js';
 import type { OciCompression } from './language/ast.js';
 
 export { SitefileError, isSitefileError };
-export type { ContextFile, ContextFiles, Plan, Tree };
+export type { ContextFile, ContextFiles, ExternalProbe, HostHash, ImageStageBase, Plan, Tree };
 
 /** What {@link buildFromContext} takes. */
 export interface BuildCoreOptions {
@@ -40,6 +44,43 @@ export interface BuildCoreOptions {
   readonly strictPaths?: boolean;
   /** `--lossy`: EXPORT … FOR drops what the host cannot express instead of failing. */
   readonly lossy?: boolean;
+  /**
+   * The host's hash function, used for every digest the build computes (file and tree digests, FINGERPRINT names,
+   * CSP hashes, PRECACHE revisions, `integrity`) in place of the built-in one, and by {@link ociImage} for this
+   * result. Synchronous: `(algorithm, bytes) => digest`, 32 bytes for `'sha256'`, 48 for `'sha384'`. Default: Node's
+   * crypto where the host has it, else the core's own SHA-256/384, which give the same bytes. The output matches the
+   * CLI's only when the function computes those digests.
+   */
+  readonly hash?: HostHash;
+  /**
+   * CHECKLINKS --external: request `url` and resolve with why the link is broken (`'HTTP 404'`), or `undefined` when
+   * it is not; reject only for a failure of the check itself. The CLI's is a HEAD/GET under its network policy.
+   * Default: none, and `--external` fails with E_UNSUPPORTED.
+   */
+  readonly checkExternal?: ExternalProbe;
+  /**
+   * `FROM image <ref> [AT <dir>]`: the image's files (under `base.at` when it is given, at the root otherwise), the
+   * digest of its platform manifest (the image ID) and its name. The host pulls and checks the image; the core takes
+   * the files as they are (no `.git` or `.sitefileignore` skipping). Default: none, and such a stage fails with
+   * E_UNSUPPORTED.
+   */
+  readonly fromImage?: (base: ImageStageBase) => Promise<ImageFiles>;
+  /**
+   * PRECOMPRESS br: a Brotli encoder, `bytes => compressed`. Default: Node's (quality 11, window 22) where the host
+   * has it, else none, and `br` fails with E_UNSUPPORTED. The `.br` sidecars match the CLI's only when the encoder
+   * writes the same bytes.
+   */
+  readonly brotli?: (bytes: Uint8Array) => Uint8Array;
+}
+
+/** What {@link BuildCoreOptions.fromImage} resolves to. */
+export interface ImageFiles {
+  /** The files, as `context` takes them. */
+  readonly files: ContextFiles;
+  /** The image ID: the platform manifest digest (`sha256:…`). */
+  readonly digest: string;
+  /** `registry/name:tag` (or the local name as written), without a digest. */
+  readonly name: string;
 }
 
 /** What {@link buildFromContext} returns. */
@@ -55,6 +96,65 @@ export interface BuildCoreResult {
 }
 
 const DEFAULT_NAMES = ['Sitefile'];
+
+/**
+ * The hash in effect is one per module instance, and a build awaits (its hooks, its reads), so two builds with
+ * different hashes must not overlap: a build with a `hash` runs alone, builds without one run together.
+ */
+class HashLock {
+  private readers = 0;
+  private writer = false;
+  private readonly queue: Array<{ readonly alone: boolean; readonly go: () => void }> = [];
+
+  async run<T>(alone: boolean, fn: () => Promise<T>): Promise<T> {
+    if (this.queue.length > 0 || !this.free(alone)) await new Promise<void>((go) => this.queue.push({ alone, go }));
+    else this.take(alone);
+    try {
+      return await fn();
+    } finally {
+      if (alone) this.writer = false;
+      else this.readers--;
+      while (this.queue.length > 0 && this.free(this.queue[0]!.alone)) {
+        const next = this.queue.shift()!;
+        this.take(next.alone);
+        next.go();
+      }
+    }
+  }
+
+  private free(alone: boolean): boolean {
+    return !this.writer && (!alone || this.readers === 0);
+  }
+
+  private take(alone: boolean): void {
+    if (alone) this.writer = true;
+    else this.readers++;
+  }
+}
+
+const hashLock = new HashLock();
+/** The hash each result was built with, for {@link ociImage}. */
+const resultHash = new WeakMap<object, HostHash>();
+
+/** `fn` with `hash` in effect (undefined: the built-in hashing), restored after. */
+function withHash<T>(hash: HostHash | undefined, fn: () => T): T {
+  const prev = setHostHash(hash);
+  try {
+    return fn();
+  } finally {
+    setHostHash(prev);
+  }
+}
+
+/** A `FromImage` of the files a host's `fromImage` gave. */
+async function imageTree(files: ImageFiles, base: ImageStageBase): Promise<FromImage> {
+  if (files === null || typeof files !== 'object' || typeof files.digest !== 'string' || typeof files.name !== 'string') {
+    throw new SitefileError('E_TYPE', `FROM image ${base.ref}: the host's fromImage must resolve to { files, digest, name }`, base.span);
+  }
+  const context = MemoryContext.from(files.files, { ignore: [], sitefileignore: false });
+  const tree = (await context.readTree('', `image ${files.name}@${files.digest}`, base.span)).tree;
+  return { tree, digest: files.digest, name: files.name };
+}
 
 /** The recipe's text and label: the given text, or the first recipe name that is a file in the context's root. */
 async function recipeOf(context: MemoryContext, options: BuildCoreOptions): Promise<{ source: string; label: string }> {
@@ -95,6 +195,22 @@ export function planRecipe(source: string, options: Pick<BuildCoreOptions, 'buil
  * `SitefileError` (with `code` and `span`) as the CLI would fail.
  */
 export async function buildFromContext(options: BuildCoreOptions): Promise<BuildCoreResult> {
+  const hash = options.hash;
+  if (hash !== undefined && typeof hash !== 'function') throw new SitefileError('E_TYPE', "the 'hash' option must be a function");
+  return hashLock.run(hash !== undefined, async () => {
+    // Set for the whole build (each await included); the lock keeps another build from running with another hash.
+    const prev = setHostHash(hash);
+    try {
+      const result = await build(options);
+      if (hash) resultHash.set(result, hash);
+      return result;
+    } finally {
+      setHostHash(prev);
+    }
+  });
+}
+
+async function build(options: BuildCoreOptions): Promise<BuildCoreResult> {
   const context = MemoryContext.from(options.context);
   const { source, label } = await recipeOf(context, options);
   const full = planProgram(parseProgram(source, label), options.buildArgs ?? {});
@@ -119,6 +235,9 @@ export async function buildFromContext(options: BuildCoreOptions): Promise<Build
     resourceKeys: new Map(),
     envKey: '',
     stageKeys: new Map(),
+    ...(options.checkExternal ? { checkExternal: options.checkExternal } : {}),
+    ...(options.fromImage ? { fromImage: async (base: ImageStageBase) => imageTree(await options.fromImage!(base), base) } : {}),
+    ...(options.brotli ? { encoders: { br: options.brotli } } : {}),
   };
   const run: StageRun = { renames: new Map(), stageRenames: new Map() };
   const built = await runStages(p.stages, env, trees, run);
@@ -144,6 +263,8 @@ export interface OciImageOptions {
   readonly labels?: Readonly<Record<string, string>>;
   /** `--oci-ref-name`: the `org.opencontainers.image.ref.name` of the layout's index entry. */
   readonly refName?: string;
+  /** The hash function for the image's digests. Default: the one the result was built with (`hash`), else the built-in one. */
+  readonly hash?: HostHash;
 }
 
 /** An OCI image of a build's output, as `sitefile build --format oci` writes it. */
@@ -164,6 +285,12 @@ export interface OciImageResult {
  * options. An image built on a BASE needs that image's layers, which this host cannot pull: E_UNSUPPORTED.
  */
 export function ociImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: OciImageOptions = {}): OciImageResult {
+  const hash = options.hash ?? resultHash.get(result);
+  // Synchronous, so nothing else runs while it is in effect (archive() sets it again: it hashes nothing, but may later).
+  return withHash(hash, () => packImage(result, options, hash));
+}
+
+function packImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: OciImageOptions, hash: HostHash | undefined): OciImageResult {
   const p = result.plan;
   if (p.exportFormat === 'oci' && p.exportBase !== undefined) {
     throw new SitefileError('E_UNSUPPORTED', `EXPORT … AS oci BASE ${p.exportBase}: this host cannot pull a base image (the CLI build can)`);
@@ -186,7 +313,7 @@ export function ociImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, optio
       manifestDigest: idx.indexDigest,
       mediaType: MEDIA.index,
       layout: layoutTreeIndex(idx, options.refName),
-      archive: () => ociIndexArchive(idx, options.refName, options.epoch),
+      archive: () => withHash(hash, () => ociIndexArchive(idx, options.refName, options.epoch)),
       layer: { bytes: first.layerBytes, digest: first.layerDigest, diffId: first.diffId, mediaType: layerType },
     };
   }
@@ -195,7 +322,7 @@ export function ociImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, optio
     manifestDigest: img.manifestDigest,
     mediaType: MEDIA.manifest,
     layout: layoutTree(img, options.refName),
-    archive: () => ociArchive(img, options.refName, options.epoch),
+    archive: () => withHash(hash, () => ociArchive(img, options.refName, options.epoch)),
     layer: { bytes: img.layerBytes, digest: img.layerDigest, diffId: img.diffId, mediaType: layerType },
   };
 }

@@ -8,6 +8,8 @@ import { promises as fs, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
+import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import { buildFromContext, ociImage, planRecipe, type BuildCoreOptions } from '../src/build-core.js';
 import { build } from '../src/executor.js';
 import { isSitefileError } from '../src/errors.js';
@@ -157,11 +159,11 @@ test('acceptance: in a runtime with no Node built-ins, the build core builds COP
     const context = new Map(files.map(([p, text, mode]) => [p, { bytes: te.encode(text), mode }]));
     const r = await buildFromContext({ context });
     const img = ociImage(r, { title });
-    // No Brotli encoder here: PRECOMPRESS br is refused; gzip (the shared deflate encoder) works.
-    const precompress = async (format) => buildFromContext({ context: { 'a.html': 'x'.repeat(4000) }, sitefile: 'FROM scratch\\nCOPY a.html /\\nPRECOMPRESS ' + format + ' / MIN 0\\nEXPORT /\\n' })
+    // No Brotli encoder here: PRECOMPRESS br is refused unless the host gives one; gzip (the shared deflate encoder) works.
+    const precompress = async (format, brotli) => buildFromContext({ context: { 'a.html': 'x'.repeat(4000) }, sitefile: 'FROM scratch\\nCOPY a.html /\\nPRECOMPRESS ' + format + ' / MIN 0\\nEXPORT /\\n', ...(brotli ? { brotli } : {}) })
       .then((b) => b.output.entries().map(([p]) => p).join(' '), (e) => e.code);
     write(JSON.stringify({
-      gone, refused, br: await precompress('br'), gzip: await precompress('gzip'),
+      gone, refused, br: await precompress('br'), gzip: await precompress('gzip'), brHook: await precompress('br', () => new Uint8Array([1])),
       output: r.output.entries().map(([p, n]) => [p, n.mode === 0o755 ? '755' : '644', b64(n.bytes)]),
       warnings: r.warnings,
       manifest: img.manifestDigest,
@@ -172,10 +174,10 @@ test('acceptance: in a runtime with no Node built-ins, the build core builds COP
   const stdout = await new Promise<string>((resolve, reject) =>
     execFile(process.execPath, ['--input-type=module', '-e', code], { maxBuffer: 64 << 20 }, (e, so, se) => (e ? reject(new Error(`${e.message}\n${se}`)) : resolve(so))),
   );
-  const r = JSON.parse(stdout) as { gone: string[]; refused: string[]; br: string; gzip: string; output: Array<[string, string, string]>; warnings: string[]; manifest: string; layout: Array<[string, string, string]>; archive: string };
+  const r = JSON.parse(stdout) as { gone: string[]; refused: string[]; br: string; gzip: string; brHook: string; output: Array<[string, string, string]>; warnings: string[]; manifest: string; layout: Array<[string, string, string]>; archive: string };
   assert.deepEqual(r.gone, ['undefined', 'undefined', 'undefined', 'undefined']);
   assert.deepEqual(r.refused, []);
-  assert.deepEqual([r.br, r.gzip], ['E_UNSUPPORTED', '/a.html /a.html.gz']);
+  assert.deepEqual([r.br, r.gzip, r.brHook], ['E_UNSUPPORTED', '/a.html /a.html.gz', '/a.html /a.html.br']);
 
   const expected = await readOut(path.join(out, 'dir'));
   assert.deepEqual(r.output, expected);
@@ -285,4 +287,133 @@ test('the context: paths are checked and normalized, a recipe is found by name, 
   assert.equal(p.vars.get('X'), '2');
   assert.equal(p.target, 'a');
   assert.throws(() => planRecipe('NOPE\n'), (e: unknown) => isSitefileError(e) && e.code === 'E_UNKNOWN_INSTRUCTION');
+});
+
+// ---- the host's hooks: what a host can give the build core (the stage runner's own hooks, passed through)
+
+const HOOK_SITE: Record<string, string> = {
+  'public/index.html': '<!doctype html><html><head><link rel="stylesheet" href="/style.css"><script src="/app.js"></script><script>console.log(1)</script></head><body><a href="/about.html">about</a></body></html>',
+  'public/about.html': '<!doctype html><html><head><link rel="stylesheet" href="/style.css"></head><body>About</body></html>',
+  'public/style.css': 'body{margin:0}'.repeat(40),
+  'public/app.js': 'console.log("app")\n'.repeat(20),
+  Sitefile: 'FROM scratch\nCOPY public/ /\nFINGERPRINT /style.css /app.js INTEGRITY\nCSP POLICY "default-src \'self\'"\nPRECACHE /index.html /about.html TO /precache.json\nREDIRECT /old /about.html\nEXPORT /\n',
+};
+
+const nodeHash = (algorithm: 'sha256' | 'sha384', bytes: Uint8Array): Uint8Array => new Uint8Array(createHash(algorithm).update(bytes).digest());
+/** A wrong hash of the right length: Node's, every byte inverted. */
+const wrongHash = (algorithm: 'sha256' | 'sha384', bytes: Uint8Array): Uint8Array => nodeHash(algorithm, bytes).map((b) => b ^ 0xff);
+const hex = (b: Uint8Array): string => Buffer.from(b).toString('hex');
+const text = (r: { output: { entries(): Array<[string, { bytes: Uint8Array }]> } }, p: string): string => {
+  const n = r.output.entries().find(([q]) => q === p);
+  assert.ok(n, `${p} is in the output`);
+  return Buffer.from(n[1].bytes).toString('utf8');
+};
+
+test('hash: a host hash function that computes the same digests gives the same build and image, and is used for both algorithms', async () => {
+  const calls = new Set<string>();
+  const hook = (a: 'sha256' | 'sha384', b: Uint8Array): Uint8Array => (calls.add(a), nodeHash(a, b));
+  const plain = await buildFromContext({ context: HOOK_SITE });
+  const hooked = await buildFromContext({ context: HOOK_SITE, hash: hook });
+  assert.deepEqual(summary(hooked.output), summary(plain.output));
+  assert.deepEqual(hooked.warnings, plain.warnings);
+  assert.deepEqual([...calls].sort(), ['sha256', 'sha384']);
+  calls.clear();
+  const a = ociImage(plain, { title: 't' });
+  const b = ociImage(hooked, { title: 't' });
+  assert.ok(calls.has('sha256'), "ociImage uses the hash the result was built with");
+  assert.equal(b.manifestDigest, a.manifestDigest);
+  assert.deepEqual(Buffer.from(b.archive()), Buffer.from(a.archive()));
+});
+
+test('hash: a host hash function is used for every digest of the build and the image (a wrong one shows in each)', async () => {
+  const plain = await buildFromContext({ context: HOOK_SITE });
+  const wrong = await buildFromContext({ context: HOOK_SITE, hash: wrongHash });
+  const css = Buffer.from(HOOK_SITE['public/style.css']!);
+  const js = Buffer.from(HOOK_SITE['public/app.js']!);
+  const paths = wrong.output.entries().map(([p]) => p);
+  // FINGERPRINT names
+  const cssName = `/style.${hex(wrongHash('sha256', css)).slice(0, 10)}.css`;
+  const jsName = `/app.${hex(wrongHash('sha256', js)).slice(0, 10)}.js`;
+  assert.ok(paths.includes(cssName) && paths.includes(jsName), paths.join(' '));
+  assert.ok(!paths.includes(`/style.${hex(nodeHash('sha256', css)).slice(0, 10)}.css`));
+  // INTEGRITY (sha384)
+  const index = text(wrong, '/index.html');
+  assert.ok(index.includes(`integrity="sha384-${Buffer.from(wrongHash('sha384', js)).toString('base64')}"`), index);
+  // CSP hashes of inline scripts
+  const headers = text(wrong, '/_headers');
+  assert.ok(headers.includes(`'sha256-${Buffer.from(wrongHash('sha256', Buffer.from('console.log(1)'))).toString('base64')}'`), headers);
+  assert.notEqual(headers, text(plain, '/_headers'));
+  // PRECACHE revisions
+  const about = Buffer.from(text(wrong, '/about.html'));
+  assert.ok(text(wrong, '/precache.json').includes(hex(wrongHash('sha256', about)).slice(0, 10)));
+  // the file digests of the tree
+  for (const [, n] of wrong.output.entries()) assert.equal(n.digest, 'sha256:' + hex(wrongHash('sha256', n.bytes)));
+  // the image: its manifest digest and every blob's name
+  const img = ociImage(wrong, { title: 't' });
+  const blobs = img.layout.entries().filter(([p]) => p.startsWith('/blobs/sha256/'));
+  assert.ok(blobs.length >= 3);
+  for (const [p, n] of blobs) assert.equal(p.slice('/blobs/sha256/'.length), hex(wrongHash('sha256', n.bytes)));
+  assert.notEqual(img.manifestDigest, ociImage(plain, { title: 't' }).manifestDigest);
+  // `hash` on ociImage wins over the build's
+  const own = ociImage(wrong, { title: 't', hash: nodeHash });
+  for (const [p, n] of own.layout.entries().filter(([q]) => q.startsWith('/blobs/sha256/'))) assert.equal(p.slice('/blobs/sha256/'.length), hex(nodeHash('sha256', n.bytes)));
+});
+
+test('hash: a build with a hash runs alone, so a build without one at the same time keeps the built-in hashing; a wrong length fails', async () => {
+  const plain = await buildFromContext({ context: HOOK_SITE });
+  const [x, y, z] = await Promise.all([
+    buildFromContext({ context: HOOK_SITE, hash: wrongHash }),
+    buildFromContext({ context: HOOK_SITE }),
+    buildFromContext({ context: HOOK_SITE, hash: wrongHash }),
+  ]);
+  assert.deepEqual(summary(y.output), summary(plain.output));
+  assert.deepEqual(summary(x.output), summary(z.output));
+  assert.notDeepEqual(summary(x.output), summary(plain.output));
+  await assert.rejects(buildFromContext({ context: HOOK_SITE, hash: () => new Uint8Array(4) }), (e: unknown) => isSitefileError(e) && e.code === 'E_TYPE' && /4 bytes for sha256/.test(e.message));
+  // and the built-in hashing is back after a failed build
+  assert.deepEqual(summary((await buildFromContext({ context: HOOK_SITE })).output), summary(plain.output));
+});
+
+test('checkExternal: a host that can request URLs gets CHECKLINKS --external as the CLI does it', async () => {
+  const asked: string[] = [];
+  const files = { 'a.html': '<a href="https://example.com/ok">ok</a> <a href="https://example.com/gone">gone</a>' };
+  const sitefile = 'FROM scratch\nCOPY a.html /\nCHECKLINKS --warn --external\nEXPORT /\n';
+  const r = await buildFromContext({ context: files, sitefile, checkExternal: async (url) => (asked.push(url), url.endsWith('/gone') ? 'HTTP 404' : undefined) });
+  assert.deepEqual(asked.sort(), ['https://example.com/gone', 'https://example.com/ok']);
+  assert.equal(r.warnings.length, 1);
+  assert.match(r.warnings[0]!, /https:\/\/example\.com\/gone.*HTTP 404/s);
+  await assert.rejects(buildFromContext({ context: files, sitefile: sitefile.replace('--warn ', ''), checkExternal: async () => 'HTTP 500' }), (e: unknown) => isSitefileError(e) && /HTTP 500/.test(e.message));
+});
+
+test('fromImage: a host that has images gets FROM image, with the files as they are', async () => {
+  let seen: { ref: string; at?: string } | undefined;
+  const r = await buildFromContext({
+    context: { 'a.txt': 'a' },
+    sitefile: 'FROM image ghcr.io/me/theme:1.2 AT /srv/www\nCOPY a.txt /\nEXPORT /\n',
+    fromImage: async (base) => {
+      seen = { ref: base.ref, ...(base.at !== undefined ? { at: base.at } : {}) };
+      return { files: { 'index.html': 'theme', 'bin/run': { bytes: '#!/bin/sh\n', mode: 0o755 }, '.git/HEAD': 'kept', '.sitefileignore': 'index.html\n' }, digest: 'sha256:' + 'a'.repeat(64), name: 'ghcr.io/me/theme:1.2' };
+    },
+  });
+  assert.deepEqual(seen, { ref: 'ghcr.io/me/theme:1.2', at: '/srv/www' });
+  assert.deepEqual(r.output.entries().map(([p, n]) => [p, n.mode.toString(8)]), [['/.git/HEAD', '644'], ['/.sitefileignore', '644'], ['/a.txt', '644'], ['/bin/run', '755'], ['/index.html', '644']]);
+  assert.equal(r.output.entries().find(([p]) => p === '/index.html')![1].origin, `image ghcr.io/me/theme:1.2@sha256:${'a'.repeat(64)}`);
+  await assert.rejects(
+    buildFromContext({ context: { 'a.txt': 'a' }, sitefile: 'FROM image theme:1\nEXPORT /\n', fromImage: async () => ({ files: { '../x': 'x' }, digest: 'sha256:' + 'a'.repeat(64), name: 'theme:1' }) }),
+    (e: unknown) => isSitefileError(e) && e.code === 'E_PATH_ESCAPE',
+  );
+});
+
+test('brotli: a host with a Brotli encoder gets PRECOMPRESS br from it; the core never runs a plugin, hooks or not', async () => {
+  const files = { 'a.html': 'x'.repeat(4000) };
+  const sitefile = 'FROM scratch\nCOPY a.html /\nPRECOMPRESS br / MIN 0\nEXPORT /\n';
+  const r = await buildFromContext({ context: files, sitefile, brotli: () => new Uint8Array([1, 2, 3]) });
+  assert.deepEqual(summary(r.output).find(([p]) => p === '/a.html.br'), ['/a.html.br', '644', Buffer.from([1, 2, 3]).toString('base64')]);
+  // Node's encoder as the hook: the CLI's bytes.
+  const native = await buildFromContext({ context: files, sitefile });
+  const viaHook = await buildFromContext({ context: files, sitefile, brotli: (b) => new Uint8Array(brotliCompressSync(b, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 11, [zlibConstants.BROTLI_PARAM_LGWIN]: 22 } })) });
+  assert.deepEqual(summary(viaHook.output), summary(native.output));
+  // Every hook given, PLUGIN and TOOL are still refused before anything runs.
+  const all: Omit<BuildCoreOptions, 'context'> = { hash: nodeHash, checkExternal: async () => undefined, fromImage: async () => ({ files: {}, digest: 'sha256:' + 'a'.repeat(64), name: 'x' }), brotli: (b) => b };
+  await assert.rejects(buildFromContext({ context: { 'up/up.mjs': 'export default {}' }, sitefile: 'PLUGIN up FROM ./up/up.mjs\nFROM scratch\nEXPORT /\n', ...all }), (e: unknown) => isSitefileError(e) && e.code === 'E_UNSUPPORTED' && /PLUGIN up/.test(e.message));
 });

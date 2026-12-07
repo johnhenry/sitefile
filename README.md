@@ -438,8 +438,9 @@ const { output, warnings } = await buildFromContext({
 });
 ```
 
-IMPORT, PLUGIN, TOOL, `FROM image`, an OCI BASE and `CHECKLINKS --external` need a network, programs or an image
-store, so there they fail with `E_UNSUPPORTED`. The details are in
+What only a host has comes in through optional hooks: `checkExternal` (CHECKLINKS --external), `fromImage` (`FROM
+image`), `brotli` (PRECOMPRESS br) and `hash` (the digests). Without one, and for IMPORT, PLUGIN, TOOL and an OCI BASE,
+the build fails with `E_UNSUPPORTED`; the core never runs a plugin. The details are in
 [docs/CLI.md](docs/CLI.md#building-without-a-file-system-the-build-core).
 
 ## With Docker

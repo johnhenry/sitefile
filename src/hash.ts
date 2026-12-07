@@ -3,6 +3,7 @@
 // used: it is faster. Anywhere else the pure implementations below run; they give the same bytes (test/hash.test.ts
 // compares them with node:crypto), so a build's digests do not depend on the host.
 import { nodeBuiltin } from './builtins.js';
+import { SitefileError } from './errors.js';
 
 interface NodeHash {
   update(data: Uint8Array | string): NodeHash;
@@ -13,14 +14,43 @@ type CreateHash = (algorithm: string) => NodeHash;
 const nodeCreateHash: CreateHash | undefined = nodeBuiltin<{ createHash: CreateHash }>('node:crypto')?.createHash;
 const enc = new TextEncoder();
 
+/**
+ * A host's hash function (the build core's `hash` option): the digest of `bytes`, synchronously, 32 bytes for sha256
+ * and 48 for sha384. Every digest a build computes goes through it while it is in effect.
+ */
+export type HostHash = (algorithm: 'sha256' | 'sha384', bytes: Uint8Array) => Uint8Array;
+
+const LENGTHS = { sha256: 32, sha384: 48 } as const;
+let hostHash: HostHash | undefined;
+
+/**
+ * Put `hash` in effect (undefined: the built-in hashing) and return what was in effect, to restore it. Only the build
+ * core calls this, around a build or an image (`./build-core.ts` keeps two builds with different hashes apart).
+ */
+export function setHostHash(hash: HostHash | undefined): HostHash | undefined {
+  const prev = hostHash;
+  hostHash = hash;
+  return prev;
+}
+
+function viaHost(hash: HostHash, algorithm: 'sha256' | 'sha384', data: Uint8Array | string): Uint8Array {
+  const out = hash(algorithm, typeof data === 'string' ? enc.encode(data) : data);
+  if (!(out instanceof Uint8Array) || out.byteLength !== LENGTHS[algorithm]) {
+    throw new SitefileError('E_TYPE', `the host's hash function returned ${out instanceof Uint8Array ? `${out.byteLength} bytes` : 'no Uint8Array'} for ${algorithm}; it must return the ${LENGTHS[algorithm]}-byte digest`);
+  }
+  return out;
+}
+
 /** SHA-256 of bytes or a string (UTF-8). */
 export function sha256Bytes(data: Uint8Array | string): Uint8Array {
+  if (hostHash) return viaHost(hostHash, 'sha256', data);
   if (nodeCreateHash) return new Uint8Array(nodeCreateHash('sha256').update(data).digest());
   return pureSha256(typeof data === 'string' ? enc.encode(data) : data);
 }
 
 /** SHA-384 of bytes or a string (UTF-8). */
 export function sha384Bytes(data: Uint8Array | string): Uint8Array {
+  if (hostHash) return viaHost(hostHash, 'sha384', data);
   if (nodeCreateHash) return new Uint8Array(nodeCreateHash('sha384').update(data).digest());
   return pureSha512(typeof data === 'string' ? enc.encode(data) : data, true);
 }
@@ -34,7 +64,7 @@ export function toHex(bytes: Uint8Array): string {
 
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
-/** Standard base64 (with padding) of bytes, as `Buffer#toString('base64')` writes it. */
+/** Standard base64 (with padding) of bytes, as Node's base64 encoding writes it. */
 export function toBase64(bytes: Uint8Array): string {
   let out = '';
   let i = 0;
@@ -212,5 +242,5 @@ function pureSha512(data: Uint8Array, is384: boolean): Uint8Array {
   return out;
 }
 
-/** The pure implementations, for the test that compares them with node:crypto. Not a package entry point. */
+/** The pure implementations, for the test that compares them with Node's crypto. Not a package entry point. */
 export const pure = { sha256: pureSha256, sha384: (data: Uint8Array): Uint8Array => pureSha512(data, true), sha512: (data: Uint8Array): Uint8Array => pureSha512(data, false) };
