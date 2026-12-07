@@ -378,9 +378,18 @@ fn is_name(n: &str) -> bool {
 pub struct ServerRegistry {
     pub dir: PathBuf,
     pub store: Store,
+    /// The identity key (crate::identity) of the workers this registry starts; `None`: the
+    /// process's ([`crate::identity::identity_key`]).
+    pub identity_key: Option<[u8; 32]>,
 }
 
 impl ServerRegistry {
+    /// This registry, giving the workers it starts `key` (crate::identity) instead of the process's.
+    pub fn with_identity_key(mut self, key: Option<[u8; 32]>) -> ServerRegistry {
+        self.identity_key = key;
+        self
+    }
+
     pub fn open(store: Option<Store>) -> Result<ServerRegistry> {
         let store = match store {
             Some(s) => s,
@@ -394,7 +403,11 @@ impl ServerRegistry {
             .map_err(|e| {
                 SitefileError::plain(E_SERVER, format!("cannot create '{}': {e}", dir.display()))
             })?;
-        Ok(ServerRegistry { dir, store })
+        Ok(ServerRegistry {
+            dir,
+            store,
+            identity_key: None,
+        })
     }
 
     pub fn state_path(&self, id: &str) -> Result<PathBuf> {
@@ -1798,9 +1811,32 @@ pub fn start_detached(
     if !crate::recipe::is_default(&names) {
         worker.env(crate::recipe::RECIPE_NAMES_ENV, names.join(","));
     }
-    let child = worker.process_group(0).spawn().map_err(|e| {
+    // The identity key (crate::identity): on the worker's stdin, never in its environment or the
+    // record.
+    let key = reg.identity_key.or_else(crate::identity::identity_key);
+    worker
+        .env_remove(crate::identity::KEY_ENV)
+        .env_remove(crate::identity::KEY_FROM_ENV);
+    if key.is_some() {
+        worker
+            .env(crate::identity::KEY_FROM_ENV, "stdin")
+            .stdin(std::process::Stdio::piped());
+    }
+    let mut child = worker.process_group(0).spawn().map_err(|e| {
         SitefileError::plain(E_SERVER, format!("cannot start the server process: {e}"))
     })?;
+    if let (Some(k), Some(mut stdin)) = (key, child.stdin.take()) {
+        // A write that fails (the worker is gone already) shows as the worker's own failure.
+        let _ = std::io::Write::write_all(
+            &mut stdin,
+            format!(
+                "{}\n",
+                crate::identity::key_hex(&crate::identity::server_key(&k, &state.id))
+            )
+            .as_bytes(),
+        );
+        // Dropped: the worker reads to the end.
+    }
     let child = std::cell::RefCell::new(child);
     let result = await_ready(
         || reg.read(&state.id),

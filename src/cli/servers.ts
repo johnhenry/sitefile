@@ -1,3 +1,4 @@
+import { SERVER_KEY_ENV, SERVER_KEY_FROM_ENV, serverIdentityKey, serverKeyFor, serverKeyHex } from '../identity.js';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -26,6 +27,18 @@ import { pollOption, watchLoop } from './watch.js';
 import { CLEAR, KEYS_HELP, KEYS_HINT, openBrowser, openUrl, qrText, readKeys, serveUrls, urlsText } from './serve-keys.js';
 
 const WORKER = fileURLToPath(new URL('./serve-worker.js', import.meta.url));
+
+/**
+ * A worker's environment: this process's, its store and its recipe names. The identity key (src/identity.ts) is
+ * never in it: with `key`, only `$SITEFILE_SERVER_KEY_FROM=stdin`, and the key goes to the worker's stdin.
+ */
+function workerEnv(home: string, key: Uint8Array | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SITEFILE_HOME: home, ...(isDefaultRecipeNames(recipeNames()) ? {} : { [RECIPE_NAMES_ENV]: recipeNames().join(',') }) };
+  delete env[SERVER_KEY_ENV];
+  delete env[SERVER_KEY_FROM_ENV];
+  if (key !== undefined) env[SERVER_KEY_FROM_ENV] = 'stdin';
+  return env;
+}
 
 /** `-p` value: `port`, `host:port` or `[v6]:port`. Default bind is 127.0.0.1 with a free port. */
 export function parsePublish(spec: string | undefined): { host: string; port: number } {
@@ -165,12 +178,18 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 /** Spawn the detached worker for `state` and wait until it listens (or fails). */
 async function startDetached(reg: ServerRegistry, state: ServerState): Promise<ServerState> {
   const log = await fs.open(state.logFile, 'a', 0o600);
+  const key = reg.identityKey ?? serverIdentityKey();
   const child = spawn(process.execPath, [WORKER, state.id], {
     detached: true,
-    stdio: ['ignore', log.fd, log.fd],
+    stdio: [key === undefined ? 'ignore' : 'pipe', log.fd, log.fd],
     // The recipe names of this process reach the worker, which is another process.
-    env: { ...process.env, SITEFILE_HOME: reg.store.home, ...(isDefaultRecipeNames(recipeNames()) ? {} : { [RECIPE_NAMES_ENV]: recipeNames().join(',') }) },
+    env: workerEnv(reg.store.home, key),
   });
+  if (key !== undefined && child.stdin) {
+    // A write that fails (the worker is gone already) shows as the worker's own failure.
+    child.stdin.on('error', () => {});
+    child.stdin.end(`${serverKeyHex(serverKeyFor(key, state.id))}\n`);
+  }
   await log.close();
   let exited = false;
   child.once('exit', () => (exited = true));

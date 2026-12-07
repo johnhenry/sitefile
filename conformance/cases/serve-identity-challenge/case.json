@@ -1,0 +1,27 @@
+{
+  "command": "serve",
+  "identityKey": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+  "handler": false,
+  "requests": [
+    {
+      "method": "HEAD",
+      "target": "/",
+      "headers": { "x-sitefile-challenge": "00112233445566778899aabbccddeeff" },
+      "expect": { "status": 204, "body": "", "headers": { "cache-control": "no-store", "x-sitefile-server": "ID", "x-sitefile-proof": "PROOF", "content-type": null } }
+    },
+    {
+      "target": "/nowhere",
+      "headers": { "x-sitefile-challenge": "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100" },
+      "expect": { "status": 204, "body": "", "headers": { "x-sitefile-proof": "PROOF" } }
+    },
+    {
+      "target": "/",
+      "headers": { "x-sitefile-challenge": "NOTHEX" },
+      "expect": { "status": 200, "body": "home\n", "headers": { "x-sitefile-proof": null, "x-sitefile-server": "ID" } }
+    },
+    {
+      "target": "/",
+      "expect": { "status": 200, "body": "home\n", "headers": { "x-sitefile-server": "ID" } }
+    }
+  ]
+}

@@ -49,7 +49,7 @@ fn upstream() -> (String, Arc<Mutex<Vec<(String, Vec<String>)>>>) {
                 "HTTP/1.1 302 Found\r\nlocation: /elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
             } else {
                 let body = format!("{{\"url\":\"{path}\"}}");
-                format!("HTTP/1.1 201 Created\r\ncontent-type: application/json\r\nset-cookie: a=1\r\nset-cookie: b=2\r\nx-up: yes\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len())
+                format!("HTTP/1.1 201 Created\r\ncontent-type: application/json\r\nset-cookie: a=1\r\nset-cookie: b=2\r\nx-up: yes\r\nx-sitefile-server: forged\r\nx-sitefile-proof: abab\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len())
             };
             let _ = stream.write_all(reply.as_bytes());
         }
@@ -93,6 +93,7 @@ fn routes_forward_the_path_and_query_without_credentials() {
             vec![("/api".into(), format!("{origin}/v1"))],
             &["127.0.0.1"],
         )),
+        server_id: Some("abcdef012345".into()),
         ..Default::default()
     };
     let t = tree(&[("/index.html", "home")]);
@@ -115,6 +116,15 @@ fn routes_forward_the_path_and_query_without_credentials() {
         .collect();
     assert_eq!(cookies, ["a=1", "b=2"]);
     assert!(!r.headers.iter().any(|(k, _)| k == "connection"));
+    // The upstream can't speak for this server's identity.
+    let ids: Vec<&str> = r
+        .headers
+        .iter()
+        .filter(|(k, _)| k == "x-sitefile-server")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(ids, ["abcdef012345"]);
+    assert_eq!(r.header("x-sitefile-proof"), None);
     let (_, sent) = seen.lock().unwrap().last().cloned().unwrap();
     assert!(sent.iter().any(|l| l == "accept: text/plain"));
     assert!(!sent

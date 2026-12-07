@@ -1,3 +1,7 @@
+import { CHALLENGE_HEADER, PROOF_HEADER, canonicalAddress, identityProof, isChallenge } from './identity.js';
+
+/** Printable ASCII with no space at either end: what a header value can carry as it is (Rust `is_header_text`). */
+const isHeaderText = (v: string): boolean => /^[\x20-\x7e]*$/.test(v) && !v.startsWith(' ') && !v.endsWith(' ');
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -101,6 +105,8 @@ export interface ServeProxy {
  * path answers) and the adapter's own, which need a socket or Node.
  */
 export interface SiteServerOptions extends Omit<SiteCoreOptions, 'proxy' | 'injectReload' | 'operator'> {
+  /** The key of identity proofs (`x-sitefile-challenge`, src/identity.ts): only a detached worker given `$SITEFILE_SERVER_KEY` has one. */
+  readonly identityKey?: Uint8Array;
   /** Proxy rules (`_redirects` status 200 to a URL) and `--proxy` routes; without this every proxy rule is refused. */
   readonly proxy?: ServeProxy;
   /** One access-log line per request: `METHOD /path STATUS BYTES MSms`. */
@@ -859,6 +865,22 @@ export function createHandlerServer(respond: SiteResponder, options: SiteServerO
   /** Connections over --max-connections-per-ip: they get one 503. */
   const busy = new WeakSet<object>();
   const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
+    // An identity proof (src/identity.ts): answered here, before IP rules, authentication or routing, and never
+    // logged. The proof is bound to this connection's two ends. Over the connection cap it is answered and the
+    // connection closed, as the Rust listener does.
+    const challenge = req.headers[CHALLENGE_HEADER];
+    const serverEnd = canonicalAddress(req.socket.localAddress ?? '', req.socket.localPort ?? 0);
+    const clientEnd = canonicalAddress(req.socket.remoteAddress ?? '', req.socket.remotePort ?? 0);
+    if (options.identityKey !== undefined && isChallenge(challenge) && serverEnd !== undefined && clientEnd !== undefined) {
+      const id = options.serverId ?? '';
+      const h: Record<string, string> = { 'cache-control': 'no-store' };
+      if (id !== '' && isHeaderText(id)) h['x-sitefile-server'] = id;
+      h[PROOF_HEADER] = identityProof(options.identityKey, id, challenge, serverEnd, clientEnd);
+      if (busy.has(req.socket)) h.connection = 'close';
+      res.writeHead(204, h);
+      res.end();
+      return;
+    }
     const started = process.hrtime.bigint();
     const method = req.method ?? 'GET';
     /** A non-loopback client of a server with client info: its address and device go into the access log. */
