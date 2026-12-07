@@ -167,7 +167,7 @@ test('serve -d: the worker gets the key on stdin from the starting process, not 
   assert.ok(a.text.toLowerCase().includes(`x-sitefile-proof: ${identityProof(serverKeyFor(parseServerKey(hex)!, s.id), s.id, challenge, a.server, a.client)}\r\n`), a.text);
   // Not in the worker's environment, which the user's other processes can read.
   const environ = await fs.readFile(`/proc/${s.pid}/environ`, 'latin1').catch(() => execFileSync('ps', ['eww', '-o', 'command=', '-p', String(s.pid)], { encoding: 'latin1' }));
-  assert.match(environ, /serve-worker/);
+  assert.match(environ, /SITEFILE_HOME=/);
   assert.ok(!environ.includes(hex), "the key is in the worker's environment");
   const record = await fs.readFile(path.join(h, 'servers', `${s.id}.json`), 'utf8');
   assert.ok(!record.includes(hex), 'the key is not in the record');

@@ -85,7 +85,7 @@ fn a_detached_worker_proves_its_identity_with_the_key_it_was_given() {
                 .unwrap();
             String::from_utf8_lossy(&o.stdout).to_string()
         });
-    assert!(environ.contains("__serve-worker"), "{environ}");
+    assert!(environ.contains("SITEFILE_HOME="), "{environ}");
     assert!(
         !environ.contains(&hex),
         "the key is in the worker's environment"
