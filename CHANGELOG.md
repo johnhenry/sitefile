@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #PRNUM). A
+  process that starts detached servers can give them a 32-byte key (`$SITEFILE_SERVER_KEY`, 64 hex digits, or
+  `setServerIdentityKey` / `sitefile::identity::set_identity_key`, or per store `ServerRegistry.identityKey` /
+  `ServerRegistry::with_identity_key`); the worker takes it out of its environment and
+  never records or prints it. With a key, a request carrying `x-sitefile-challenge: <hex>` is answered by the
+  listener, before IP rules, authentication or routing, with `204` and `x-sitefile-proof`, an HMAC-SHA256 over the
+  server's ID, the challenge and the connection's two ports, so a client can check that the server on the other
+  end of this very connection is the one it means before it sends a request there (a relayed challenge yields a
+  proof for the relay's connection). It is not access-logged. Without a key the header is ignored. `_headers` lines
+  setting `x-sitefile-server` or `x-sitefile-proof` are now ignored like the other headers the server sets itself
+  (before, a site could send another server's ID). Both implementations, with a shared test vector
+  (`test/fixtures/identity-proof.json`) and the conformance case `serve-identity-headers`; docs/CLI.md (`-d`).
+
 - **wasmtime 36 LTS, and WebAssembly resources bounded per call and per server** (johnhenry/sitefile#387, PR
   #388, commit 1a200e8). The Rust port moves from wasmtime 29.0.1, which has published advisories with no 29.x fix (among them
   RUSTSEC-2026-0096, a Cranelift miscompile on aarch64 that allows a sandbox escape), to 36.0.24, the newest patch of

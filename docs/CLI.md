@@ -1956,7 +1956,22 @@ on disk after the server started answers `500` for the entries that changed (`se
   has recorded its pid and port (a failure to start is reported with the worker's error and leaves no entry).
   `servers` never trusts the file alone: **running** means the pid is alive *and* the port answers with this server's
   `x-sitefile-server: <id>` header; anything else shows as **exited**. IDs are 12 hex digits, names are unique
-  (auto names look like `site-1a2b3c`).
+  (auto names look like `site-1a2b3c`). The header names a server but does not prove it: a site's `_headers`
+  cannot set `x-sitefile-server` or `x-sitefile-proof` (the line is ignored with "the server sets this header
+  itself"), but anything that can answer the port could send it.
+- **Identity proofs.** A client that must know it is talking to one particular detached server (a program that
+  proxies to it, say) gives the process that starts it a 32-byte key: `$SITEFILE_SERVER_KEY` (64 hex digits) in
+  that process's environment, or `setServerIdentityKey(key)` (Rust: `sitefile::identity::set_identity_key`) in a
+  program that embeds sitefile (for one store only: `ServerRegistry.identityKey`, Rust
+  `ServerRegistry::with_identity_key`). Every worker it starts (`serve -d`, `server restart`, `up`) gets the key in its
+  environment, takes it out before anything else runs, and never writes it to its record, its log or `servers`
+  output. A request to such a worker with `x-sitefile-challenge: <32 to 128 lowercase hex digits>` is answered by
+  the listener itself, before IP rules, authentication or routing, and is not logged: `204` with
+  `x-sitefile-server: <id>` and `x-sitefile-proof: <hex HMAC-SHA256 of the key>` over
+  `sitefile-identity/1\n<id>\n<challenge>\n<server port>\n<client port>`, the ports being that connection's
+  two ends. The client checks the proof and sends its real request **on the same connection** (keep-alive): a
+  program that relays the challenge to the real server gets a proof for its own connection's ports, which does
+  not match. A worker without a key ignores the header. `test/fixtures/identity-proof.json` is a test vector.
 - **`runtime`** (johnhenry/sitefile#373) says what kind of worker serves a record. sitefile's own worker writes
   `"runtime": "site"` (a files-and-rules server), and a record without the field, as older versions wrote it, is
   read as `site`: nothing is migrated. `servers --json` and `ps --json` include it (`ps --json`: `null` for a row

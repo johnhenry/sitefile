@@ -1,0 +1,23 @@
+{
+  "command": "serve",
+  "log": true,
+  "expectLog": [
+    "warning: _headers:2: ignored: the server sets this header itself",
+    "warning: _headers:3: ignored: the server sets this header itself"
+  ],
+  "requests": [
+    {
+      "target": "/",
+      "expect": {
+        "status": 200,
+        "body": "home\n",
+        "headers": { "x-other": "ok", "x-sitefile-server": null, "x-sitefile-proof": null }
+      }
+    },
+    {
+      "target": "/",
+      "headers": { "x-sitefile-challenge": "00112233445566778899aabbccddeeff" },
+      "expect": { "status": 200, "headers": { "x-sitefile-proof": null } }
+    }
+  ]
+}

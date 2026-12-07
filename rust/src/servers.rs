@@ -378,9 +378,18 @@ fn is_name(n: &str) -> bool {
 pub struct ServerRegistry {
     pub dir: PathBuf,
     pub store: Store,
+    /// The identity key (crate::identity) of the workers this registry starts; `None`: the
+    /// process's ([`crate::identity::identity_key`]).
+    pub identity_key: Option<[u8; 32]>,
 }
 
 impl ServerRegistry {
+    /// This registry, giving the workers it starts `key` (crate::identity) instead of the process's.
+    pub fn with_identity_key(mut self, key: Option<[u8; 32]>) -> ServerRegistry {
+        self.identity_key = key;
+        self
+    }
+
     pub fn open(store: Option<Store>) -> Result<ServerRegistry> {
         let store = match store {
             Some(s) => s,
@@ -394,7 +403,11 @@ impl ServerRegistry {
             .map_err(|e| {
                 SitefileError::plain(E_SERVER, format!("cannot create '{}': {e}", dir.display()))
             })?;
-        Ok(ServerRegistry { dir, store })
+        Ok(ServerRegistry {
+            dir,
+            store,
+            identity_key: None,
+        })
     }
 
     pub fn state_path(&self, id: &str) -> Result<PathBuf> {
@@ -1798,6 +1811,11 @@ pub fn start_detached(
     if !crate::recipe::is_default(&names) {
         worker.env(crate::recipe::RECIPE_NAMES_ENV, names.join(","));
     }
+    // The identity key of this process (crate::identity), never written to the record.
+    match reg.identity_key.or_else(crate::identity::identity_key) {
+        Some(k) => worker.env(crate::identity::KEY_ENV, crate::identity::key_hex(&k)),
+        None => worker.env_remove(crate::identity::KEY_ENV),
+    };
     let child = worker.process_group(0).spawn().map_err(|e| {
         SitefileError::plain(E_SERVER, format!("cannot start the server process: {e}"))
     })?;

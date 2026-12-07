@@ -183,6 +183,8 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$/;
 
 export class ServerRegistry {
   readonly dir: string;
+  /** The identity key (src/identity.ts) of the workers this registry starts; `undefined`: the process's. */
+  identityKey: Uint8Array | undefined;
   private constructor(readonly store: Store) {
     this.dir = path.join(store.home, 'servers');
   }

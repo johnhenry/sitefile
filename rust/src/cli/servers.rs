@@ -1784,6 +1784,7 @@ fn serve_watch(v: &Parsed) -> Result<i32> {
             dev_not_found: !is_wildcard(&bind.host),
             country: country.clone(),
             server_id: None,
+            identity_key: None,
             live_reload: Some(live.clone()),
             last_modified: Some(Arc::new({
                 let built_at = built_at.clone();
@@ -2192,6 +2193,8 @@ fn watch_build(w: WatchedBuild) {
 
 /// `sitefile __serve-worker <id>`: the detached server process.
 pub fn serve_worker(id: &str) -> i32 {
+    // Out of the environment before anything else runs (crate::identity).
+    let identity_key = crate::identity::take_key_from_env();
     let reg = match ServerRegistry::open(None) {
         Ok(r) => r,
         Err(e) => {
@@ -2416,6 +2419,7 @@ pub fn serve_worker(id: &str) -> i32 {
                 country: state.country.clone(),
                 log: Some(log),
                 server_id: Some(id.to_string()),
+                identity_key,
                 live_reload: live.clone(),
                 last_modified: Some(Arc::new({
                     let modified = modified.clone();

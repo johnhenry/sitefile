@@ -1,3 +1,4 @@
+import { SERVER_KEY_ENV, serverIdentityKey, serverKeyHex } from '../identity.js';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -26,6 +27,15 @@ import { pollOption, watchLoop } from './watch.js';
 import { CLEAR, KEYS_HELP, KEYS_HINT, openBrowser, openUrl, qrText, readKeys, serveUrls, urlsText } from './serve-keys.js';
 
 const WORKER = fileURLToPath(new URL('./serve-worker.js', import.meta.url));
+
+/** A worker's environment: this process's, its store, its recipe names, and the identity key (src/identity.ts) or none. */
+function workerEnv(home: string, registryKey: Uint8Array | undefined): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, SITEFILE_HOME: home, ...(isDefaultRecipeNames(recipeNames()) ? {} : { [RECIPE_NAMES_ENV]: recipeNames().join(',') }) };
+  delete env[SERVER_KEY_ENV];
+  const key = registryKey ?? serverIdentityKey();
+  if (key !== undefined) env[SERVER_KEY_ENV] = serverKeyHex(key);
+  return env;
+}
 
 /** `-p` value: `port`, `host:port` or `[v6]:port`. Default bind is 127.0.0.1 with a free port. */
 export function parsePublish(spec: string | undefined): { host: string; port: number } {
@@ -169,7 +179,7 @@ async function startDetached(reg: ServerRegistry, state: ServerState): Promise<S
     detached: true,
     stdio: ['ignore', log.fd, log.fd],
     // The recipe names of this process reach the worker, which is another process.
-    env: { ...process.env, SITEFILE_HOME: reg.store.home, ...(isDefaultRecipeNames(recipeNames()) ? {} : { [RECIPE_NAMES_ENV]: recipeNames().join(',') }) },
+    env: workerEnv(reg.store.home, reg.identityKey),
   });
   await log.close();
   let exited = false;

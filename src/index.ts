@@ -5,6 +5,7 @@ export { validate, parseProgram } from './language/validate.js';
 export { plan, type Plan, type Operation, type ImportSpec, type SourceRef } from './planner.js';
 export { build, buildToDirectory, planBuild, loadProgram, type BuildOptions, type BuildResult } from './executor.js';
 export { DEFAULT_RECIPE_NAMES, setRecipeNames, recipeNames, resolveRecipe } from './recipe.js';
+export { CHALLENGE_HEADER, PROOF_HEADER, SERVER_KEY_ENV, identityProof, isChallenge, parseServerKey, serverIdentityKey, setServerIdentityKey } from './identity.js';
 export { exportDirectory } from './exporter.js';
 export { BuildMemo, type MemoStats } from './memo.js';
 export { Profiler } from './profile.js';
