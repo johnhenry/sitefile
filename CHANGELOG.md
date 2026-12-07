@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **The build core: `sitefile build` with no file system** (johnhenry/sitefile#382, PR #PRNUM). A new package entry,
+- **The build core: `sitefile build` with no file system** (johnhenry/sitefile#382, PR #385, commit b7ff1f0). A new package entry,
   `@johnhenry/sitefile/build-core`, builds a recipe from files the host passes in (`buildFromContext({ context,
   sitefile?, buildArgs?, target? })`, paths to bytes and modes) and packs the output as the OCI image `--format oci`
   writes (`ociImage(result, options)`), with no `node:` module or package in its module graph: a web page or a service
