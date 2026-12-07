@@ -215,7 +215,9 @@ async function build(options: BuildCoreOptions): Promise<BuildCoreResult> {
   const { source, label } = await recipeOf(context, options);
   const full = planProgram(parseProgram(source, label), options.buildArgs ?? {});
   const p = options.target === undefined ? full : targetPlan(full, options.target);
-  checkSupported(full, label);
+  // The targeted plan: `targetPlan` keeps every IMPORT, PLUGIN and TOOL (the CLI resolves and checks them all with
+  // --target too), so a declaration only later stages use is refused here as the CLI would still need it.
+  checkSupported(p, label);
   const warnings: string[] = [];
   const warn = (m: string): void => {
     warnings.push(m);

@@ -269,6 +269,25 @@ test('what needs a host the build core does not have fails with E_UNSUPPORTED, a
   assert.throws(() => ociImage(r), (e: unknown) => isSitefileError(e) && e.code === 'E_UNSUPPORTED');
 });
 
+test('with a target, IMPORT, PLUGIN and TOOL of later stages are still needed, by the CLI build and by the core', async () => {
+  const recipes = [
+    'IMPORT data FROM ./missing.json\nFROM scratch AS first\nCOPY a.txt /\nFROM first\nRENDER <<T TO /x.html\n${data}\nT\nEXPORT /\n',
+    'PLUGIN up FROM ./up/up.mjs\nFROM scratch AS first\nCOPY a.txt /\nFROM first\nEXPORT /\n',
+  ];
+  for (const sitefile of recipes) {
+    const files = { 'a.txt': ['a', 0o644], 'up/up.mjs': ['export default {}', 0o644], Sitefile: [sitefile, 0o644] } as Record<string, [string, number]>;
+    const ctx = await writeContext(files);
+    // The CLI resolves the import (missing: E_NOT_FOUND) and checks the plugin (not allowed) though `first` uses neither.
+    const cli = await outcome(() => build({ contextDir: ctx, label: 'Sitefile', lockfile: false, target: 'first' }));
+    assert.ok(!cli.ok && ['E_NOT_FOUND', 'E_UNSUPPORTED'].includes(cli.code), JSON.stringify(cli));
+    const core = await outcome(() => buildFromContext({ context: { 'a.txt': 'a', 'up/up.mjs': 'export default {}' }, sitefile, target: 'first' }));
+    assert.ok(!core.ok && core.code === 'E_UNSUPPORTED' && /Sitefile:1 (IMPORT data|PLUGIN up)/.test(core.message), JSON.stringify(core));
+  }
+  // Without them the target builds.
+  const r = await buildFromContext({ context: { 'a.txt': 'a' }, sitefile: 'FROM scratch AS first\nCOPY a.txt /\nFROM first\nEXPORT /\n', target: 'first' });
+  assert.deepEqual(r.output.entries().map(([p]) => p), ['/a.txt']);
+});
+
 test('the context: paths are checked and normalized, a recipe is found by name, and planRecipe plans without building', async () => {
   const bad = async (context: BuildCoreOptions['context'], code: string): Promise<void> => {
     await assert.rejects(buildFromContext({ context, sitefile: 'FROM scratch\nEXPORT /\n' }), (e: unknown) => isSitefileError(e) && e.code === code);
