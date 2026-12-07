@@ -224,6 +224,7 @@ const CASES: Case[] = [
   { name: 'a path escaping the context', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY ../secret /\nEXPORT /\n' } },
   { name: 'names that differ only in case', files: { ...SITE, 'public/A.txt': 'a', 'public/sub/a.txt': 'b', Sitefile: 'FROM scratch\nCOPY public/ /\nCOPY public/sub/a.txt /a.txt\nEXPORT /\n' } },
   { name: 'an empty export warns', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY public/ /\nEXPORT /nothing-here\n' } },
+  { name: 'a .sitefileignore with a byte order mark (kept, as the CLI reads it: part of the first rule)', files: { ...SITE, 'public/secret.txt': 's', 'public/other.txt': 'o', '.sitefileignore': '\uFEFFpublic/secret.txt\npublic/other.txt\n', Sitefile: 'FROM scratch\nCOPY public/ /\nEXPORT /\n' } },
   { name: 'CHECKLINKS (internal links)', files: { ...SITE, 'public/broken.html': page('Broken', '<a href="/nope.html">x</a>'), Sitefile: 'FROM scratch\nCOPY public/ /\nCHECKLINKS --warn\nEXPORT /\n' } },
 ];
 

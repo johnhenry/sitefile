@@ -78,7 +78,8 @@ export class MemoryContext {
     let rules = IgnoreRules.empty;
     if (dirs.has(SITEFILEIGNORE_NAME)) throw new SitefileError('E_UNSUPPORTED_FILE', `'${SITEFILEIGNORE_NAME}' is not a regular file`);
     const ignoreFile = out.get(SITEFILEIGNORE_NAME);
-    if (ignoreFile && options.sitefileignore !== false) rules = IgnoreRules.parse(nfc(new TextDecoder().decode(ignoreFile.bytes)));
+    // As LocalContext reads it (`readFile(…, 'utf8')`): a byte order mark is kept, so it is part of the first rule.
+    if (ignoreFile && options.sitefileignore !== false) rules = IgnoreRules.parse(nfc(new TextDecoder('utf-8', { ignoreBOM: true }).decode(ignoreFile.bytes)));
     return new MemoryContext(out, dirs, ignore, rules);
   }
 
