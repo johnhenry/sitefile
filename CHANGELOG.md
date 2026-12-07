@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #PRNUM). A
+- **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #389, commit 8dbc245). A
   process that starts detached servers can give them a 32-byte key (`$SITEFILE_SERVER_KEY`, 64 hex digits, or
   `setServerIdentityKey` / `sitefile::identity::set_identity_key`, or per store `ServerRegistry.identityKey` /
   `ServerRegistry::with_identity_key`); the worker takes it out of its environment and
