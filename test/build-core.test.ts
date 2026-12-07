@@ -437,3 +437,38 @@ test('brotli: a host with a Brotli encoder gets PRECOMPRESS br from it; the core
   const all: Omit<BuildCoreOptions, 'context'> = { hash: nodeHash, checkExternal: async () => undefined, fromImage: async () => ({ files: {}, digest: 'sha256:' + 'a'.repeat(64), name: 'x' }), brotli: (b) => b };
   await assert.rejects(buildFromContext({ context: { 'up/up.mjs': 'export default {}' }, sitefile: 'PLUGIN up FROM ./up/up.mjs\nFROM scratch\nEXPORT /\n', ...all }), (e: unknown) => isSitefileError(e) && e.code === 'E_UNSUPPORTED' && /PLUGIN up/.test(e.message));
 });
+
+test('hash: the library build() never runs while a build core build with a host hash does, so its digests are its own', async () => {
+  const files = Object.fromEntries(Object.entries(HOOK_SITE).map(([p, v]) => [p, [v, 0o644] as [string, number]]));
+  const ctx = await writeContext(files);
+  const lib = () => build({ contextDir: ctx, label: 'Sitefile', lockfile: false });
+  const digests = (r: { output: { entries(): Array<[string, { bytes: Uint8Array; mode: number; digest: string }]> } }) => r.output.entries().map(([p, n]) => [p, n.digest, Buffer.from(n.bytes).toString('base64')]);
+  const solo = digests(await lib());
+  // A hooked core build held mid-build (in its CHECKLINKS --external probe) while the library build starts.
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  let entered!: () => void;
+  const inside = new Promise<void>((r) => (entered = r));
+  const hooked = buildFromContext({
+    context: { ...HOOK_SITE, 'public/ext.html': '<a href="https://example.com/">x</a>' },
+    sitefile: HOOK_SITE.Sitefile!.replace('EXPORT /', 'CHECKLINKS --warn --external\nEXPORT /'),
+    hash: wrongHash,
+    checkExternal: async () => (entered(), await gate, undefined),
+  });
+  await inside;
+  let libDone = false;
+  const during = lib().then((r) => ((libDone = true), r));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(libDone, false, 'the library build waits for the hooked one');
+  release();
+  const [h, l] = await Promise.all([hooked, during]);
+  assert.deepEqual(digests(l), solo);
+  for (const [, n] of h.output.entries()) assert.equal(n.digest, 'sha256:' + hex(wrongHash('sha256', n.bytes)));
+  // Started together, in either order, many times: each keeps its own hashing.
+  for (let i = 0; i < 3; i++) {
+    const [a, b, c, d] = await Promise.all([lib(), buildFromContext({ context: HOOK_SITE, hash: wrongHash }), lib(), buildFromContext({ context: HOOK_SITE, hash: wrongHash })]);
+    assert.deepEqual(digests(a), solo);
+    assert.deepEqual(digests(c), solo);
+    for (const r of [b, d]) for (const [, n] of r.output.entries()) assert.equal(n.digest, 'sha256:' + hex(wrongHash('sha256', n.bytes)));
+  }
+});

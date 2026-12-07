@@ -180,9 +180,11 @@ const image = ociImage(result, { title: 'site' });   // what `--format oci` writ
   `subtle.digest` cannot be used). It is used for every digest of the build (file and tree digests, FINGERPRINT names,
   `integrity`, CSP hashes, PRECACHE revisions) and by `ociImage` for that result (`ociImage`'s own `hash` option wins).
   The output is the CLI's only when it computes those digests. The hash in effect is one per loaded module, so a build
-  with `hash` runs alone: other `buildFromContext` calls wait for it, and builds without one run together. Code outside
-  the core that hashes while such a build awaits (the CLI's `build()` in the same process, a later `tree.digest()`)
-  uses whichever hash is in effect at that moment, so keep it out of the same process or call it after.
+  with `hash` runs alone: every other build in the package waits for it (`buildFromContext` without one, the library's
+  `build()`, `buildToDirectory()`, `extractArchive()` and the image attestations), and those run together otherwise,
+  each with the built-in hashing. What hashes synchronously outside a build cannot wait: a `Tree` you make or call
+  `digest()` on yourself, or the site handler's ETags, while a build with `hash` is in progress would use that hash,
+  so do those between builds (or give `hash` in a process that does nothing else).
 - The Rust crate has no such entry: it builds from a folder (see docs/RUST.md, "Known differences").
 
 ## Network: proxy, host rules and timeouts

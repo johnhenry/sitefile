@@ -24,13 +24,69 @@ const LENGTHS = { sha256: 32, sha384: 48 } as const;
 let hostHash: HostHash | undefined;
 
 /**
- * Put `hash` in effect (undefined: the built-in hashing) and return what was in effect, to restore it. Only the build
- * core calls this, around a build or an image (`./build-core.ts` keeps two builds with different hashes apart).
+ * Who may hash while a host's hash is in effect. A build that puts one in effect holds the lock alone ({@link
+ * withHostHash}); every other build in the package (the library `build()` and the build core without a `hash`)
+ * holds it shared ({@link sharedHashing}), so neither runs while the other's digests would be wrong. Shared holders
+ * never wait for a queued exclusive one, so a shared build may nest another (`buildToDirectory` calls `build`); an
+ * exclusive holder waits until no shared one is left.
  */
-export function setHostHash(hash: HostHash | undefined): HostHash | undefined {
+class HashLock {
+  private readers = 0;
+  private writer = false;
+  private waiters: Array<() => void> = [];
+
+  async run<T>(alone: boolean, fn: () => Promise<T>): Promise<T> {
+    while (this.writer || (alone && this.readers > 0)) await new Promise<void>((wake) => this.waiters.push(wake));
+    if (alone) this.writer = true;
+    else this.readers++;
+    try {
+      return await fn();
+    } finally {
+      if (alone) this.writer = false;
+      else this.readers--;
+      const woken = this.waiters;
+      this.waiters = [];
+      for (const wake of woken) wake();
+    }
+  }
+}
+
+const lock = new HashLock();
+
+/** Run an asynchronous build with the built-in hashing: it waits while a build with a host's hash runs. */
+export function sharedHashing<T>(fn: () => Promise<T>): Promise<T> {
+  return lock.run(false, fn);
+}
+
+/**
+ * Run an asynchronous build with `hash` in effect for all of it (each await included), alone: other builds wait,
+ * and the built-in hashing is back when it settles, however it settles. Undefined `hash`: {@link sharedHashing}.
+ */
+export function withHostHash<T>(hash: HostHash | undefined, fn: () => Promise<T>): Promise<T> {
+  if (hash === undefined) return sharedHashing(fn);
+  return lock.run(true, async () => {
+    const prev = hostHash;
+    hostHash = hash;
+    try {
+      return await fn();
+    } finally {
+      hostHash = prev;
+    }
+  });
+}
+
+/**
+ * `fn` with `hash` in effect (undefined: the built-in hashing), synchronously, restored after however it ends. Nothing
+ * else runs while it does, so it needs no lock (the build core's `ociImage`).
+ */
+export function withHostHashSync<T>(hash: HostHash | undefined, fn: () => T): T {
   const prev = hostHash;
   hostHash = hash;
-  return prev;
+  try {
+    return fn();
+  } finally {
+    hostHash = prev;
+  }
 }
 
 function viaHost(hash: HostHash, algorithm: 'sha256' | 'sha384', data: Uint8Array | string): Uint8Array {

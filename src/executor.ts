@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isSitefileError, needsPlugin, needsTool, SitefileError, type SourceSpan } from './errors.js';
 import { sha256 } from './digest.js';
+import { sharedHashing } from './hash.js';
 import type { ExportFormat, OciCompression, Program } from './language/ast.js';
 import { parseProgram } from './language/validate.js';
 import { basenameVirtual, normalizeVirtual } from './paths.js';
@@ -276,7 +277,12 @@ export async function checkPlanPins(options: BuildOptions, p: Plan): Promise<voi
 }
 
 /** Run a build in memory. */
-export async function build(options: BuildOptions): Promise<BuildResult> {
+export function build(options: BuildOptions): Promise<BuildResult> {
+  // With the built-in hashing: never while a build core build with a host's hash runs (src/hash.ts).
+  return sharedHashing(() => buildUnlocked(options));
+}
+
+async function buildUnlocked(options: BuildOptions): Promise<BuildResult> {
   // Build secrets never appear in a warning or an error, even when a server echoes one back.
   if (options.secrets?.size) {
     const secrets = options.secrets;
@@ -716,7 +722,14 @@ export interface ExportedBuild extends BuildResult {
  * Build, then write the exported tree to `outDir`: a directory for the
  * `directory` format, a single file for zip, tar, tgz and wbn.
  */
-export async function buildToDirectory(
+export function buildToDirectory(
+  options: BuildOptions & ExportTarget & { readonly outDir: string; readonly force?: boolean },
+): Promise<ExportedBuild> {
+  // The export hashes too (the OCI image, the file digest): all of it with the built-in hashing.
+  return sharedHashing(() => buildToDirectoryUnlocked(options));
+}
+
+async function buildToDirectoryUnlocked(
   options: BuildOptions & ExportTarget & { readonly outDir: string; readonly force?: boolean },
 ): Promise<ExportedBuild> {
   const result = await build(options);
@@ -809,7 +822,16 @@ async function exportBuild(
  * The attestations (`--provenance`, `--sbom`) of an image built from `result`: in-toto statements
  * whose subject is the image manifest. They never change the image itself.
  */
-export async function imageAttestations(
+export function imageAttestations(
+  result: BuildResult,
+  img: Pick<OciImage, 'manifestDigest' | 'manifestBytes' | 'configBytes' | 'root'> & { readonly mediaType?: string },
+  options: Pick<BuildOptions, 'contextDir' | 'sitefile' | 'label' | 'buildArgs' | 'platform'>,
+  request: AttestRequest,
+): Promise<Referrer[]> {
+  return sharedHashing(() => attestationsUnlocked(result, img, options, request));
+}
+
+async function attestationsUnlocked(
   result: BuildResult,
   img: Pick<OciImage, 'manifestDigest' | 'manifestBytes' | 'configBytes' | 'root'> & { readonly mediaType?: string },
   options: Pick<BuildOptions, 'contextDir' | 'sitefile' | 'label' | 'buildArgs' | 'platform'>,

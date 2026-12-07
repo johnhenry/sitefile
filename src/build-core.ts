@@ -12,7 +12,7 @@ import { parseProgram } from './language/validate.js';
 import { plan as planProgram, targetPlan, type Plan } from './planner.js';
 import { exportedOutput, runStages, sitefileCompression, type ExternalProbe, type FromImage, type StageEnv, type StageRun } from './stages.js';
 import type { ImageStageBase } from './planner.js';
-import { setHostHash, type HostHash } from './hash.js';
+import { withHostHash, withHostHashSync, type HostHash } from './hash.js';
 import { MemoryContext, type ContextFile, type ContextFiles } from './resources/memory.js';
 import { Tree } from './tree.js';
 import { buildOciImage, buildOciIndex, layoutTree, layoutTreeIndex, ociArchive, ociIndexArchive, parsePlatforms, MEDIA } from './oci.js';
@@ -49,7 +49,8 @@ export interface BuildCoreOptions {
    * CSP hashes, PRECACHE revisions, `integrity`) in place of the built-in one, and by {@link ociImage} for this
    * result. Synchronous: `(algorithm, bytes) => digest`, 32 bytes for `'sha256'`, 48 for `'sha384'`. Default: Node's
    * crypto where the host has it, else the core's own SHA-256/384, which give the same bytes. The output matches the
-   * CLI's only when the function computes those digests.
+   * CLI's only when the function computes those digests. A build with `hash` runs alone: the package's other builds
+   * (this one without `hash`, the library `build()`) wait for it (src/hash.ts).
    */
   readonly hash?: HostHash;
   /**
@@ -97,54 +98,8 @@ export interface BuildCoreResult {
 
 const DEFAULT_NAMES = ['Sitefile'];
 
-/**
- * The hash in effect is one per module instance, and a build awaits (its hooks, its reads), so two builds with
- * different hashes must not overlap: a build with a `hash` runs alone, builds without one run together.
- */
-class HashLock {
-  private readers = 0;
-  private writer = false;
-  private readonly queue: Array<{ readonly alone: boolean; readonly go: () => void }> = [];
-
-  async run<T>(alone: boolean, fn: () => Promise<T>): Promise<T> {
-    if (this.queue.length > 0 || !this.free(alone)) await new Promise<void>((go) => this.queue.push({ alone, go }));
-    else this.take(alone);
-    try {
-      return await fn();
-    } finally {
-      if (alone) this.writer = false;
-      else this.readers--;
-      while (this.queue.length > 0 && this.free(this.queue[0]!.alone)) {
-        const next = this.queue.shift()!;
-        this.take(next.alone);
-        next.go();
-      }
-    }
-  }
-
-  private free(alone: boolean): boolean {
-    return !this.writer && (!alone || this.readers === 0);
-  }
-
-  private take(alone: boolean): void {
-    if (alone) this.writer = true;
-    else this.readers++;
-  }
-}
-
-const hashLock = new HashLock();
 /** The hash each result was built with, for {@link ociImage}. */
 const resultHash = new WeakMap<object, HostHash>();
-
-/** `fn` with `hash` in effect (undefined: the built-in hashing), restored after. */
-function withHash<T>(hash: HostHash | undefined, fn: () => T): T {
-  const prev = setHostHash(hash);
-  try {
-    return fn();
-  } finally {
-    setHostHash(prev);
-  }
-}
 
 /** A `FromImage` of the files a host's `fromImage` gave. */
 async function imageTree(files: ImageFiles, base: ImageStageBase): Promise<FromImage> {
@@ -197,17 +152,10 @@ export function planRecipe(source: string, options: Pick<BuildCoreOptions, 'buil
 export async function buildFromContext(options: BuildCoreOptions): Promise<BuildCoreResult> {
   const hash = options.hash;
   if (hash !== undefined && typeof hash !== 'function') throw new SitefileError('E_TYPE', "the 'hash' option must be a function");
-  return hashLock.run(hash !== undefined, async () => {
-    // Set for the whole build (each await included); the lock keeps another build from running with another hash.
-    const prev = setHostHash(hash);
-    try {
-      const result = await build(options);
-      if (hash) resultHash.set(result, hash);
-      return result;
-    } finally {
-      setHostHash(prev);
-    }
-  });
+  // With a hash: in effect for the whole build (each await included), and alone (src/hash.ts: other builds wait).
+  const result = await withHostHash(hash, () => build(options));
+  if (hash) resultHash.set(result, hash);
+  return result;
 }
 
 async function build(options: BuildCoreOptions): Promise<BuildCoreResult> {
@@ -289,7 +237,7 @@ export interface OciImageResult {
 export function ociImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: OciImageOptions = {}): OciImageResult {
   const hash = options.hash ?? resultHash.get(result);
   // Synchronous, so nothing else runs while it is in effect (archive() sets it again: it hashes nothing, but may later).
-  return withHash(hash, () => packImage(result, options, hash));
+  return withHostHashSync(hash, () => packImage(result, options, hash));
 }
 
 function packImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: OciImageOptions, hash: HostHash | undefined): OciImageResult {
@@ -315,7 +263,7 @@ function packImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: Oc
       manifestDigest: idx.indexDigest,
       mediaType: MEDIA.index,
       layout: layoutTreeIndex(idx, options.refName),
-      archive: () => withHash(hash, () => ociIndexArchive(idx, options.refName, options.epoch)),
+      archive: () => withHostHashSync(hash, () => ociIndexArchive(idx, options.refName, options.epoch)),
       layer: { bytes: first.layerBytes, digest: first.layerDigest, diffId: first.diffId, mediaType: layerType },
     };
   }
@@ -324,7 +272,7 @@ function packImage(result: Pick<BuildCoreResult, 'plan' | 'output'>, options: Oc
     manifestDigest: img.manifestDigest,
     mediaType: MEDIA.manifest,
     layout: layoutTree(img, options.refName),
-    archive: () => withHash(hash, () => ociArchive(img, options.refName, options.epoch)),
+    archive: () => withHostHashSync(hash, () => ociArchive(img, options.refName, options.epoch)),
     layer: { bytes: img.layerBytes, digest: img.layerDigest, diffId: img.diffId, mediaType: layerType },
   };
 }

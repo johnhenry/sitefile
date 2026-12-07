@@ -57,7 +57,8 @@ A general-purpose static artifact composer, initially optimized for websites. Do
     what the CLI builds. What the core lacks comes in as optional parts of `StageEnv` (`transform`, `checkExternal`,
     `fromImage`, `encoders`), and an operation that needs a missing one fails with `E_UNSUPPORTED`; the build core
     passes a host's `checkExternal`, `fromImage` and `brotli` straight through, never `transform` (it runs no plugin),
-    and puts a host's `hash` in effect in `src/hash.ts` for the build (one build with a hash at a time). Hashes, paths,
+    and puts a host's `hash` in effect in `src/hash.ts` for the build, under a lock the library build paths share (a
+    build with a hash runs alone). Hashes, paths,
     UTF-8 order and the tar and OCI writers have no `node:` import either; a module that is faster with Node's
     crypto or needs its Brotli reaches it through `process.getBuiltinModule` (`src/builtins.ts`). docs/CLI.md, "Building
     without a file system: the build core".
