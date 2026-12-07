@@ -11,7 +11,7 @@
   `Buffer` and `node:` imports do not exist, and compares the files and the OCI layout and archive with the CLI's).
   A host can give what only it has as optional hooks, the stage runner's own: `checkExternal` for `CHECKLINKS
   --external`, `fromImage` for `FROM image`, `brotli` for `PRECOMPRESS br`, and `hash`, a synchronous hash function
-  used for every digest of the build and its image (commit HOOKSHA). Without a hook, and for IMPORT, PLUGIN, TOOL and
+  used for every digest of the build and its image (commit 11096e2). Without a hook, and for IMPORT, PLUGIN, TOOL and
   an OCI BASE, the build fails with `E_UNSUPPORTED`; the core never runs a plugin. Under it: the stage loop, the operations and the site rules moved from
   `src/executor.ts` into `src/stages.ts`, which both builds run; SHA-256 and SHA-384, POSIX paths, UTF-8 order and
   the tar writer no longer need `node:crypto`, `node:path` or `Buffer` (Node's crypto is still used where it is
