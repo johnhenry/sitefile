@@ -36,7 +36,7 @@ async function upstream(): Promise<{ origin: string; seen: Array<{ url: string; 
       return res.end('x'.repeat(2000));
     }
     res.setHeader('set-cookie', ['a=1', 'b=2']);
-    res.writeHead(201, { 'content-type': 'application/json', 'x-up': 'yes', connection: 'close', 'cache-control': 'max-age=5' });
+    res.writeHead(201, { 'content-type': 'application/json', 'x-up': 'yes', connection: 'close', 'cache-control': 'max-age=5', 'x-sitefile-server': 'forged', 'x-sitefile-proof': 'ab'.repeat(32) });
     res.end(JSON.stringify({ url: req.url }));
   });
   servers.push(s);
@@ -59,7 +59,7 @@ const get = (url: string, init: RequestInit = {}) => fetch(url, { redirect: 'man
 
 test('--proxy: the rest of the path and the query go along; credentials do not; hop-by-hop headers are dropped', async () => {
   const up = await upstream();
-  const s = await site({ '/index.html': 'home' }, { proxy: proxy([{ prefix: '/api', target: `${up.origin}/v1` }], ['127.0.0.1']) });
+  const s = await site({ '/index.html': 'home' }, { serverId: 'abcdef012345', proxy: proxy([{ prefix: '/api', target: `${up.origin}/v1` }], ['127.0.0.1']) });
   try {
     const r = await get(`${s.base}/api/a%20b/c?q=1`, { headers: { cookie: 'secret=1', authorization: 'Bearer x', accept: 'text/plain', 'accept-language': 'fr' } });
     assert.equal(r.status, 201);
@@ -68,6 +68,9 @@ test('--proxy: the rest of the path and the query go along; credentials do not; 
     assert.equal(r.headers.get('x-up'), 'yes');
     assert.equal(r.headers.get('cache-control'), 'max-age=5');
     assert.notEqual(r.headers.get('connection'), 'close');
+    // The upstream can't speak for this server's identity.
+    assert.equal(r.headers.get('x-sitefile-server'), 'abcdef012345');
+    assert.equal(r.headers.get('x-sitefile-proof'), null);
     const got = up.seen.at(-1)!;
     assert.equal(got.headers.cookie, undefined);
     assert.equal(got.headers.authorization, undefined);

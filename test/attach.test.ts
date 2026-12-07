@@ -268,6 +268,7 @@ test('fail closed: a trap, a timeout, too much memory, a result too large or out
     [raw({ pass: true, extra: 1 }), 'the result is invalid: "extra" is not a field of a "pass" result'],
     [raw({ pass: true, set: [['content-length', '0']] }), "the result is invalid: the header 'content-length' is the server's own"],
     [raw({ pass: true, remove: ['X-Sitefile-Server'] }), "the result is invalid: the header 'x-sitefile-server' is the server's own"],
+    [raw({ pass: true, set: [['x-sitefile-proof', '00']] }), "the result is invalid: the header 'x-sitefile-proof' is the server's own"],
     [raw({ pass: true, set: [['set-cookie', 'a=b']] }), "the result is invalid: 'set-cookie' needs the attachment to be declared with cookies=set"],
     [raw({ pass: true, set: [['x-a', 'b\r\nx-injected: 1']] }), "the result is invalid: the value of 'x-a' must be printable ASCII"],
     [raw({ pass: true, set: [['x a', 'b']] }), 'the result is invalid: a name in "set" is not a header name'],

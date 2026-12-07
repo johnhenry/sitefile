@@ -1963,15 +1963,24 @@ on disk after the server started answers `500` for the entries that changed (`se
   proxies to it, say) gives the process that starts it a 32-byte key: `$SITEFILE_SERVER_KEY` (64 hex digits) in
   that process's environment, or `setServerIdentityKey(key)` (Rust: `sitefile::identity::set_identity_key`) in a
   program that embeds sitefile (for one store only: `ServerRegistry.identityKey`, Rust
-  `ServerRegistry::with_identity_key`). Every worker it starts (`serve -d`, `server restart`, `up`) gets the key in its
-  environment, takes it out before anything else runs, and never writes it to its record, its log or `servers`
-  output. A request to such a worker with `x-sitefile-challenge: <32 to 128 lowercase hex digits>` is answered by
-  the listener itself, before IP rules, authentication or routing, and is not logged: `204` with
-  `x-sitefile-server: <id>` and `x-sitefile-proof: <hex HMAC-SHA256 of the key>` over
-  `sitefile-identity/1\n<id>\n<challenge>\n<server port>\n<client port>`, the ports being that connection's
-  two ends. The client checks the proof and sends its real request **on the same connection** (keep-alive): a
-  program that relays the challenge to the real server gets a proof for its own connection's ports, which does
-  not match. A worker without a key ignores the header. `test/fixtures/identity-proof.json` is a test vector.
+  `ServerRegistry::with_identity_key`). Every worker it starts (`serve -d`, `server restart`, `up`) gets **its own
+  key**, HMAC-SHA256(key, `sitefile-server-key/1\n<id>`) (`serverKeyFor`, Rust `identity::server_key`), so a key
+  that leaks out of one server (through code it runs) proves only that server. It gets it on its **stdin** (one
+  line, then end of file), with only `$SITEFILE_SERVER_KEY_FROM=stdin` in its environment: a
+  process's environment stays readable by the user's other processes (`ps eww`, `/proc/<pid>/environ`) even after
+  it is unset. The worker reads it before anything else runs and never writes it to its record, its log or
+  `servers` output. A request to such a worker with `x-sitefile-challenge: <32 to 128 lowercase hex digits>` is
+  answered by the listener itself, before IP rules, authentication or routing, and is not logged: `204` with
+  `x-sitefile-server: <id>` and `x-sitefile-proof: <hex HMAC-SHA256 under the worker's key>` over
+  `sitefile-identity/2\n<id>\n<challenge>\n<server ip>:<port>\n<client ip>:<port>`, the two being that
+  connection's ends as the server sees them, each IP in canonical text (an IPv4-mapped IPv6 address as IPv4,
+  IPv6 compressed and lowercase, no zone; `canonicalAddress`, Rust `identity::canonical_addr`). The client checks
+  the proof against its own view of the connection (the address and port it dialled, its own address and port)
+  and sends its real request **on the same connection** (keep-alive): a program that relays the challenge to the
+  real server gets a proof for its own connection, another port or another address, which does not match. Over
+  `--max-connections-per-ip` the challenge is answered and the connection closed. A worker without a key ignores
+  the header. A proxied upstream's `x-sitefile-server` and `x-sitefile-proof` are dropped, and attachments can't
+  set or remove either. `test/fixtures/identity-proof.json` is a test vector.
 - **`runtime`** (johnhenry/sitefile#373) says what kind of worker serves a record. sitefile's own worker writes
   `"runtime": "site"` (a files-and-rules server), and a record without the field, as older versions wrote it, is
   read as `site`: nothing is migrated. `servers --json` and `ps --json` include it (`ps --json`: `null` for a row

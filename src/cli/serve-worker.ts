@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Detached server process spawned by `sitefile serve -d` / `restart`.
 // Usage: node serve-worker.js <server id>. State and logs live in $SITEFILE_HOME/servers.
-import { takeServerKeyFromEnv } from '../identity.js';
+import { takeServerKey } from '../identity.js';
 import { readFile } from 'node:fs/promises';
 import { collectBuildArgs } from '../build-args.js';
 import { SitefileError } from '../errors.js';
@@ -26,7 +26,7 @@ const stamp = (m: string): void => {
 };
 
 // Out of the environment before anything else runs (src/identity.ts).
-const identityKey = takeServerKeyFromEnv();
+const identityKey = takeServerKey();
 
 async function main(): Promise<void> {
   const id = process.argv[2] ?? '';

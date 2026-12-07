@@ -1,4 +1,7 @@
-import { CHALLENGE_HEADER, PROOF_HEADER, identityProof, isChallenge } from './identity.js';
+import { CHALLENGE_HEADER, PROOF_HEADER, canonicalAddress, identityProof, isChallenge } from './identity.js';
+
+/** Printable ASCII with no space at either end: what a header value can carry as it is (Rust `is_header_text`). */
+const isHeaderText = (v: string): boolean => /^[\x20-\x7e]*$/.test(v) && !v.startsWith(' ') && !v.endsWith(' ');
 import { randomBytes } from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
@@ -863,13 +866,17 @@ export function createHandlerServer(respond: SiteResponder, options: SiteServerO
   const busy = new WeakSet<object>();
   const handler = (req: http.IncomingMessage, res: http.ServerResponse): void => {
     // An identity proof (src/identity.ts): answered here, before IP rules, authentication or routing, and never
-    // logged. The proof is bound to this connection's two ends.
+    // logged. The proof is bound to this connection's two ends. Over the connection cap it is answered and the
+    // connection closed, as the Rust listener does.
     const challenge = req.headers[CHALLENGE_HEADER];
-    if (options.identityKey !== undefined && isChallenge(challenge) && req.socket.localPort !== undefined && req.socket.remotePort !== undefined) {
+    const serverEnd = canonicalAddress(req.socket.localAddress ?? '', req.socket.localPort ?? 0);
+    const clientEnd = canonicalAddress(req.socket.remoteAddress ?? '', req.socket.remotePort ?? 0);
+    if (options.identityKey !== undefined && isChallenge(challenge) && serverEnd !== undefined && clientEnd !== undefined) {
       const id = options.serverId ?? '';
       const h: Record<string, string> = { 'cache-control': 'no-store' };
-      if (id !== '') h['x-sitefile-server'] = id;
-      h[PROOF_HEADER] = identityProof(options.identityKey, id, challenge, req.socket.localPort, req.socket.remotePort);
+      if (id !== '' && isHeaderText(id)) h['x-sitefile-server'] = id;
+      h[PROOF_HEADER] = identityProof(options.identityKey, id, challenge, serverEnd, clientEnd);
+      if (busy.has(req.socket)) h.connection = 'close';
       res.writeHead(204, h);
       res.end();
       return;

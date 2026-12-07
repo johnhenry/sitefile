@@ -1811,14 +1811,32 @@ pub fn start_detached(
     if !crate::recipe::is_default(&names) {
         worker.env(crate::recipe::RECIPE_NAMES_ENV, names.join(","));
     }
-    // The identity key of this process (crate::identity), never written to the record.
-    match reg.identity_key.or_else(crate::identity::identity_key) {
-        Some(k) => worker.env(crate::identity::KEY_ENV, crate::identity::key_hex(&k)),
-        None => worker.env_remove(crate::identity::KEY_ENV),
-    };
-    let child = worker.process_group(0).spawn().map_err(|e| {
+    // The identity key (crate::identity): on the worker's stdin, never in its environment or the
+    // record.
+    let key = reg.identity_key.or_else(crate::identity::identity_key);
+    worker
+        .env_remove(crate::identity::KEY_ENV)
+        .env_remove(crate::identity::KEY_FROM_ENV);
+    if key.is_some() {
+        worker
+            .env(crate::identity::KEY_FROM_ENV, "stdin")
+            .stdin(std::process::Stdio::piped());
+    }
+    let mut child = worker.process_group(0).spawn().map_err(|e| {
         SitefileError::plain(E_SERVER, format!("cannot start the server process: {e}"))
     })?;
+    if let (Some(k), Some(mut stdin)) = (key, child.stdin.take()) {
+        // A write that fails (the worker is gone already) shows as the worker's own failure.
+        let _ = std::io::Write::write_all(
+            &mut stdin,
+            format!(
+                "{}\n",
+                crate::identity::key_hex(&crate::identity::server_key(&k, &state.id))
+            )
+            .as_bytes(),
+        );
+        // Dropped: the worker reads to the end.
+    }
     let child = std::cell::RefCell::new(child);
     let result = await_ready(
         || reg.read(&state.id),

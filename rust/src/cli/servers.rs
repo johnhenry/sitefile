@@ -2194,7 +2194,7 @@ fn watch_build(w: WatchedBuild) {
 /// `sitefile __serve-worker <id>`: the detached server process.
 pub fn serve_worker(id: &str) -> i32 {
     // Out of the environment before anything else runs (crate::identity).
-    let identity_key = crate::identity::take_key_from_env();
+    let identity_key = crate::identity::take_key();
     let reg = match ServerRegistry::open(None) {
         Ok(r) => r,
         Err(e) => {

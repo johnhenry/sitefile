@@ -38,6 +38,7 @@ export const HOST_HEADERS: readonly string[] = [
   'trailer',
   'transfer-encoding',
   'upgrade',
+  'x-sitefile-proof',
   'x-sitefile-server',
 ];
 

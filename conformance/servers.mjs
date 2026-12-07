@@ -290,6 +290,11 @@ export async function startServers(root, dir) {
 // request the adapter answers itself is marked `"adapter": true`; a case that is all adapter has `"handler": false`. The
 // handler-alone run leaves out `-p`, `--auth`, `--auth-file`, `--tls-cert` and `--tls-key` (`--respond-stdin` refuses them), so
 // a case whose answers depend on one of them (a non-loopback bind adds `noindex`) is `"handler": false` too.
+//
+// `"identityKey": "<64 hex>"` serves the site with `serve -d` instead, as a starting process whose
+// `$SITEFILE_SERVER_KEY` is that key, so the worker answers `x-sitefile-challenge`; `x-sitefile-server` must be the
+// server's ID and `x-sitefile-proof` an HMAC-SHA256 (both then compared as fixed text). Such a case is
+// `"handler": false` (the handler alone has no key) and has no `"log"`.
 
 const IGNORED_HEADERS = new Set(['date', 'connection', 'keep-alive']);
 
@@ -355,6 +360,34 @@ function startServe(cmd, argv, env, cwd) {
       reject(new Error(`serve exited (${code}): ${err || out}`));
     });
   });
+}
+
+/**
+ * `serve -d` with `key` as the starting process's `$SITEFILE_SERVER_KEY` (a case's `"identityKey"`): the worker
+ * gets it on stdin and answers identity challenges. Resolves with { port, id, stop, output }.
+ */
+async function startDetachedServe(cmd, argv, env, cwd, key) {
+  const run = (args, extra = {}) =>
+    new Promise((resolve) => {
+      const child = spawn(cmd[0], [...cmd.slice(1), ...args], { cwd, env: { ...process.env, ...env, ...extra }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (err += d));
+      child.on('exit', (code) => resolve({ code, out, err }));
+    });
+  const started = await run(['serve', '-d', '--name', 'conformance', ...argv], { SITEFILE_SERVER_KEY: key });
+  if (started.code !== 0) throw new Error(`serve -d failed: ${started.err || started.out}`);
+  const [s] = JSON.parse((await run(['servers', '--json'])).out);
+  if (!s) throw new Error('serve -d: no server listed');
+  return {
+    port: Number(new URL(s.url).port),
+    id: s.id,
+    stop: async () => {
+      await run(['server', 'rm', '-f', 'conformance']);
+    },
+    output: () => ({ out: '', err: '' }),
+  };
 }
 
 /** The flags that belong to a listener, which `serve --respond-stdin` refuses: left out of the handler-alone run (a flag with a value takes it along). */
@@ -433,10 +466,29 @@ export async function runServeCase(c, { impls, tmp, root }) {
     await fs.mkdir(home, { recursive: true });
     let server;
     try {
-      server = await startServe(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context);
+      server = c.identityKey
+        ? await startDetachedServe(cmd, [...(c.args ?? []), `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context, c.identityKey)
+        : await startServe(cmd, ['serve', ...(c.args ?? []), ...tlsArgs, `./${c.site ?? 'site'}`], { SITEFILE_HOME: home, ...(c.env ?? {}) }, c.context);
       answers[impl] = [];
       ports[impl] = server.port;
       for (const r of c.requests) answers[impl].push(await rawRequest(server.port, r, !!c.tls));
+      // A keyed server's identity headers name its own (random) ID and this connection: checked here, then
+      // replaced by fixed text so the two implementations' answers compare.
+      if (c.identityKey) {
+        for (const a of answers[impl]) {
+          a.headers = a.headers.map(([k, v]) => {
+            if (k === 'x-sitefile-server') {
+              if (v !== server.id) detail.push(`${impl}: x-sitefile-server ${v}, expected ${server.id}`);
+              return [k, 'ID'];
+            }
+            if (k === 'x-sitefile-proof') {
+              if (!/^[0-9a-f]{64}$/.test(v)) detail.push(`${impl}: x-sitefile-proof ${v} is not an HMAC-SHA256`);
+              return [k, 'PROOF'];
+            }
+            return [k, v];
+          });
+        }
+      }
       // The access-log line of the last request is written after its answer.
       if (c.log) await new Promise((r) => setTimeout(r, 600));
       // The same requests to the site handler alone (no listener): the same answers, byte for byte, except for

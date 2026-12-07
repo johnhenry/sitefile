@@ -1,8 +1,43 @@
 {
   "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
   "serverId": "abcdef012345",
+  "serverKey": "ccfb127cf738b2fb2a6302a42e09115b3b9f0b84b3d2349be47f5363df4a6f10",
   "challenge": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
-  "serverPort": 8080,
-  "clientPort": 51234,
-  "proof": "a3221b7494a59163d8f38dac7f1439900c066a40be39846c53744864eb0c1e98"
+  "cases": [
+    {
+      "server": "127.0.0.1:8080",
+      "client": "127.0.0.1:51234",
+      "serverText": "127.0.0.1:8080",
+      "clientText": "127.0.0.1:51234",
+      "proof": "9d12ce0b980eef2022d93d70b1cf02fd7024ba0c82588b0ebf8f540bacfb6fb4"
+    },
+    {
+      "server": "[::ffff:127.0.0.1]:8080",
+      "client": "[::ffff:192.168.1.20]:51234",
+      "serverText": "127.0.0.1:8080",
+      "clientText": "192.168.1.20:51234",
+      "proof": "964cbf8b6438709729015b425b66304454c0e0f6b52ce0ae18c3d7bc6ad1c48c"
+    },
+    {
+      "server": "[::1]:8080",
+      "client": "[0:0:0:0:0:0:0:1]:51234",
+      "serverText": "::1:8080",
+      "clientText": "::1:51234",
+      "proof": "6c66c1de1b88ccd9e4f38613fdb30e331ae79bab8ac638ca7917b915c5b68916"
+    },
+    {
+      "server": "[2001:DB8:0:0:1:0:0:1]:443",
+      "client": "[fe80:0:0:0:0:0:1:2]:60000",
+      "serverText": "2001:db8::1:0:0:1:443",
+      "clientText": "fe80::1:2:60000",
+      "proof": "5a481cdccbf3fda65b2bc39b5f7ca6f66324eb943d9ceb8a426eb6e1abbd69ae"
+    },
+    {
+      "server": "192.168.1.20:8080",
+      "client": "127.0.0.1:51234",
+      "serverText": "192.168.1.20:8080",
+      "clientText": "127.0.0.1:51234",
+      "proof": "899024b759b720e7c66543b4be2b69415285bc211b340642d154926d1194ffdd"
+    }
+  ]
 }

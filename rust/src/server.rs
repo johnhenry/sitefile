@@ -28,6 +28,10 @@ pub struct ServeProxy {
 }
 
 /// Response headers a proxy does not pass on (RFC 9110 section 7.6.1), and the length it recomputes.
+/// A proxied upstream's response headers that are never passed on: only this server says which
+/// server it is (crate::identity).
+const UPSTREAM_IDENTITY_HEADERS: [&str; 2] = ["x-sitefile-server", "x-sitefile-proof"];
+
 const HOP_BY_HOP: [&str; 10] = [
     "connection",
     "keep-alive",
@@ -154,13 +158,19 @@ fn proxy_response(
             if !operator && (300..400).contains(&r.status) && r.status != 304 {
                 return failed(format!("the upstream redirected ({})", r.status), note);
             }
+            // The upstream can't speak for this server's identity: its `x-sitefile-server` and
+            // `x-sitefile-proof` are dropped, and this server's own stand.
             let mut out: Vec<(String, String)> = base
                 .iter()
-                .filter(|(k, _)| !r.headers.iter().any(|(n, _)| n == k))
+                .filter(|(k, _)| {
+                    UPSTREAM_IDENTITY_HEADERS.contains(&k.as_str())
+                        || !r.headers.iter().any(|(n, _)| n == k)
+                })
                 .cloned()
                 .collect();
             for (n, vs) in &r.headers {
                 if HOP_BY_HOP.contains(&n.as_str())
+                    || UPSTREAM_IDENTITY_HEADERS.contains(&n.as_str())
                     || (!operator && (n == "set-cookie" || n == "set-cookie2"))
                 {
                     continue;
@@ -5133,11 +5143,7 @@ fn serve_connection(stream: Conn, handler: &SiteHandler, options: &SiteServerOpt
     };
     let peer = stream.peer_addr().ok().map(|a| a.ip().to_string());
     // The connection's two ends, which an identity proof is bound to.
-    let ends = stream
-        .local_addr()
-        .ok()
-        .zip(stream.peer_addr().ok())
-        .map(|(l, p)| (l.port(), p.port()));
+    let ends = stream.local_addr().ok().zip(stream.peer_addr().ok());
     let mut reader = BufReader::new(stream);
     loop {
         let req = match read_request(&mut reader) {
@@ -5203,7 +5209,7 @@ fn serve_connection(stream: Conn, handler: &SiteHandler, options: &SiteServerOpt
         }
         // An identity proof (crate::identity): answered here, before IP rules, authentication or
         // routing, and never logged.
-        if let (Some(key), Some(challenge), Some((server_port, client_port))) = (
+        if let (Some(key), Some(challenge), Some((server_addr, client_addr))) = (
             options.identity_key.as_ref(),
             req.headers
                 .get(crate::identity::CHALLENGE_HEADER)
@@ -5211,7 +5217,7 @@ fn serve_connection(stream: Conn, handler: &SiteHandler, options: &SiteServerOpt
             ends,
         ) {
             let id = options.server_id.as_deref().unwrap_or("");
-            let proof = crate::identity::proof(key, id, challenge, server_port, client_port);
+            let proof = crate::identity::proof(key, id, challenge, &server_addr, &client_addr);
             let mut head = String::from("HTTP/1.1 204 No Content\r\ncache-control: no-store\r\n");
             if !id.is_empty() && is_header_text(id) {
                 head.push_str(&format!("x-sitefile-server: {id}\r\n"));
@@ -6150,6 +6156,32 @@ mod tests {
         srv.close();
     }
 
+    /// crate::identity: over the connection cap a challenge is answered and the connection
+    /// closed (the TypeScript listener does the same).
+    #[test]
+    fn over_the_connection_cap_a_challenge_is_answered_and_the_connection_closed() {
+        let opts = SiteServerOptions {
+            max_connections_per_ip: 1,
+            limit_loopback: true,
+            server_id: Some("abcdef012345".into()),
+            identity_key: Some([3u8; 32]),
+            ..Default::default()
+        };
+        let srv = listen(site(), opts, "127.0.0.1", 0).unwrap();
+        let hold = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut c = TcpStream::connect(("127.0.0.1", srv.port)).unwrap();
+        let challenge = "7e".repeat(16);
+        c.write_all(format!("HEAD / HTTP/1.1\r\nhost: x\r\nx-sitefile-challenge: {challenge}\r\n\r\nGET /app.js HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).unwrap();
+        let mut buf = String::new();
+        c.read_to_string(&mut buf).unwrap();
+        assert!(buf.starts_with("HTTP/1.1 204 No Content\r\n"), "{buf}");
+        assert!(buf.contains("connection: close\r\n"), "{buf}");
+        assert!(!buf.contains("200 OK"), "{buf}");
+        drop(hold);
+        srv.close();
+    }
+
     #[test]
     fn sharing_safety() {
         let opts = SiteServerOptions {
@@ -6760,6 +6792,62 @@ mod tests {
         assert_eq!(printable("/a b\u{e9}"), "/a%20b%e9");
     }
 
+    /// crate::identity, version 2: a proof names both ends' addresses, not just their ports. A
+    /// relay that reaches the server from another address with the very ports the client used
+    /// (here `::1` against a client on `127.0.0.1`) gets a proof the client rejects.
+    #[test]
+    fn a_relayed_challenge_from_another_address_proves_nothing() {
+        let key = [9u8; 32];
+        let opts = SiteServerOptions {
+            server_id: Some("abcdef012345".into()),
+            identity_key: Some(key),
+            ..Default::default()
+        };
+        let Ok(s) = listen(site(), opts, "::1", 0) else {
+            eprintln!("no IPv6 loopback: skipped");
+            return;
+        };
+        let challenge = "5c".repeat(16);
+        let relay = TcpStream::connect(("::1", s.port)).unwrap();
+        let relay_port = relay.local_addr().unwrap().port();
+        let mut relay = relay;
+        relay
+            .write_all(format!("HEAD / HTTP/1.1\r\nhost: x\r\nx-sitefile-challenge: {challenge}\r\nconnection: close\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut buf = String::new();
+        relay.read_to_string(&mut buf).unwrap();
+        let got = buf
+            .lines()
+            .find_map(|l| l.strip_prefix("x-sitefile-proof: "))
+            .expect("a proof")
+            .to_string();
+        // What the client, which dialled 127.0.0.1:<port> from 127.0.0.1:<relay's port>, checks.
+        let v4 = |p: u16| std::net::SocketAddr::from(([127, 0, 0, 1], p));
+        let client_view = crate::identity::proof(
+            &key,
+            "abcdef012345",
+            &challenge,
+            &v4(s.port),
+            &v4(relay_port),
+        );
+        assert_ne!(
+            got, client_view,
+            "the relayed proof passed for another address"
+        );
+        let v6 = |p: u16| std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, p));
+        assert_eq!(
+            got,
+            crate::identity::proof(
+                &key,
+                "abcdef012345",
+                &challenge,
+                &v6(s.port),
+                &v6(relay_port)
+            )
+        );
+        s.close();
+    }
+
     /// crate::identity: the listener answers a challenge with a proof bound to the connection's
     /// ends, unlogged, then serves the next request on the same connection; without a key the
     /// header is just a header.
@@ -6779,11 +6867,12 @@ mod tests {
         let s = listen(site(), opts, "127.0.0.1", 0).unwrap();
         let challenge = "0a".repeat(16);
         let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
-        let client_port = c.local_addr().unwrap().port();
+        let (server_addr, client_addr) = (c.peer_addr().unwrap(), c.local_addr().unwrap());
         c.write_all(format!("HEAD / HTTP/1.1\r\nhost: x\r\nx-sitefile-challenge: {challenge}\r\n\r\nGET /app.js HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").as_bytes()).unwrap();
         let mut buf = String::new();
         c.read_to_string(&mut buf).unwrap();
-        let want = crate::identity::proof(&key, "abcdef012345", &challenge, s.port, client_port);
+        let want =
+            crate::identity::proof(&key, "abcdef012345", &challenge, &server_addr, &client_addr);
         assert!(buf.starts_with("HTTP/1.1 204 No Content\r\n"), "{buf}");
         assert!(
             buf.contains(&format!("x-sitefile-proof: {want}\r\n")),
@@ -6797,8 +6886,8 @@ mod tests {
                 &key,
                 "abcdef012345",
                 &challenge,
-                s.port,
-                client_port.wrapping_add(1)
+                &server_addr,
+                &std::net::SocketAddr::new(client_addr.ip(), client_addr.port().wrapping_add(1))
             )
         );
         assert_eq!(log.lock().unwrap().len(), 1, "only GET /app.js is logged");

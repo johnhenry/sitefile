@@ -52,7 +52,7 @@ pub const SENSITIVE_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-auth
 /// Response headers no attachment may set or remove: the host computes them (framing, the
 /// encoding of the body it sends) or needs them (`x-sitefile-server` is how `servers` knows its
 /// own server).
-pub const HOST_HEADERS: [&str; 11] = [
+pub const HOST_HEADERS: [&str; 12] = [
     "connection",
     "content-encoding",
     "content-length",
@@ -63,6 +63,7 @@ pub const HOST_HEADERS: [&str; 11] = [
     "trailer",
     "transfer-encoding",
     "upgrade",
+    "x-sitefile-proof",
     "x-sitefile-server",
 ];
 
@@ -2036,6 +2037,7 @@ mod tests {
             (raw(r#"{"pass":true,"extra":1}"#), "the result is invalid: \"extra\" is not a field of a \"pass\" result", SLOW, 64),
             (raw(r#"{"pass":true,"set":[["content-length","0"]]}"#), "the result is invalid: the header 'content-length' is the server's own", SLOW, 64),
             (raw(r#"{"pass":true,"remove":["X-Sitefile-Server"]}"#), "the result is invalid: the header 'x-sitefile-server' is the server's own", SLOW, 64),
+            (raw(r#"{"pass":true,"set":[["x-sitefile-proof","00"]]}"#), "the result is invalid: the header 'x-sitefile-proof' is the server's own", SLOW, 64),
             (raw(r#"{"pass":true,"set":[["set-cookie","a=b"]]}"#), "the result is invalid: 'set-cookie' needs the attachment to be declared with cookies=set", SLOW, 64),
             (raw(r#"{"pass":true,"set":[["x-a","b\r\nx-injected: 1"]]}"#), "the result is invalid: the value of 'x-a' must be printable ASCII", SLOW, 64),
             (raw(r#"{"pass":true,"set":[["x a","b"]]}"#), "the result is invalid: a name in \"set\" is not a header name", SLOW, 64),

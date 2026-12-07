@@ -1292,7 +1292,8 @@ export function createSiteResponder(site: SiteTree | (() => SiteTree), given: Si
         if (!operator && status >= 300 && status < 400 && status !== 304) throw new Error(`the upstream redirected (${status})`);
         const out: Record<string, string | string[]> = {};
         for (const [n, vs] of r.headers ?? []) {
-          if (HOP_BY_HOP.has(n) || (!operator && (n === 'set-cookie' || n === 'set-cookie2'))) continue;
+          // The upstream can't speak for this server's identity: only this server's own headers say which it is.
+          if (HOP_BY_HOP.has(n) || n === 'x-sitefile-server' || n === 'x-sitefile-proof' || (!operator && (n === 'set-cookie' || n === 'set-cookie2'))) continue;
           out[n] = vs.length === 1 ? (vs[0] as string) : [...vs];
         }
         const upstreamLength = r.headers?.find(([n]) => n === 'content-length')?.[1][0];
