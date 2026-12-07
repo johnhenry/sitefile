@@ -1,6 +1,6 @@
 // Hashing with no `node:` import, so the build core (`./build-core.ts`) loads in a browser. Where the host has Node's
 // crypto (Node, Deno, Bun: `process.getBuiltinModule`, never an import, so a bundler sees nothing to resolve), it is
-// used: it is faster. Anywhere else the pure implementations below run; they give the same bytes (test/hash.test.ts
+// used: it is faster. Anywhere else the pure implementations below run; they give the same bytes (test/browser-safe.test.ts
 // compares them with node:crypto), so a build's digests do not depend on the host.
 import { nodeBuiltin } from './builtins.js';
 import { SitefileError } from './errors.js';

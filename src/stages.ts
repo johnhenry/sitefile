@@ -152,7 +152,7 @@ export interface Produced {
   readonly hit?: boolean;
 }
 
-/** An StageEnv whose warnings are also recorded (a memoized step replays them). */
+/** A StageEnv whose warnings are also recorded (a memoized step replays them). */
 export type RecEnv = StageEnv & { readonly warnings: string[]; readonly unrecorded: (m: string) => void };
 
 export function recording(env: StageEnv): RecEnv {

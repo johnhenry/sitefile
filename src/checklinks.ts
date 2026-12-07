@@ -55,7 +55,6 @@ export function redirected(sources: readonly string[], url: string): boolean {
   return sources.some((from) => from === url || (from.endsWith('/*') && url.startsWith(from.slice(0, -1))));
 }
 
-/** Why an external URL is broken (undefined when it answered), from the error fetching it. */
 /** Why a failed request for an external link counts as broken (undefined: it does not). */
 export function externalReason(e: SitefileError, url: string, policy: FetchPolicy): string | undefined {
   switch (e.code) {
