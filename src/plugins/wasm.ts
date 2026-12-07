@@ -31,6 +31,45 @@ const REQUIRED_EXPORTS: ReadonlyArray<[string, WebAssembly.ImportExportKind]> = 
   ['sitefile_transform', 'function'],
 ];
 
+/** Tables a module (plugin or attachment) may declare. Memories: one, `memory`. */
+export const MAX_TABLES = 4;
+
+/** Reads an unsigned LEB128 number at `at`: its value and the offset after it. */
+function leb(bytes: Uint8Array, at: number): [number, number] {
+  let value = 0;
+  let shift = 0;
+  for (;;) {
+    const b = bytes[at++];
+    if (b === undefined) return [value, at];
+    value += (b & 0x7f) * 2 ** shift;
+    shift += 7;
+    if ((b & 0x80) === 0) return [value, at];
+  }
+}
+
+/**
+ * When a module declares more memories or tables than a module may have, the reason it is refused (without the
+ * `PLUGIN name:`/`attachment 'name':` prefix); `what` is "a WebAssembly plugin" or "an attachment". The memory limit
+ * is per memory, so one memory is what makes it the limit of a call. `bytes` must be a valid module (imports are
+ * refused before this, so every memory and table is in its memory and table sections). Same text as
+ * `declared_limits_reason` in rust/src/plugins/wasm.rs.
+ */
+export function wasmLimitsReason(what: string, bytes: Uint8Array): string | undefined {
+  let memories = 0;
+  let tables = 0;
+  let at = 8;
+  while (at < bytes.length) {
+    const id = bytes[at++] as number;
+    const [size, body] = leb(bytes, at);
+    if (id === 5) memories += leb(bytes, body)[0];
+    if (id === 4) tables += leb(bytes, body)[0];
+    at = body + size;
+  }
+  if (memories > 1) return `${what} may have one memory; this module has ${memories}`;
+  if (tables > MAX_TABLES) return `${what} may have at most ${MAX_TABLES} tables; this module has ${tables}`;
+  return undefined;
+}
+
 /** Compile and check a module against ABI v1; throws E_PLUGIN with a precise reason. */
 export function checkWasmPlugin(name: string, bytes: Uint8Array, span?: SourceSpan): void {
   let mod: WebAssembly.Module;
@@ -54,6 +93,8 @@ export function checkWasmPlugin(name: string, bytes: Uint8Array, span?: SourceSp
       throw new SitefileError('E_PLUGIN', `PLUGIN ${name}: a WebAssembly plugin must export ${kind} '${ename}' (see docs/PLUGINS.md)`, span);
     }
   }
+  const limits = wasmLimitsReason('a WebAssembly plugin', bytes);
+  if (limits !== undefined) throw new SitefileError('E_PLUGIN', `PLUGIN ${name}: ${limits} (see docs/PLUGINS.md)`, span);
 }
 
 /** Runs inside the worker; plain JS (eval'd), so it can't use TypeScript. */

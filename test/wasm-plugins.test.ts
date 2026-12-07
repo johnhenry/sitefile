@@ -88,6 +88,11 @@ test('modules that break the ABI are rejected when the build starts', async () =
   await rejects(site(new TextEncoder().encode('not wasm')), 'E_PLUGIN', /not a valid WebAssembly module/);
 });
 
+test('a wasm plugin may have one memory and at most four tables: the memory limit is per memory', async () => {
+  await rejects(site(await fixture('memories')), 'E_PLUGIN', /PLUGIN p: a WebAssembly plugin may have one memory; this module has 3 \(see docs\/PLUGINS\.md\)$/);
+  await rejects(site(await fixture('tables')), 'E_PLUGIN', /PLUGIN p: a WebAssembly plugin may have at most 4 tables; this module has 5 \(see docs\/PLUGINS\.md\)$/);
+});
+
 test('traps, bad results, plugin errors and timeouts are E_PLUGIN', async () => {
   await rejects(site(await fixture('trap')), 'E_PLUGIN', /unreachable/);
   await rejects(site(await fixture('oob')), 'E_PLUGIN', /outside memory/);

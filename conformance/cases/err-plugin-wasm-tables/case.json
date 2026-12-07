@@ -1,0 +1,4 @@
+{
+  "args": ["--no-cache"],
+  "copy": { "plugins/tables.wasm": "test/fixtures/wasm/tables.wasm" }
+}

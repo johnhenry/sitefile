@@ -14,6 +14,11 @@ export const ATTACH_TIMEOUT_MS = 50;
 export const ATTACH_MAX_RESULT = 1024 * 1024;
 /** Largest module file, in bytes. */
 export const ATTACH_MAX_MODULE = 4 * 1024 * 1024;
+/**
+ * Calls of one attachment that may run at once in one server. A call that finds them all running waits for one to
+ * end, up to its time limit, and then fails (kind `busy`).
+ */
+export const ATTACH_MAX_CALLS = 4;
 
 /** Request headers an attachment sees only when it is declared `headers=sensitive`. */
 export const SENSITIVE_HEADERS: readonly string[] = ['authorization', 'cookie', 'proxy-authorization'];
@@ -62,7 +67,7 @@ export interface AttachmentDeclaration {
 /** Why a call failed. `message` is the same text in both implementations for every kind. */
 export class AttachmentFailure extends Error {
   constructor(
-    readonly kind: 'timeout' | 'memory' | 'result' | 'trap' | 'abi' | 'invalid' | 'error',
+    readonly kind: 'timeout' | 'memory' | 'result' | 'trap' | 'abi' | 'invalid' | 'error' | 'busy',
     message: string,
   ) {
     super(message);
@@ -71,8 +76,8 @@ export class AttachmentFailure extends Error {
 
 /**
  * Runs one call of attachment `index` (its position in the chain): `request` is the UTF-8 JSON, the answer the
- * bytes the module returned. Rejects with an {@link AttachmentFailure} (kind `timeout`, `memory`, `result`, `trap`
- * or `abi`); anything else it rejects with is treated as a trap.
+ * bytes the module returned. Rejects with an {@link AttachmentFailure} (kind `timeout`, `memory`, `result`, `trap`,
+ * `abi` or `busy`); anything else it rejects with is treated as a trap.
  */
 export interface AttachmentRunner {
   call(index: number, request: Uint8Array): Promise<Uint8Array>;

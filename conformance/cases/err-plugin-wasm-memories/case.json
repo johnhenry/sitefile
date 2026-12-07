@@ -1,0 +1,4 @@
+{
+  "args": ["--no-cache"],
+  "copy": { "plugins/memories.wasm": "test/fixtures/wasm/memories.wasm" }
+}

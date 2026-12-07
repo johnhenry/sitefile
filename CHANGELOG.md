@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **wasmtime 36 LTS, and WebAssembly resources bounded per call and per server** (johnhenry/sitefile#387, PR
+  #388, commit 1a200e8). The Rust port moves from wasmtime 29.0.1, which has published advisories with no 29.x fix (among them
+  RUSTSEC-2026-0096, a Cranelift miscompile on aarch64 that allows a sandbox escape), to 36.0.24, the newest patch of
+  the 36.x LTS line; `rust-version` is now 1.86. The memory limit of a wasm plugin (`--plugin-memory`) and of an
+  attachment (64 MiB) is per memory, so **a module may now have one memory and at most four tables**: one that
+  declares more is refused when it is loaded, with the same message in both implementations (`PLUGIN p: a
+  WebAssembly plugin may have one memory; this module has 3 (see docs/PLUGINS.md)`, `attachment 'gate': an
+  attachment may have one memory; this module has 3`), and the Rust store limits allow no more either. **At most 4
+  calls of one attachment run at once in a server** (`ATTACH_MAX_CALLS`; the TypeScript host had 2 worker lanes and
+  no bound on waiting, the Rust host no bound at all): a call that finds them all running waits up to its time
+  limit, then fails closed like any other failure (the plain 500 page, logged once as `4 calls were already
+  running`, kind `busy`). The Rust host interrupts calls with one epoch ticker thread per process instead of one
+  thread per call. TypeScript: `NodeAttachmentRunner` takes a third argument, `waitMs`.
 - **The build core: `sitefile build` with no file system** (johnhenry/sitefile#382, PR #385, commit b7ff1f0). A new package entry,
   `@johnhenry/sitefile/build-core`, builds a recipe from files the host passes in (`buildFromContext({ context,
   sitefile?, buildArgs?, target? })`, paths to bytes and modes) and packs the output as the OCI image `--format oci`

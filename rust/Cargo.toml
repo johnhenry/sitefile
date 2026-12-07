@@ -2,7 +2,7 @@
 name = "sitefile"
 version = "0.0.10"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.86"
 description = "Docker-inspired static artifact builder (Rust port of the TypeScript reference implementation)"
 license = "MIT"
 publish = false
@@ -34,7 +34,10 @@ path = "src/main.rs"
 #   webpki-roots      the Mozilla root set ureq already uses by default; named
 #                     directly so an extra CA (FetchPolicy.ca) is added to
 #                     exactly those roots (same version as ureq 2's, one copy)
-#   wasmtime          WebAssembly plugins (fuel-limited, no imports)
+#   wasmtime          WebAssembly plugins and attachments (no imports; time-limited by
+#                     epoch interruption). Kept on an LTS line, now 36.x (security fixes
+#                     for 24 months from August 2025); 36 needs rust-version 1.86. Before
+#                     29.0.1, which has published advisories with no 29.x fix (#387)
 #   ring              Ed25519 signing for `EXPORT … AS swbn` (constant time; already in the
 #                     build through ureq -> rustls, same version, so it adds no crate)
 #   icu_normalizer    Unicode NFC for paths (String.prototype.normalize in
@@ -81,7 +84,7 @@ base64 = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 ureq = { version = "2", default-features = false, features = ["tls"] }
 webpki-roots = "0.26"
-wasmtime = { version = "29", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "36.0.24", default-features = false, features = ["cranelift", "runtime", "std"] }
 ring = { version = "0.17", default-features = false }
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }

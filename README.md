@@ -93,7 +93,7 @@ git clone https://github.com/johnhenry/sitefile && cd sitefile
 cargo install --locked --path rust   # installs ~/.cargo/bin/sitefile
 ```
 
-Needs a stable Rust toolchain (1.85 or later) and a C compiler (`ring` and
+Needs a stable Rust toolchain (1.86 or later) and a C compiler (`ring` and
 the vendored Brotli encoder are C).
 
 `@johnhenry/sitefile` is a new package: it was never published to npm under any

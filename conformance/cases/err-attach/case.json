@@ -93,6 +93,12 @@
       "--attach",
       "test/fixtures/attach/probe.wasm",
       "${CTX}/no-such-site"
+    ],
+    [
+      "serve",
+      "--attach",
+      "test/fixtures/wasm/attach-memories.wasm",
+      "${CTX}/site"
     ]
   ],
   "expectError": [
@@ -123,6 +129,10 @@
     [
       13,
       "error: --attach-memory needs --attach"
+    ],
+    [
+      15,
+      "error[E_ATTACHMENT]: attachment 'attach-memories': an attachment may have one memory; this module has 3"
     ]
   ]
 }

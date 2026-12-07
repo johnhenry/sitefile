@@ -17,7 +17,9 @@
 //! Request and result are UTF-8 JSON (see docs/PLUGINS.md). Each call gets a
 //! fresh Store and Instance (no state carries over), linear memory is capped at
 //! `policy.max_memory_mib` (1 GiB), and the call is interrupted when it runs past `policy.timeout_ms` of
-//! wall-clock time (epoch interruption driven by a ticker thread).
+//! wall-clock time (epoch interruption driven by one ticker thread per process, see [`Ticking`]). A
+//! module has one memory and at most [`MAX_TABLES`] tables (checked when it is loaded, and again by
+//! the store's limits), so the memory cap is the cap of the whole call.
 //!
 //! Compiling with Cranelift costs ~55 ms, so compiled modules are cached in
 //! memory (one compile per plugin per process) and on disk at
@@ -36,8 +38,7 @@ use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,6 +55,99 @@ use crate::store::resolve_store_home;
 
 /// How often the ticker advances the engine's epoch while a call runs.
 const TICK: Duration = Duration::from_millis(5);
+
+/// Tables a module (plugin or attachment) may declare. Memories: one, `memory`.
+pub const MAX_TABLES: usize = 4;
+/// Elements a table may grow to (its declared size included).
+pub(crate) const MAX_TABLE_ELEMENTS: usize = 1_000_000;
+
+/// How many memories and tables `module` declares, when that is more than a module may have: the
+/// reason it is refused (without the `PLUGIN name:`/`attachment 'name':` prefix). `what` is
+/// "a WebAssembly plugin" or "an attachment". Same text as `wasmLimitsReason` in src/plugins/wasm.ts.
+pub(crate) fn declared_limits_reason(what: &str, module: &Module) -> Option<String> {
+    let r = module.resources_required();
+    if r.num_memories > 1 {
+        return Some(format!(
+            "{what} may have one memory; this module has {}",
+            r.num_memories
+        ));
+    }
+    if r.num_tables as usize > MAX_TABLES {
+        return Some(format!(
+            "{what} may have at most {MAX_TABLES} tables; this module has {}",
+            r.num_tables
+        ));
+    }
+    None
+}
+
+/// The epoch ticker: one thread per process that advances the engine's epoch every [`TICK`] while
+/// at least one call runs, and sleeps otherwise. A call holds a [`Ticking`] while it runs.
+struct Ticker {
+    running: Mutex<usize>,
+    wake: Condvar,
+}
+
+fn ticker() -> &'static Ticker {
+    static TICKER: Ticker = Ticker {
+        running: Mutex::new(0),
+        wake: Condvar::new(),
+    };
+    &TICKER
+}
+
+/// Whether the ticker thread runs. Started by the first call; when it can't be started, the call
+/// fails (and the next one tries again) rather than running without a time limit.
+static TICKER_STARTED: Mutex<bool> = Mutex::new(false);
+
+fn tick_forever() {
+    let t = ticker();
+    loop {
+        {
+            let mut n = t.running.lock().unwrap_or_else(|p| p.into_inner());
+            while *n == 0 {
+                n = t.wake.wait(n).unwrap_or_else(|p| p.into_inner());
+            }
+        }
+        thread::sleep(TICK);
+        engine().increment_epoch();
+    }
+}
+
+/// Ticker threads started (tests: there is one per process).
+#[cfg(test)]
+static TICKER_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Held by a call while it runs: the shared ticker advances the epoch until every holder is gone.
+pub(crate) struct Ticking(());
+
+impl Ticking {
+    pub(crate) fn start() -> std::result::Result<Ticking, String> {
+        {
+            let mut started = TICKER_STARTED.lock().unwrap_or_else(|p| p.into_inner());
+            if !*started {
+                thread::Builder::new()
+                    .name("sitefile-wasm-epoch".into())
+                    .spawn(tick_forever)
+                    .map_err(|e| format!("could not start the timer thread ({e})"))?;
+                *started = true;
+                #[cfg(test)]
+                TICKER_THREADS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let t = ticker();
+        *t.running.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+        t.wake.notify_all();
+        Ok(Ticking(()))
+    }
+}
+
+impl Drop for Ticking {
+    fn drop(&mut self) {
+        let mut n = ticker().running.lock().unwrap_or_else(|p| p.into_inner());
+        *n = n.saturating_sub(1);
+    }
+}
 
 /// One engine for every plugin. Epoch ticks are shared, so each call checks its
 /// own wall-clock deadline in the epoch callback.
@@ -80,6 +174,8 @@ fn kind_name(t: &ExternType) -> &'static str {
         ExternType::Global(_) => "global",
         ExternType::Table(_) => "table",
         ExternType::Memory(_) => "memory",
+        // WebAssembly.Module.imports() calls an exception tag "tag" too.
+        ExternType::Tag(_) => "tag",
     }
 }
 
@@ -151,7 +247,7 @@ fn cache_key(bytes: &[u8]) -> String {
 
 /// Keep in step with the `wasmtime` requirement in Cargo.toml (belt and braces:
 /// the engine compatibility hash already includes the real version).
-const WASMTIME_VERSION: &str = "29";
+const WASMTIME_VERSION: &str = "36";
 
 /// Make sure `dir` is a private directory we may trust `deserialize_file` on.
 #[cfg(unix)]
@@ -311,6 +407,13 @@ fn check_module(name: &str, module: &Module, span: Option<&SourceSpan>) -> Resul
                 span,
             ));
         }
+    }
+    if let Some(why) = declared_limits_reason("a WebAssembly plugin", module) {
+        return Err(plugin_err(
+            name,
+            format!("{why} (see docs/PLUGINS.md)"),
+            span,
+        ));
     }
     Ok(())
 }
@@ -475,6 +578,9 @@ fn run(
     let max_memory = policy.max_memory_mib.saturating_mul(1024 * 1024);
     let limits = StoreLimitsBuilder::new()
         .memory_size(max_memory)
+        .memories(1)
+        .tables(MAX_TABLES)
+        .table_elements(MAX_TABLE_ELEMENTS)
         .instances(1)
         .build();
     let mut store = Store::new(engine, Ctx { limits });
@@ -489,19 +595,10 @@ fn run(
         }
     });
 
-    // The ticker advances the shared epoch until the call returns.
-    let (stop, stopped) = mpsc::channel::<()>();
-    let ticker = {
-        let engine = engine.clone();
-        thread::spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(TICK) {
-                engine.increment_epoch();
-            }
-        })
-    };
+    // The shared ticker advances the epoch until the call returns.
+    let ticking = Ticking::start()?;
     let result = call_abi(&mut store, module, request, max_memory);
-    drop(stop);
-    let _ = ticker.join();
+    drop(ticking);
     result.map_err(|e| describe(&e, policy))
 }
 
@@ -739,6 +836,61 @@ mod tests {
             "{}",
             e.message()
         );
+    }
+
+    #[test]
+    fn one_memory_and_a_few_tables() {
+        // The memory limit is per memory: a plugin may have one, and at most MAX_TABLES tables.
+        let e = check_wasm_plugin("p", &fixture("memories"), None).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "PLUGIN p: a WebAssembly plugin may have one memory; this module has 3 (see docs/PLUGINS.md)"
+        );
+        let e = check_wasm_plugin("p", &fixture("tables"), None).unwrap_err();
+        assert_eq!(
+            e.message(),
+            "PLUGIN p: a WebAssembly plugin may have at most 4 tables; this module has 5 (see docs/PLUGINS.md)"
+        );
+        // Were one to get past the checks, the store's limits still refuse it.
+        for name in ["memories", "tables"] {
+            let m = Module::new(engine(), fixture(name)).unwrap();
+            let e = run(&m, b"{}", &PluginPolicy::default()).unwrap_err();
+            assert!(e.contains("limit"), "{name}: {e}");
+        }
+    }
+
+    #[test]
+    fn one_ticker_thread_for_every_call() {
+        // Calls at once share the process's one epoch ticker (no thread per call), and the
+        // time limit of each one still holds.
+        let bytes = fixture("loop");
+        check_wasm_plugin("p", &bytes, None).unwrap();
+        let mut w = WasmPlugin::new(
+            "p",
+            bytes,
+            PluginPolicy {
+                timeout_ms: 200,
+                ..PluginPolicy::default()
+            },
+        );
+        w.prepare(None).unwrap();
+        let w = std::sync::Arc::new(w);
+        let t0 = Instant::now();
+        let calls: Vec<_> = (0..8)
+            .map(|_| {
+                let w = w.clone();
+                thread::spawn(move || w.call_prepared(&req("/o", &[]), None).unwrap_err())
+            })
+            .collect();
+        for c in calls {
+            assert!(c
+                .join()
+                .unwrap()
+                .message()
+                .contains("timed out after 200 ms"));
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(TICKER_THREADS.load(Ordering::Relaxed), 1);
     }
 
     #[test]

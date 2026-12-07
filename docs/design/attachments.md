@@ -388,6 +388,13 @@ Where the sketch left a detail open, or the implementation chose differently, th
   is already up takes the call, so starting a worker is never counted.
 - **Per-attachment limits are options of the spec** (`memory=`, `timeout=`, `max-result=`, `max-module=`), and
   `--attach-memory` / `--attach-timeout` set the first two for every attachment.
+- **The memory cap is per memory, so a module has one.** Both engines support multi-memory, and a cap per memory
+  with no bound on how many a module declares is no cap: a module may have one memory and at most four tables,
+  checked when it is loaded (the same text in both), and the Rust store allows no more either.
+- **At most 4 calls of one attachment run at once per server** (`ATTACH_MAX_CALLS`), each holding up to its memory
+  cap: the TypeScript host's worker lanes, a counter per attachment in Rust (one thread per connection, so the
+  connections alone would not bound it). A call that finds them all running waits up to its time limit, then fails
+  closed (`busy`). The Rust host interrupts calls with one epoch ticker thread per process, not one per call.
 - **Failure messages are the same text in both implementations** (a trap is `the module trapped`, whatever the
   engine says); the two cases where the engines can differ are in docs/RUST.md, "Known differences".
 - **A suggestion is said on standard error, always** (a `note:` line per suggestion that was not named), not

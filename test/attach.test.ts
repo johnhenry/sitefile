@@ -7,8 +7,8 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { applyHeaderEdits, parseAttachResult, type AttachmentDeclaration } from '../src/attach.js';
-import { checkAttachmentModule } from '../src/attach-node.js';
+import { applyHeaderEdits, ATTACH_MAX_CALLS, ATTACH_MAX_RESULT, attachRequestJson, AttachmentFailure, parseAttachResult, type AttachmentDeclaration } from '../src/attach.js';
+import { checkAttachmentModule, NodeAttachmentRunner } from '../src/attach-node.js';
 import { attachmentName, isModulePath, loadAttachments, parseAttachSpec, safeRewrite, type AttachSpec, type LoadedAttachments } from '../src/attachments.js';
 import { sha256 } from '../src/digest.js';
 import { SitefileError } from '../src/errors.js';
@@ -114,6 +114,9 @@ test('a module is checked before a server starts: size, imports, exports, digest
   // A module that imports anything cannot be attached, whatever it exports.
   const imports = await pluginFixture('imports');
   assert.throws(() => checkAttachmentModule('x', imports), (e) => e instanceof SitefileError && e.code === 'E_ATTACHMENT' && /^attachment 'x': an attachment can't import anything, so it can't reach files, the network or the clock; this module imports /.test(e.message));
+  // The memory limit is per memory: a module may have one (this one asks for 128 MiB more).
+  const memories = await pluginFixture('attach-memories');
+  refused(() => checkAttachmentModule('x', memories), 'E_ATTACHMENT', "attachment 'x': an attachment may have one memory; this module has 3");
   // A build plugin is not an attachment (and the other way round: PLUGIN refuses the probe).
   refused(
     () => checkAttachmentModule('x', new Uint8Array(0)),
@@ -295,6 +298,35 @@ test('fail closed: a trap, a timeout, too much memory, a result too large or out
   // cookies=set is what lets a module set a cookie.
   const cookie = await probes([{ config: `request@${raw({ pass: true, set: [['set-cookie', 'a=b'], ['set-cookie', 'c=d']] })}`, setCookies: true }]);
   assert.deepEqual((await cookie.respond('/secret.txt')).headers.getSetCookie(), ['a=b', 'c=d']);
+});
+
+test('calls at once are capped per attachment: a call that finds every lane busy waits, up to its time limit, then fails', async () => {
+  assert.equal(ATTACH_MAX_CALLS, 4);
+  const bytes = await readFile(PROBE);
+  const limits = { memoryMiB: 64, timeoutMs: 1000, maxResultBytes: ATTACH_MAX_RESULT };
+  const d: AttachmentDeclaration = { name: 'probe', config: '', request: true, response: true, sensitiveHeaders: false, setCookies: false, limits };
+  const json = (config: string): Uint8Array => enc(attachRequestJson({ ...d, config }, 'request', { method: 'GET', path: '/', rawPath: '/', query: '', headers: [] }, { random: '00', now: 0 }));
+  const timedOut = (e: unknown): boolean => e instanceof AttachmentFailure && e.kind === 'timeout';
+  // Two lanes, both running a call that loops: the third call fails once it has waited (here 50 ms).
+  const busy = new NodeAttachmentRunner([{ bytes, limits }], 2, 50);
+  try {
+    const loops = [busy.call(0, json('loop')), busy.call(0, json('loop'))].map((l) => assert.rejects(l, timedOut));
+    await assert.rejects(busy.call(0, json('')), (e) => e instanceof AttachmentFailure && e.kind === 'busy' && e.message === '2 calls were already running');
+    await Promise.all(loops);
+    assert.ok((await busy.call(0, json(''))).byteLength > 0, 'a lane is free again');
+  } finally {
+    busy.close();
+  }
+  // A lane that frees while a call waits is the waiting call's.
+  const queued = new NodeAttachmentRunner([{ bytes, limits }], 1, 20000);
+  try {
+    const loop = assert.rejects(queued.call(0, json('loop')), timedOut);
+    const next = queued.call(0, json(''));
+    await loop;
+    assert.ok((await next).byteLength > 0);
+  } finally {
+    queued.close();
+  }
 });
 
 test('results are parsed strictly: unknown fields, wrong types and the result cap', () => {

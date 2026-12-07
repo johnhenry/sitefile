@@ -271,7 +271,11 @@ The **request** is UTF-8 JSON: the same object JS plugins receive, with
 Each call gets a **fresh instance**, so nothing carries over between calls
 and the module may simply leak its allocations. Calls run in a worker thread
 that is terminated after `--plugin-timeout`; linear memory is capped by
-`--plugin-memory` (default 1 GiB) and results at 64 MiB. Traps, out-of-range results, invalid JSON and
+`--plugin-memory` (default 1 GiB) and results at 64 MiB. The memory limit is
+per memory, so a module may have one memory (the exported `memory`) and at most
+four tables: a module that declares more is refused when the build starts
+(`E_PLUGIN: PLUGIN p: a WebAssembly plugin may have one memory; this module
+has 3 (see docs/PLUGINS.md)`). Traps, out-of-range results, invalid JSON and
 `{"error"}` all fail the build with `E_PLUGIN`.
 
 ## The image plugin
