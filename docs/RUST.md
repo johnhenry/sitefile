@@ -75,7 +75,7 @@ Triggers:
   binaries to an older release:
   `gh workflow run release-binaries.yml -f tag=v0.0.5 -f dry_run=false`.
 
-Building from source needs a stable toolchain (1.85 or later, `rust-version`
+Building from source needs a stable toolchain (1.86 or later, `rust-version`
 in `Cargo.toml`) and a C compiler for `ring` and the vendored Brotli encoder:
 `cargo install --locked --path rust`.
 
@@ -534,6 +534,11 @@ protocol v2, not by running the `git` program:
   Rust host remembers that the limit was hit). What differs is only what the
   module itself observes: `-1` from `memory.grow` under wasmtime, success
   under V8.
+- **A table that grows past 1,000,000 elements** (a wasm plugin's or an
+  attachment's, its declared size included). wasmtime refuses it, so the
+  module traps or fails to instantiate; V8 allows up to 10,000,000 elements.
+  How many memories (one) and tables (at most four) a module may declare is
+  checked the same way by both when it is loaded.
 - **Extra CAs.** Both CLIs trust the PEM file named by `NODE_EXTRA_CA_CERTS`
   (Node reads it at startup; the Rust CLI reads the same variable for imports
   and registries, and ignores an unreadable file with Node's warning). As in

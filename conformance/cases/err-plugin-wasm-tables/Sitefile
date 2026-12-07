@@ -1,0 +1,5 @@
+FROM scratch
+# The module has five tables, one more than a plugin may have.
+PLUGIN tab FROM ./plugins/tables.wasm
+TRANSFORM ./a.txt WITH tab TO /a.txt
+EXPORT /

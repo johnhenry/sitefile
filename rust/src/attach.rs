@@ -14,14 +14,14 @@
 //! ```
 //!
 //! Request and result are UTF-8 JSON (docs/CLI.md, "Attachments"). Each call gets a fresh Store and
-//! Instance (no state carries over), linear memory is capped, and the call is interrupted when it
-//! runs past its time limit. Every failure is `E_ATTACHMENT`: the request gets the plain 500 page,
+//! Instance (no state carries over), linear memory is capped (a module has one memory and at most
+//! [`MAX_TABLES`] tables), and the call is interrupted when it runs past its time limit (the
+//! process's one epoch ticker, [`Ticking`]). At most [`ATTACH_MAX_CALLS`] calls of one attachment
+//! run at once per server. Every failure is `E_ATTACHMENT`: the request gets the plain 500 page,
 //! never the file.
 
 use std::collections::HashSet;
-use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -30,7 +30,9 @@ use wasmtime::{ExternType, Instance, Module, ResourceLimiter, Store, Trap, Updat
 use crate::digest::sha256;
 use crate::error::{ErrorCode, Result, SitefileError};
 use crate::export::exporter::random_hex;
-use crate::plugins::wasm::engine;
+use crate::plugins::wasm::{
+    declared_limits_reason, engine, Ticking, MAX_TABLES, MAX_TABLE_ELEMENTS,
+};
 
 /// Linear memory an attachment may use per call, in MiB.
 pub const ATTACH_MEMORY_MIB: usize = 64;
@@ -40,6 +42,9 @@ pub const ATTACH_TIMEOUT_MS: u64 = 50;
 pub const ATTACH_MAX_RESULT: usize = 1024 * 1024;
 /// Largest module file, in bytes.
 pub const ATTACH_MAX_MODULE: usize = 4 * 1024 * 1024;
+/// Calls of one attachment that may run at once in one server. A call that finds them all running
+/// waits for one to end, up to its time limit, and then fails (kind `busy`).
+pub const ATTACH_MAX_CALLS: usize = 4;
 
 /// Request headers an attachment sees only when it is declared `headers=sensitive`.
 pub const SENSITIVE_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
@@ -60,9 +65,6 @@ pub const HOST_HEADERS: [&str; 11] = [
     "upgrade",
     "x-sitefile-server",
 ];
-
-/// How often the ticker advances the engine's epoch while a call runs.
-const TICK: Duration = Duration::from_millis(5);
 
 const TRAPPED: &str = "the module trapped";
 const SIGNATURES: &str = "the module's exports do not have the signatures of the attachment ABI";
@@ -120,7 +122,7 @@ impl AttachmentDeclaration {
 /// Why a call failed. The message is the same text in both implementations for every kind.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentFailure {
-    /// `timeout`, `memory`, `result`, `trap`, `abi`, `invalid` or `error`.
+    /// `timeout`, `memory`, `result`, `trap`, `abi`, `invalid`, `error` or `busy`.
     pub kind: &'static str,
     pub message: String,
 }
@@ -149,6 +151,8 @@ fn kind_name(t: &ExternType) -> &'static str {
         ExternType::Global(_) => "global",
         ExternType::Table(_) => "table",
         ExternType::Memory(_) => "memory",
+        // WebAssembly.Module.imports() calls an exception tag "tag" too.
+        ExternType::Tag(_) => "tag",
     }
 }
 
@@ -234,11 +238,16 @@ pub fn check_attachment_module(
             ));
         }
     }
+    if let Some(why) = declared_limits_reason("an attachment", &module) {
+        return Err(refuse(name, why));
+    }
     Ok(AttachmentModule { digest, module })
 }
 
 /// Caps linear memory and remembers that the cap was hit: a module that asked for more than it
 /// may have has failed, whatever it does next (the TypeScript host sees the memory it grew to).
+/// The cap is per memory, so the store allows one memory (the module checks refuse more before a
+/// server starts) and [`MAX_TABLES`] tables of at most [`MAX_TABLE_ELEMENTS`] elements.
 struct Limiter {
     max: usize,
     denied: bool,
@@ -263,10 +272,16 @@ impl ResourceLimiter for Limiter {
         desired: usize,
         _maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
-        Ok(desired <= 1_000_000)
+        Ok(desired <= MAX_TABLE_ELEMENTS)
     }
     fn instances(&self) -> usize {
         1
+    }
+    fn memories(&self) -> usize {
+        1
+    }
+    fn tables(&self) -> usize {
+        MAX_TABLES
     }
 }
 
@@ -295,19 +310,10 @@ pub fn run_attachment(
             Ok(UpdateDeadline::Continue(1))
         }
     });
-    // The ticker advances the shared epoch until the call returns.
-    let (stop, stopped) = mpsc::channel::<()>();
-    let ticker = {
-        let engine = engine.clone();
-        thread::spawn(move || {
-            while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(TICK) {
-                engine.increment_epoch();
-            }
-        })
-    };
+    // The shared ticker advances the epoch until the call returns.
+    let ticking = Ticking::start().map_err(|why| failure("busy", why))?;
     let result = call_abi(&mut store, &module.module, request, limits);
-    drop(stop);
-    let _ = ticker.join();
+    drop(ticking);
     result
 }
 
@@ -845,8 +851,57 @@ type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 /// as `Failed`: nothing of a failed call is used.
 pub struct AttachmentChain {
     attachments: Vec<Attachment>,
+    /// One per attachment: how many of its calls run now (at most [`ATTACH_MAX_CALLS`]).
+    gates: Vec<CallGate>,
     log: Option<LogFn>,
     logged: Mutex<HashSet<String>>,
+}
+
+/// Counts the calls of one attachment that run at once.
+#[derive(Default)]
+struct CallGate {
+    running: Mutex<usize>,
+    freed: Condvar,
+}
+
+/// A running call's place in its [`CallGate`]; dropping it frees the place.
+struct CallSlot<'a>(&'a CallGate);
+
+impl CallGate {
+    /// A place among [`ATTACH_MAX_CALLS`], waiting up to `wait` for one; `None` when none freed.
+    fn enter(&self, wait: Duration) -> Option<CallSlot<'_>> {
+        let deadline = Instant::now() + wait;
+        let mut n = self.running.lock().unwrap_or_else(|p| p.into_inner());
+        while *n >= ATTACH_MAX_CALLS {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            n = self
+                .freed
+                .wait_timeout(n, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        *n += 1;
+        Some(CallSlot(self))
+    }
+}
+
+impl Drop for CallSlot<'_> {
+    fn drop(&mut self) {
+        let mut n = self.0.running.lock().unwrap_or_else(|p| p.into_inner());
+        *n = n.saturating_sub(1);
+        self.0.freed.notify_one();
+    }
+}
+
+/// Logged when every place of an attachment stayed taken for a call's whole time limit.
+fn busy() -> AttachmentFailure {
+    failure(
+        "busy",
+        format!("{ATTACH_MAX_CALLS} calls were already running"),
+    )
 }
 
 impl std::fmt::Debug for AttachmentChain {
@@ -868,6 +923,7 @@ impl AttachmentChain {
     /// `log` is told `error[E_ATTACHMENT]: …` once per attachment and kind of failure.
     pub fn new(attachments: Vec<Attachment>, log: Option<LogFn>) -> Self {
         AttachmentChain {
+            gates: attachments.iter().map(|_| CallGate::default()).collect(),
             attachments,
             log,
             logged: Mutex::new(HashSet::new()),
@@ -904,10 +960,15 @@ impl AttachmentChain {
 
     fn call(
         &self,
-        a: &Attachment,
+        i: usize,
         request: &AttachedRequest,
         response: Option<(u16, &[(String, String)])>,
     ) -> std::result::Result<AttachResult, AttachmentFailure> {
+        let a = &self.attachments[i];
+        // Each running call holds its memory; the number of them is bounded, not the connections.
+        let _slot = self.gates[i]
+            .enter(Duration::from_millis(a.declaration.limits.timeout_ms))
+            .ok_or_else(busy)?;
         let json = attach_request_json(
             &a.declaration,
             request,
@@ -927,7 +988,7 @@ impl AttachmentChain {
             if !a.declaration.request {
                 continue;
             }
-            match self.call(a, &now, None) {
+            match self.call(i, &now, None) {
                 Err(f) => {
                     self.fail(&a.declaration, &f);
                     return RequestPhase::Failed;
@@ -978,11 +1039,11 @@ impl AttachmentChain {
         base: &[(String, String)],
     ) -> ResponsePhase {
         let (mut status, mut headers, mut body) = (status, headers, None);
-        for a in self.attachments.iter().take(ran) {
+        for (i, a) in self.attachments.iter().enumerate().take(ran) {
             if !a.declaration.response {
                 continue;
             }
-            match self.call(a, request, Some((status, &headers))) {
+            match self.call(i, request, Some((status, &headers))) {
                 Err(f) => {
                     self.fail(&a.declaration, &f);
                     return ResponsePhase::Failed;
@@ -1774,6 +1835,12 @@ mod tests {
             ErrorCode::E_ATTACHMENT,
             "attachment 'x': an attachment can't import anything, so it can't reach files, the network or the clock; this module imports env.now (function)",
         );
+        // The memory limit is per memory: a module may have one (this one asks for 128 MiB more).
+        refused(
+            check_attachment_module("x", &plugin_fixture("attach-memories"), None, None),
+            ErrorCode::E_ATTACHMENT,
+            "attachment 'x': an attachment may have one memory; this module has 3",
+        );
         // A build plugin is not an attachment.
         refused(
             check_attachment_module("x", &plugin_fixture("const"), None, None),
@@ -2024,6 +2091,94 @@ mod tests {
             .map(|(_, v)| v)
             .collect();
         assert_eq!(cookies, ["a=b", "c=d"]);
+    }
+
+    #[test]
+    fn the_store_allows_one_memory_whatever_the_checks_let_through() {
+        // The checks refuse a module with several memories before a server starts; were one to get
+        // past them, the store's limits still refuse to create more than one memory.
+        let bytes = plugin_fixture("attach-memories");
+        let module = AttachmentModule {
+            digest: sha256(&bytes),
+            module: Module::new(engine(), &bytes).unwrap(),
+        };
+        let f = run_attachment(&module, b"{}", &AttachmentLimits::default()).unwrap_err();
+        assert_eq!((f.kind, f.message.as_str()), ("trap", TRAPPED), "{f:?}");
+        // One memory under the limit runs.
+        let probe =
+            check_attachment_module("probe", &std::fs::read(probe_path()).unwrap(), None, None)
+                .unwrap();
+        let request = attach_request_json(
+            &AttachmentDeclaration::new("probe", ""),
+            &AttachedRequest {
+                method: "GET".into(),
+                path: "/".into(),
+                raw_path: "/".into(),
+                query: String::new(),
+                headers: Vec::new(),
+                remote_address: None,
+            },
+            "00",
+            0,
+            None,
+        );
+        run_attachment(&probe, request.as_bytes(), &AttachmentLimits::default()).unwrap();
+    }
+
+    #[test]
+    fn calls_at_once_are_capped_per_attachment() {
+        // Every place of the attachment is taken: the next call waits its time limit, then fails
+        // closed (the plain 500 page), logged once.
+        let mut s = spec("");
+        s.timeout_ms = Some(100);
+        let (options, log) = probes(vec![s], SiteServerOptions::default());
+        let chain = options.attachments.clone().unwrap();
+        let held: Vec<_> = (0..ATTACH_MAX_CALLS)
+            .map(|_| chain.gates[0].enter(Duration::ZERO).unwrap())
+            .collect();
+        assert!(chain.gates[0].enter(Duration::ZERO).is_none());
+        let t0 = Instant::now();
+        for _ in 0..2 {
+            let r = get(&options, "/secret.txt");
+            assert_eq!((r.status, body(&r).as_str()), (500, ERROR_PAGE));
+        }
+        assert!(t0.elapsed() >= Duration::from_millis(200), "it waited");
+        assert_eq!(
+            *log.lock().unwrap(),
+            [format!(
+                "error[E_ATTACHMENT]: attachment 'probe': {ATTACH_MAX_CALLS} calls were already running"
+            )]
+        );
+        // A place that frees while a call waits is the waiting call's.
+        let mut held = held;
+        let one = held.pop();
+        let r = std::thread::scope(|s| {
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(one);
+            });
+            get(&options, "/secret.txt")
+        });
+        assert_eq!((r.status, body(&r).as_str()), (200, "the file\n"));
+        drop(held);
+        assert_eq!(*chain.gates[0].running.lock().unwrap(), 0);
+        // Many calls at once: each one runs or waits, none fails, and every place is free after.
+        let mut s = spec("");
+        s.timeout_ms = Some(SLOW);
+        let (options, log) = probes(vec![s], SiteServerOptions::default());
+        let options = Arc::new(options);
+        let threads: Vec<_> = (0..ATTACH_MAX_CALLS * 3)
+            .map(|_| {
+                let options = options.clone();
+                std::thread::spawn(move || get(&options, "/secret.txt").status)
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), 200);
+        }
+        assert!(log.lock().unwrap().is_empty());
+        let chain = options.attachments.clone().unwrap();
+        assert_eq!(*chain.gates[0].running.lock().unwrap(), 0);
     }
 
     #[test]

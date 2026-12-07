@@ -4,7 +4,8 @@
 import { Worker } from 'node:worker_threads';
 import { sha256 } from './digest.js';
 import { SitefileError } from './errors.js';
-import { ATTACH_MAX_MODULE, AttachmentFailure, type AttachmentLimits, type AttachmentRunner } from './attach.js';
+import { ATTACH_MAX_CALLS, ATTACH_MAX_MODULE, AttachmentFailure, type AttachmentLimits, type AttachmentRunner } from './attach.js';
+import { wasmLimitsReason } from './plugins/wasm.js';
 
 const REQUIRED_EXPORTS: ReadonlyArray<[string, WebAssembly.ImportExportKind]> = [
   ['memory', 'memory'],
@@ -44,6 +45,8 @@ export function checkAttachmentModule(name: string, bytes: Uint8Array, integrity
       throw refuse(name, `an attachment must export ${kind} '${ename}'${plugin}`);
     }
   }
+  const limits = wasmLimitsReason('an attachment', bytes);
+  if (limits !== undefined) throw refuse(name, limits);
   return digest;
 }
 
@@ -201,7 +204,10 @@ class Lane {
   }
 }
 
-/** Up to `lanes` workers of one module; a call waits for a free one. */
+/**
+ * Up to `lanes` workers of one module; a call waits for a free one, up to `waitMs` (default: the module's time
+ * limit), and then fails with kind `busy`.
+ */
 class Pool {
   private readonly idle: Lane[] = [];
   private readonly all: Lane[] = [];
@@ -210,9 +216,10 @@ class Pool {
   constructor(
     private readonly module: AttachmentModule,
     private readonly lanes: number,
+    private readonly waitMs: number = module.limits.timeoutMs,
   ) {}
 
-  private lane(): Lane | Promise<Lane> {
+  private lane(wait = false): Lane | Promise<Lane> {
     const free = this.idle.pop();
     if (free) return free;
     if (this.all.length < this.lanes) {
@@ -220,7 +227,21 @@ class Pool {
       this.all.push(lane);
       return lane;
     }
-    return new Promise((resolve) => this.waiting.push(resolve));
+    if (!wait) {
+      return new Promise((resolve) => this.waiting.push(resolve));
+    }
+    return new Promise((resolve, reject) => {
+      const take = (lane: Lane): void => {
+        clearTimeout(timer);
+        resolve(lane);
+      };
+      const timer = setTimeout(() => {
+        const i = this.waiting.indexOf(take);
+        if (i >= 0) this.waiting.splice(i, 1);
+        reject(new AttachmentFailure('busy', `${this.lanes} calls were already running`));
+      }, this.waitMs);
+      this.waiting.push(take);
+    });
   }
 
   async warm(): Promise<void> {
@@ -239,7 +260,7 @@ class Pool {
   }
 
   async call(request: Uint8Array): Promise<Uint8Array> {
-    const lane = await this.lane();
+    const lane = await this.lane(true);
     try {
       return await lane.call(request);
     } finally {
@@ -255,14 +276,16 @@ class Pool {
 }
 
 /**
- * The {@link AttachmentRunner} of the Node servers: a pool of worker threads per attachment. An idle worker does
- * not keep the process alive; {@link NodeAttachmentRunner.close} stops them.
+ * The {@link AttachmentRunner} of the Node servers: a pool of up to `lanes` worker threads per attachment
+ * ({@link ATTACH_MAX_CALLS}); a call that finds them all busy waits up to `waitMs` (default: the attachment's time
+ * limit) and then fails with kind `busy`. An idle worker does not keep the process alive;
+ * {@link NodeAttachmentRunner.close} stops them.
  */
 export class NodeAttachmentRunner implements AttachmentRunner {
   private readonly pools: Pool[];
 
-  constructor(modules: readonly AttachmentModule[], lanes = 2) {
-    this.pools = modules.map((m) => new Pool(m, Math.max(1, lanes)));
+  constructor(modules: readonly AttachmentModule[], lanes = ATTACH_MAX_CALLS, waitMs?: number) {
+    this.pools = modules.map((m) => new Pool(m, Math.max(1, lanes), waitMs));
   }
 
   /** Compile every module in a worker, so the first request does not pay for it. */

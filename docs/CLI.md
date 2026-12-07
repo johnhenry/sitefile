@@ -2195,7 +2195,12 @@ neither can be used as the other:
 - **A fresh instance per call.** Nothing is kept between requests, between the two phases of one request, or
   between attachments.
 - **Limits**, lower than a plugin's because a module runs on every request: 64 MiB of linear memory per call, 50 ms
-  per call, a result of at most 1 MiB, a module file of at most 4 MiB.
+  per call, a result of at most 1 MiB, a module file of at most 4 MiB. The memory limit is per memory, so a module
+  may have one memory (the exported `memory`) and at most four tables; one that declares more is refused when the
+  server starts (`error[E_ATTACHMENT]: attachment 'gate': an attachment may have one memory; this module has 3`).
+- **At most 4 calls of one attachment run at once** in a server. A call that finds them all running waits for one
+  to end, up to its time limit, and then fails closed like any other failure
+  (`error[E_ATTACHMENT]: attachment 'gate': 4 calls were already running`).
 - **Fail closed.** A trap, a call that runs past its time limit, memory or a result over the limit, a result that
   is not UTF-8 JSON, an unknown or wrong field and a module's own `{"error": …}` are all the same thing: the
   request gets the plain `500` page, never the file and never what a later attachment or the site would have

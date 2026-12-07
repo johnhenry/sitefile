@@ -1,0 +1,5 @@
+FROM scratch
+# The module has three memories; the memory limit is per memory, so a plugin may have one.
+PLUGIN mem FROM ./plugins/memories.wasm
+TRANSFORM ./a.txt WITH mem TO /a.txt
+EXPORT /
