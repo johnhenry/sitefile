@@ -1,18 +1,32 @@
 // UTF-8 helpers with no `Buffer` (the build core, `./build-core.ts`, loads in a browser).
 
-/** Order strings by their UTF-8 bytes (`Buffer.compare` on the encodings), without `Buffer`. */
+/**
+ * Order strings by their UTF-8 bytes (`Buffer.compare` on the encodings), without `Buffer`. UTF-8 order is code point
+ * order, and the encoder writes a lone surrogate as U+FFFD (EF BF BD), so one compares as U+FFFD here too.
+ */
 export function compareUtf8(a: string, b: string): number {
-  // UTF-16 order differs from UTF-8 order only between a surrogate (U+D800..U+DFFF) and U+E000..U+FFFF.
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    const x = a.charCodeAt(i);
-    const y = b.charCodeAt(i);
-    if (x === y) continue;
-    const fx = x >= 0xd800 && x <= 0xdfff ? x + 0x2000 : x >= 0xe000 ? x - 0x800 : x;
-    const fy = y >= 0xd800 && y <= 0xdfff ? y + 0x2000 : y >= 0xe000 ? y - 0x800 : y;
-    return fx < fy ? -1 : 1;
+  if (a === b) return 0;
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = codePointAt(a, i);
+    const y = codePointAt(b, j);
+    if (x !== y) return x < y ? -1 : 1;
+    i += x > 0xffff ? 2 : 1;
+    j += y > 0xffff ? 2 : 1;
   }
-  return a.length === b.length ? 0 : a.length < b.length ? -1 : 1;
+  return i < a.length ? 1 : j < b.length ? -1 : 0;
+}
+
+/** The code point at `i`: a surrogate pair's, U+FFFD for a lone surrogate (as the UTF-8 encoder writes it). */
+function codePointAt(s: string, i: number): number {
+  const c = s.charCodeAt(i);
+  if (c < 0xd800 || c > 0xdfff) return c;
+  if (c <= 0xdbff && i + 1 < s.length) {
+    const d = s.charCodeAt(i + 1);
+    if (d >= 0xdc00 && d <= 0xdfff) return ((c - 0xd800) << 10) + (d - 0xdc00) + 0x10000;
+  }
+  return 0xfffd;
 }
 
 /** UTF-8 byte length of a string, without `Buffer`. */

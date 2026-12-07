@@ -52,6 +52,19 @@ test('compareUtf8 orders as Buffer.compare on the UTF-8 bytes; utf8Length is Buf
   assert.equal(utf8Length('\ud800'), Buffer.byteLength('\ud800', 'utf8'), 'a lone surrogate is U+FFFD, three bytes');
 });
 
+test('compareUtf8 orders lone surrogates as the UTF-8 encoder writes them (U+FFFD), as Buffer.compare does', () => {
+  const tricky = ['', 'a', '\ud800', '\udc00', '\udbff', '\udfff', '\ufffd', '\uffff', '\ue000', '\ud7ff', '\u{10000}', '\u{10ffff}', '\ud800a', 'a\ud800', '\ud800\ud800', '\udc00\ud800', '\ud83d\ude00', '\ude00\ud83d', '\ud800\u{10000}', '\ufffd\ufffd', '\uffff\ud800', 'x\udfffy', 'x\ufffdy', 'x\uffffy'];
+  for (const a of tricky) {
+    for (const b of tricky) {
+      const want = Math.sign(Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+      assert.equal(Math.sign(compareUtf8(a, b)), want, `${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
+    }
+  }
+  // the reported cases
+  assert.equal(compareUtf8('\uffff', '\ud800'), 1);
+  assert.equal(compareUtf8('\ud800', '\ufffd'), 0);
+});
+
 test('posixNormalize and posixBasename equal node:path on a corpus', () => {
   const corpus = [
     '', '.', './', '..', '../', '/', '//', '///a', 'a', 'a/', 'a//b', 'a/./b', 'a/../b', 'a/../../b', '../a/..', 'a/b/../../..',
