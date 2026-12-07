@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **wasmtime 36 LTS, and WebAssembly resources bounded per call and per server** (johnhenry/sitefile#387, PR
-  #PRNUM). The Rust port moves from wasmtime 29.0.1, which has published advisories with no 29.x fix (among them
+  #388, commit 1a200e8). The Rust port moves from wasmtime 29.0.1, which has published advisories with no 29.x fix (among them
   RUSTSEC-2026-0096, a Cranelift miscompile on aarch64 that allows a sandbox escape), to 36.0.24, the newest patch of
   the 36.x LTS line; `rust-version` is now 1.86. The memory limit of a wasm plugin (`--plugin-memory`) and of an
   attachment (64 MiB) is per memory, so **a module may now have one memory and at most four tables**: one that
