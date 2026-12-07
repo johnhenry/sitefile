@@ -176,8 +176,28 @@ export function writeZip(tree: Tree, options: WriterOptions = {}, first: readonl
 const BLOCK = 512;
 const TAR_MAX_SIZE = 8 ** 11 - 1; // 11 octal digits
 
-function putOctal(h: Buffer, at: number, width: number, value: number): void {
-  h.write(value.toString(8).padStart(width - 1, '0') + '\0', at, 'latin1');
+// The tar writer uses no `Buffer`: OCI layers are tars, and the build core (src/build-core.ts) writes them in a browser.
+
+/** Write an ASCII string into `h` at `at` (`Buffer#write(s, at, 'latin1')`). */
+function putAscii(h: Uint8Array, s: string, at: number): void {
+  for (let i = 0; i < s.length; i++) h[at + i] = s.charCodeAt(i) & 0xff;
+}
+
+/** The byte arrays one after the other (`Buffer.concat`). */
+function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  let n = 0;
+  for (const c of chunks) n += c.length;
+  const out = new Uint8Array(n);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+function putOctal(h: Uint8Array, at: number, width: number, value: number): void {
+  putAscii(h, value.toString(8).padStart(width - 1, '0') + '\0', at);
 }
 
 /** Largest prefix of `s` (UTF-8) not longer than `max` bytes, cut on a character boundary. */
@@ -189,8 +209,8 @@ function utf8Head(s: string, max: number): Uint8Array {
   return b.subarray(0, end);
 }
 
-function tarHeader(name: Uint8Array, prefix: Uint8Array, size: number, mode: number, mtime: number, type: string): Buffer {
-  const h = Buffer.alloc(BLOCK);
+function tarHeader(name: Uint8Array, prefix: Uint8Array, size: number, mode: number, mtime: number, type: string): Uint8Array {
+  const h = new Uint8Array(BLOCK);
   h.set(name, 0);
   putOctal(h, 100, 8, mode);
   putOctal(h, 108, 8, 0); // uid
@@ -198,19 +218,19 @@ function tarHeader(name: Uint8Array, prefix: Uint8Array, size: number, mode: num
   putOctal(h, 124, 12, size);
   putOctal(h, 136, 12, mtime);
   h.fill(0x20, 148, 156); // checksum placeholder
-  h.write(type, 156, 'latin1');
-  h.write('ustar\0', 257, 'latin1');
-  h.write('00', 263, 'latin1');
+  putAscii(h, type, 156);
+  putAscii(h, 'ustar\0', 257);
+  putAscii(h, '00', 263);
   h.set(prefix, 345);
   let sum = 0;
   for (const b of h) sum += b;
-  h.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'latin1');
+  putAscii(h, sum.toString(8).padStart(6, '0') + '\0 ', 148);
   return h;
 }
 
 function padTo512(data: Uint8Array): Uint8Array[] {
   const rem = data.length % BLOCK;
-  return rem === 0 ? [data] : [data, Buffer.alloc(BLOCK - rem)];
+  return rem === 0 ? [data] : [data, new Uint8Array(BLOCK - rem)];
 }
 
 function paxRecord(key: string, value: string): Uint8Array {
@@ -218,7 +238,7 @@ function paxRecord(key: string, value: string): Uint8Array {
   // The length counts its own decimal digits.
   let len = body.length + 1;
   while (String(len).length + body.length !== len) len = String(len).length + body.length;
-  return Buffer.concat([Buffer.from(String(len), 'latin1'), body]);
+  return concatBytes([new TextEncoder().encode(String(len)), body]);
 }
 
 /** Split `name` for the ustar name/prefix fields, or undefined if it cannot fit. */
@@ -254,8 +274,8 @@ export function writeTar(tree: Tree, options: WriterOptions = {}): Uint8Array {
     }
     chunks.push(tarHeader(split.name, split.prefix, e.bytes.length, e.mode, mtime, '0'), ...padTo512(e.bytes));
   }
-  chunks.push(Buffer.alloc(BLOCK * 2));
-  return Buffer.concat(chunks);
+  chunks.push(new Uint8Array(BLOCK * 2));
+  return concatBytes(chunks);
 }
 
 /** gzip of the tar, header mtime 0 and no filename, so the stream is reproducible. */

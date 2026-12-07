@@ -34,6 +34,10 @@
     "./site-handler": {
       "types": "./lib/src/site-handler.d.ts",
       "default": "./lib/src/site-handler.js"
+    },
+    "./build-core": {
+      "types": "./lib/src/build-core.d.ts",
+      "default": "./lib/src/build-core.js"
     }
   },
   "types": "./lib/src/index.d.ts",

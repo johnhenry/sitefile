@@ -1,7 +1,3 @@
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import path from 'node:path';
-import { gunzipSync } from 'node:zlib';
 import { gzipTar, writeTar } from './archive-writers.js';
 import type { Referrer } from './attest.js';
 import { sha256 } from './digest.js';
@@ -9,7 +5,7 @@ import { SitefileError } from './errors.js';
 import type { OciCompression } from './language/ast.js';
 import { normalizeVirtual } from './paths.js';
 import { parseRef } from './ref.js';
-import { extractArchive } from './resources/archive.js';
+import { sha256Bytes } from './hash.js';
 import { makeFile, Tree, type FileNode } from './tree.js';
 
 /**
@@ -126,7 +122,12 @@ export interface OciImage {
 
 /** The site layer (0-based, of `n`) a file belongs to: the first 4 bytes of SHA-256 of its path, mod n. */
 export function layerOf(path: string, n: number): number {
-  return n <= 1 ? 0 : createHash('sha256').update(path).digest().readUInt32BE(0) % n;
+  return n <= 1 ? 0 : new DataView(sha256Bytes(path).buffer).getUint32(0) % n;
+}
+
+/** Bytes as UTF-8 text, as `Buffer#toString('utf8')` decodes them (a BOM is kept, bad sequences become U+FFFD). */
+function utf8Text(bytes: Uint8Array): string {
+  return new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
 }
 
 /** JSON with sorted keys and no whitespace. */
@@ -312,7 +313,7 @@ export interface ParsedIndex {
 
 /** Read an image index (OCI) or manifest list (Docker): each child's digest, size and `os/arch[/variant]`. */
 export function parseIndex(bytes: Uint8Array): ParsedIndex {
-  const j = JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string, unknown>;
+  const j = JSON.parse(utf8Text(bytes)) as Record<string, unknown>;
   if (j.schemaVersion !== 2 || (j.mediaType !== undefined && j.mediaType !== MEDIA.index && j.mediaType !== MEDIA.dockerList) || !Array.isArray(j.manifests)) throw new Error('not an image index');
   const manifests = (j.manifests as Array<Record<string, unknown>>).map((m) => {
     if (typeof m?.digest !== 'string' || !SHA.test(m.digest) || typeof m.size !== 'number' || !Number.isSafeInteger(m.size) || m.size < 0) throw new Error('bad index entry');
@@ -381,7 +382,7 @@ export const OCI_LAYOUT_BYTES = enc.encode('{"imageLayoutVersion":"1.0.0"}');
 const SHA = /^sha256:[0-9a-f]{64}$/;
 
 export function decodeIndex(bytes: Uint8Array): IndexEntry[] {
-  const j = JSON.parse(Buffer.from(bytes).toString('utf8')) as { schemaVersion?: unknown; manifests?: unknown };
+  const j = JSON.parse(utf8Text(bytes)) as { schemaVersion?: unknown; manifests?: unknown };
   if (j.schemaVersion !== 2 || !Array.isArray(j.manifests)) throw new Error('not an OCI image index');
   return (j.manifests as Array<Record<string, unknown>>).map((m) => {
     if (typeof m.digest !== 'string' || !SHA.test(m.digest) || typeof m.size !== 'number') throw new Error('bad index entry');
@@ -485,7 +486,7 @@ function desc(d: unknown, what: string): Descriptor {
 }
 
 export function parseManifest(bytes: Uint8Array): ParsedManifest {
-  const m = JSON.parse(Buffer.from(bytes).toString('utf8')) as Record<string, unknown>;
+  const m = JSON.parse(utf8Text(bytes)) as Record<string, unknown>;
   // OCI manifests may omit mediaType; Docker v2 manifests (pulled images) are read as-is.
   if (m.schemaVersion !== 2 || (m.mediaType !== undefined && m.mediaType !== MEDIA.manifest && m.mediaType !== MEDIA.dockerManifest) || !Array.isArray(m.layers)) {
     throw new Error('not an image manifest (OCI or Docker v2)');
@@ -504,7 +505,7 @@ export interface ParsedConfig {
 }
 
 export function parseConfig(bytes: Uint8Array): ParsedConfig {
-  const c = JSON.parse(Buffer.from(bytes).toString('utf8')) as {
+  const c = JSON.parse(utf8Text(bytes)) as {
     os?: unknown;
     architecture?: unknown;
     created?: unknown;
@@ -541,62 +542,6 @@ export function siteLayerIndices(m: ParsedManifest, cfg: ParsedConfig): number[]
   return m.layers.length > 1 && cfg.labels[ANN.root] !== undefined ? [m.layers.length - 1] : [];
 }
 
-/**
- * Decode a site image's files, verifying the layer digest and diff_id.
- * `layerBytes` are the compressed blob bytes. Returns the tree under the image's root (its
- * `dev.sitefile.root` label, else `/`), or under `rootOverride` (`FROM image … AT <dir>`).
- */
-export async function extractImageFiles(
-  m: ParsedManifest,
-  cfg: ParsedConfig,
-  layerBytes: Uint8Array | readonly Uint8Array[],
-  origin: string,
-  rootOverride?: string,
-): Promise<Tree> {
-  const blobs = layerBytes instanceof Uint8Array ? [layerBytes] : layerBytes;
-  const indices = siteLayerIndices(m, cfg);
-  if (indices.length === 0 || indices.length !== blobs.length || indices.some((i) => m.layers[i]?.mediaType !== MEDIA.layer && m.layers[i]?.mediaType !== MEDIA.layerTar)) {
-    throw new SitefileError('E_STORE', `${origin}: not a Sitefile image (only single-layer tar or tar+gzip images, or images built with BASE, hold site files)`);
-  }
-  const root = rootOverride ?? cfg.labels[ANN.root] ?? '/';
-  let files: Array<readonly [string, FileNode]> = [];
-  for (const [k, idx] of indices.entries()) {
-    const layer = m.layers[idx]!;
-    const bytes = blobs[k]!;
-    if (sha256(bytes) !== layer.digest || bytes.byteLength !== layer.size) {
-      throw new SitefileError('E_STORE', `${origin}: layer blob does not match its digest`);
-    }
-    let tar: Uint8Array = bytes;
-    if (layer.mediaType === MEDIA.layer) {
-      try {
-        tar = new Uint8Array(gunzipSync(bytes));
-      } catch (e) {
-        throw new SitefileError('E_STORE', `${origin}: layer is not valid gzip`, undefined, { cause: e });
-      }
-    }
-    if (sha256(tar) !== cfg.diffIds[idx]) throw new SitefileError('E_STORE', `${origin}: layer content does not match the config diff_id`);
-    const all = await extractArchive(tar, origin, { maxEntries: 1_000_000, maxTotalBytes: 8 * 2 ** 30, maxRatio: Number.MAX_SAFE_INTEGER });
-    files = files.concat(all.subtree(normalizeVirtual(root).path).entries());
-  }
-  // Site layers hold disjoint paths; were one repeated, the upper layer wins, as in a container.
-  return Tree.empty.withFiles(files, 'overwrite');
-}
-
-/**
- * Label values for an image built from `contextDir`: the title (directory name),
- * extra `--label`s, and, only with `--git-labels`, source/revision from a git
- * checkout. Git labels are opt-in because they make the image ID change with
- * every commit even when the files don't, and because finding the checkout
- * reads outside the build context.
- */
-export async function imageMeta(
-  contextDir: string,
-  opts: { readonly git?: boolean; readonly labels?: Readonly<Record<string, string>> } = {},
-): Promise<Pick<OciOptions, 'title' | 'source' | 'revision' | 'labels'>> {
-  const info = opts.git ? await gitInfo(contextDir) : {};
-  return { title: path.basename(path.resolve(contextDir)), ...info, ...(opts.labels ? { labels: opts.labels } : {}) };
-}
-
 const LABEL_KEY = /^[A-Za-z0-9][A-Za-z0-9._\/-]{0,254}$/;
 
 /** Parse `--label key=value` flags. */
@@ -609,60 +554,6 @@ export function parseLabels(flags: readonly string[]): Record<string, string> {
       throw new SitefileError('E_USAGE', `--label expects key=value with a key like org.example.team, got '${f}'`);
     }
     out[key] = f.slice(eq + 1);
-  }
-  return out;
-}
-
-/** Best-effort `org.opencontainers.image.{source,revision}` from a git checkout (never runs git; credentials in URLs are dropped). */
-export async function gitInfo(contextDir: string): Promise<{ source?: string; revision?: string }> {
-  const out: { source?: string; revision?: string } = {};
-  let dir = path.resolve(contextDir);
-  let gitDir: string | undefined;
-  for (let i = 0; i < 8; i++) {
-    const g = path.join(dir, '.git');
-    if (await readFile(path.join(g, 'HEAD'), 'utf8').then(() => true, () => false)) {
-      gitDir = g;
-      break;
-    }
-    const up = path.dirname(dir);
-    if (up === dir) break;
-    dir = up;
-  }
-  if (!gitDir) return out;
-  try {
-    const head = (await readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim();
-    let rev = head;
-    const m = /^ref: (refs\/[\w./-]+)$/.exec(head);
-    if (m) {
-      rev = await readFile(path.join(gitDir, m[1] as string), 'utf8').then(
-        (t) => t.trim(),
-        async () => {
-          const packed = await readFile(path.join(gitDir as string, 'packed-refs'), 'utf8').catch(() => '');
-          return packed.split('\n').find((l) => l.endsWith(` ${m[1]}`))?.split(' ')[0] ?? '';
-        },
-      );
-    }
-    if (/^[0-9a-f]{40,64}$/.test(rev)) out.revision = rev;
-  } catch {
-    /* unknown */
-  }
-  try {
-    const cfg = await readFile(path.join(gitDir, 'config'), 'utf8');
-    const url = /\[remote "origin"\][^[]*?\burl\s*=\s*(\S+)/.exec(cfg)?.[1];
-    if (url) {
-      const u = /^[a-z+]+:\/\//.test(url) ? new URL(url) : undefined;
-      if (u) {
-        u.username = '';
-        u.password = '';
-        u.search = '';
-        u.hash = '';
-        out.source = u.toString();
-      } else if (/^[\w.-]+@[\w.-]+:[\w./-]+$/.test(url)) {
-        out.source = url; // scp-style: user@host:path (no secret)
-      }
-    }
-  } catch {
-    /* unknown */
   }
   return out;
 }

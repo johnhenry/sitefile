@@ -2,6 +2,7 @@ import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { crc32, gunzip as gunzipCb, inflateRaw as inflateRawCb, inflateRawSync, zstdDecompress as zstdDecompressCb, type ZlibOptions, type ZstdOptions } from 'node:zlib';
 import { promisify } from 'node:util';
 import { SitefileError, type SourceSpan } from '../errors.js';
+import { sharedHashing } from '../hash.js';
 import { normalizeVirtual } from '../paths.js';
 import { makeFile, Tree, type FileNode } from '../tree.js';
 import { DEFAULT_ARCHIVE_LIMITS, type ArchiveLimits } from './types.js';
@@ -26,12 +27,17 @@ type Add = (name: string, kind: 'file' | 'dir', bytes: Uint8Array, mode: number)
  * links, devices) are rejected, not skipped. A single top-level directory is
  * kept as-is.
  */
-export async function extractArchive(
+export function extractArchive(
   bytes: Uint8Array,
   origin: string,
   limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
   span?: SourceSpan,
 ): Promise<Tree> {
+  // Its file digests use the built-in hashing: never while a build core build with a host's hash runs (../hash.ts).
+  return sharedHashing(() => extractUnlocked(bytes, origin, limits, span));
+}
+
+async function extractUnlocked(bytes: Uint8Array, origin: string, limits: ArchiveLimits, span?: SourceSpan): Promise<Tree> {
   if (isWebBundle(bytes)) return webBundleToTree(readWebBundle(bytes, origin, limits, span), origin, span);
   const { add, files } = collector(origin, limits, span, true);
   const compression = isGzip(bytes) ? 'gzip' : isZstd(bytes) ? 'zstd' : undefined;

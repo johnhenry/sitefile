@@ -1,6 +1,7 @@
 // PRECACHE (docs/LANGUAGE.md, "Precache manifest"): a Workbox-style list of the files a service worker
 // precaches, `[{url, revision}]`. Ported as rust/src/precache.rs: both must write the same bytes.
-import { createHash } from 'node:crypto';
+import { sha256Bytes, toHex } from './hash.js';
+import { compareUtf8 } from './utf8.js';
 import { SitefileError, type SourceSpan } from './errors.js';
 import { globMatches, HASH_LENGTH } from './fingerprint.js';
 import { encodePath } from './links.js';
@@ -19,7 +20,7 @@ export interface PrecacheOp {
 }
 
 function utf8Compare(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  return compareUtf8(a, b);
 }
 
 /**
@@ -34,7 +35,7 @@ export function precacheEntries(tree: Tree, op: PrecacheOp, fingerprinted: Reado
     if (p === op.dest || p === op.into || !op.patterns.some((pat) => globMatches(pat, p))) continue;
     const below = op.root === '/' ? p : p.startsWith(op.root + '/') ? p.slice(op.root.length) : undefined;
     if (below === undefined) continue;
-    const revision = fingerprinted.has(p) ? null : createHash('sha256').update(node.bytes).digest('hex').slice(0, HASH_LENGTH);
+    const revision = fingerprinted.has(p) ? null : toHex(sha256Bytes(node.bytes)).slice(0, HASH_LENGTH);
     out.push({ url: encodePath(below), revision });
   }
   return out.sort((a, b) => utf8Compare(a.url, b.url));

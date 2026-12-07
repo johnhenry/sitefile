@@ -1,13 +1,14 @@
 // CSP (docs/LANGUAGE.md, "Content Security Policy"): a policy per exported page with the hashes of its
 // inline scripts and styles. Ported as rust/src/csp.rs: both must write the same headers and pages.
-import { createHash } from 'node:crypto';
+import { sha256Bytes, toBase64 } from './hash.js';
 import { inlineBlocks, referenceKind } from './links.js';
 import { cspMeta, cspPolicy, pagePatterns, type HeaderRule } from './site.js';
 import { makeFile, type FileNode, type Tree } from './tree.js';
+import { compareUtf8 } from './utf8.js';
 
 /** `sha256-<base64>` of a text's UTF-8 bytes, as CSP hash sources name it. */
 export function cspHash(text: string): string {
-  return 'sha256-' + createHash('sha256').update(text, 'utf8').digest('base64');
+  return 'sha256-' + toBase64(sha256Bytes(text));
 }
 
 const SPACE_OR_CONTROL = /[\u0000- \u007f]/;
@@ -30,7 +31,7 @@ export function cspPages(tree: Tree, exportPath: string, base: string, meta: boo
   const rules: HeaderRule[] = [];
   const pages: Array<[string, FileNode]> = [];
   const headless: string[] = [];
-  const entries = tree.entries().sort(([a], [b]) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+  const entries = tree.entries().sort(([a], [b]) => compareUtf8(a, b));
   for (const [p, node] of entries) {
     if (referenceKind(p) !== 'html') continue;
     const url = exportPath === '/' ? p : p.startsWith(exportPath + '/') ? p.slice(exportPath.length) : undefined;

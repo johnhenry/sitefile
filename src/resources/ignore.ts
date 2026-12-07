@@ -20,6 +20,9 @@ interface Rule {
   readonly re: RegExp;
 }
 
+/** The ignore file read from the context root. */
+export const SITEFILEIGNORE = '.sitefileignore';
+
 export class IgnoreRules {
   private constructor(private readonly rules: readonly Rule[]) {}
 

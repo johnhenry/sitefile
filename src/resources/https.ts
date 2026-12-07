@@ -7,6 +7,9 @@ import { SitefileError, isSitefileError, type SourceSpan } from '../errors.js';
 import type { FetchPolicy } from './types.js';
 import { isPublicAddress } from './netpolicy.js';
 import { checkHostRules, proxyFor, type NetworkSettings, type ProxyConfig } from './network.js';
+import { redactUrl } from './redact-url.js';
+
+export { redactUrl };
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const USER_AGENT = 'sitefile/0.1';
@@ -39,17 +42,6 @@ export interface FetchRequest {
   readonly originHeaders?: Readonly<Record<string, string>>;
 }
 
-/** A URL rendered without any userinfo, safe for error messages. */
-export function redactUrl(url: URL | string): string {
-  try {
-    const u = new URL(String(url));
-    u.username = '';
-    u.password = '';
-    return u.href;
-  } catch {
-    return '<invalid url>';
-  }
-}
 
 function stripBrackets(host: string): string {
   return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;

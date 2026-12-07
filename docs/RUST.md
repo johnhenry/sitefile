@@ -151,7 +151,7 @@ to find in the other:
 | `site` (SITEMAP, FEED, `_redirects`/`_headers` writers); the rules section of `server` | `site.ts`; `serve-rules.ts` |
 | `links` (the HTML/CSS reference scanner), `fingerprint` (FINGERPRINT), `checklinks` (CHECKLINKS) | `links.ts`, `fingerprint.ts`, `checklinks.ts` |
 | `plugins::{host, wasm, exec, cache}`, `registry`, `registry_cache`, `base_image` | `plugins/*`, `registry*.ts` (`registry-cache.ts`), `base-image.ts` |
-| `executor`, `cli` | `executor.ts`, `cli.ts`, `cli/*` |
+| `executor`, `cli` | `executor.ts` with `stages.ts` (the stage runner both the CLI build and the build core run), `cli.ts`, `cli/*` |
 | `explain` (`sitefile graph`, `sitefile why`) | `explain.ts` |
 | `lint` (lint rules of `sitefile validate` and the language server) | `lint.ts` |
 | `watch` (watch mode: polling, ignore rules, rebuild loop) | `watch.ts`, `cli/watch.ts` |
@@ -484,6 +484,13 @@ protocol v2, not by running the `git` program:
   `rust/tests/repo_imports.rs` runs the Rust CLI against a small in-test server.
 
 ## Known differences
+
+- **The build core** (`@johnhenry/sitefile/build-core`, docs/CLI.md, "Building without a file system: the build
+  core") is TypeScript only: a build from files held in memory, for hosts with no file system or `node:` modules (a
+  browser, a service worker). The Rust crate builds from a folder (`executor::build`). The build core runs the same
+  stage runner as the TypeScript CLI build, and a test compares their output, so it adds no behaviour of its own to
+  check against the Rust port; what it refuses (IMPORT, PLUGIN, TOOL, `FROM image`, an OCI BASE, `CHECKLINKS
+  --external`, and `PRECOMPRESS br` where there is no Brotli encoder) is a limit of the host, not of the language.
 
 - **`--env-file` naming a file that does not exist** (`up`, `ps`, `down`). Node itself looks at an `--env-file` option
   anywhere on its command line, also after the script, and stops before sitefile runs when the file is

@@ -108,6 +108,85 @@ and removed afterwards. `build`, `validate`, `inspect`, `graph` and `why` accept
 - `--watch` needs a local context (usage error). A ref is resolved on every build; name a commit for a
   reproducible one.
 
+### Building without a file system: the build core
+
+`@johnhenry/sitefile/build-core` is `sitefile build` as a function of files the host passes in, for places with no
+folder to read and no `node:` modules: a web page, a service worker, an edge function, or a test (johnhenry/sitefile#382).
+It parses the recipe with the same parser, plans it with the same planner and runs the plan with the same stage
+runner (`src/stages.ts`) as the CLI build, so the files it gives are the files `sitefile build` writes, byte for byte
+and mode for mode, and an instruction added to the language reaches every host at once. The entry and everything it
+imports are free of `node:` modules and of packages (a test reads the module graph), and it runs with no `process`,
+`Buffer` or `require` (a test builds a recipe that way and compares the result with the CLI's).
+
+```ts
+import { buildFromContext, ociImage } from '@johnhenry/sitefile/build-core';
+
+const te = new TextEncoder();
+const result = await buildFromContext({
+  context: {                                   // context-relative paths; bytes, a string (UTF-8), or { bytes, mode }
+    Sitefile: 'FROM scratch\nCOPY site/ /\nREDIRECT /old /new.html\nHEADER /* X-Frame-Options: DENY\nEXPORT /\n',
+    'site/index.html': te.encode('<h1>Home</h1>'),
+    'site/new.html': '<p>new</p>',
+    'site/run.sh': { bytes: '#!/bin/sh\n', mode: 0o755 },
+  },
+});
+result.output;     // the exported files (a Tree: get, isFile, isDirectory, entries), with _redirects and _headers
+result.warnings;   // what the CLI prints as warnings
+const image = ociImage(result, { title: 'site' });   // what `--format oci` writes: layout, archive(), the layer
+```
+
+- **`buildFromContext(options)`** takes `context` (a plain object, a `Map` or an iterable of `[path, file]`; a leading
+  `./` or `/` is the context root; any executable bit in `mode` makes a file 0755, as on disk), and optionally
+  `sitefile` (the recipe text; default: the first of `recipeNames`, `['Sitefile']`, in the context's root), `label`,
+  `buildArgs`, `target`, `onWarning`, `strictPaths` and `lossy`, the library options of the same names. It returns
+  `{ plan, tree, output, warnings }`. `output` is a `SiteTree`, so `createSiteHandler(result.output)`
+  (`@johnhenry/sitefile/site-handler`) serves it. Failures are a `SitefileError` with the CLI's code, message and
+  position.
+- **The context reads like a folder**: `.git` and the rules of a `.sitefileignore` file in the context's root are skipped
+  when a directory is copied, names are NFC, and two paths that are one after normalization (`café` in NFC and NFD,
+  `a` and `./a`), a path that is both a file and a directory, or a path that leaves the context are refused. There are
+  no symbolic links: the host resolves them when it lists the files. An empty directory cannot be listed.
+- **`ociImage(result, options)`** packs `output` as an OCI image, byte for byte what `sitefile build --format oci`
+  writes: `{ manifestDigest, mediaType, layout, archive(), layer }`, where `layout` is the layout directory as a tree,
+  `archive()` the same as one tar (`-o image.tar`) and `layer` the site layer's blob, digest and diff ID. The options
+  are the CLI's flags: `root`, `compression`, `layers`, `platform` (a list makes an image index), `epoch`
+  (`SOURCE_DATE_EPOCH`), `labels`, `refName`, and `title`, which the CLI takes from the context folder's name and a
+  host has to give (no title by default).
+- **`planRecipe(text, { buildArgs, target, label })`** parses, validates and plans without building.
+- **What only a host can do comes in through optional hooks**, the ones the CLI build gives its own stage runner, so a
+  host that gives one gets the CLI's behaviour, and a build without it fails with `E_UNSUPPORTED`:
+  - `checkExternal(url, span)`: `CHECKLINKS --external`. Resolve with why the link is broken (`'HTTP 404'`) or
+    `undefined` when it is not. The CLI requests the URL under its network policy; without the hook, a recipe that asks
+    for an external check fails.
+  - `fromImage(base)`: `FROM image <ref> [AT <dir>]`. Resolve with `{ files, digest, name }`: the image's files (under
+    `base.at` when it is given) as `context` takes them, its platform manifest digest and its name. Pulling and
+    checking the image (lockfile, signatures, the network) is the host's work; the files are taken as they are, with
+    no `.git` or `.sitefileignore` skipping.
+  - `brotli(bytes)`: the encoder for `PRECOMPRESS br`. Default: Node's (quality 11, window 22) where the host has it;
+    a browser has none. The `.br` sidecars are the CLI's only when the encoder writes the same bytes.
+  - `hash(algorithm, bytes)`: see Hashing, below.
+- **What has no hook fails with `E_UNSUPPORTED`** before anything runs: `IMPORT` (local imports from the context:
+  johnhenry/sitefile#386), `PLUGIN` and `TOOL`, and an OCI `BASE` (`ociImage` would need the base image's layers).
+  **The build core never runs a plugin or a program**, whatever hooks it is given; a host that gives a hook runs what
+  the hook runs, and that code is the host's to trust and to sandbox. The rest runs as in the CLI: COPY (all its
+  flags), RENDER, ARG and LET, FINGERPRINT, CANONICAL, CSP, SITEMAP, ROBOTS, SECURITY_TXT, PRECACHE, PRECOMPRESS gzip,
+  CHECKLINKS of internal links, REDIRECT, HEADER and EXPORT … FOR. FEED and `RENDER … FOR` run too, but their lists
+  come from an IMPORT, so for now they have none.
+- **Hashing.** Digests are SHA-256 (and SHA-384 for `integrity`), as everywhere in sitefile, computed synchronously (a
+  tree's file digests are part of every step). By default the core uses Node's crypto where the host has it
+  (`process.getBuiltinModule`, never an import) and its own SHA-256/384 elsewhere, which a test checks against Node's,
+  so the digests are the same in every host. A host can give its own: `hash: (algorithm, bytes) => digest`, with
+  `algorithm` `'sha256'` (32 bytes back) or `'sha384'` (48), synchronous (an asynchronous one such as WebCrypto's
+  `subtle.digest` cannot be used). It is used for every digest of the build (file and tree digests, FINGERPRINT names,
+  `integrity`, CSP hashes, PRECACHE revisions) and by `ociImage` for that result (`ociImage`'s own `hash` option wins).
+  The output is the CLI's only when it computes those digests. The hash in effect is one per loaded module, so a build
+  with `hash` runs alone: every other build in the package waits for it (`buildFromContext` without one, the library's
+  `build()`, `buildToDirectory()`, `extractArchive()` and the image attestations), and those run together otherwise,
+  each with the built-in hashing. What hashes synchronously outside a build cannot wait: a `Tree` you make or call
+  `digest()` on yourself, or the site handler's ETags, while a build with `hash` is in progress would use that hash,
+  so do those between builds (or give `hash` in a process that does nothing else).
+- The Rust crate has no such entry: it builds from a folder (see docs/RUST.md, "Known differences").
+
 ## Network: proxy, host rules and timeouts
 
 Everything sitefile fetches goes through one client per implementation: `IMPORT` over http(s), Git

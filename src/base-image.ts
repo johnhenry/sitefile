@@ -8,6 +8,7 @@ import type { Lockfile } from './resources/lockfile.js';
 import type { Vendor } from './resources/vendor.js';
 import type { Store } from './store.js';
 import type { Tree } from './tree.js';
+import type { FromImage } from './stages.js';
 
 /** Registries reachable over plain http: `--insecure-registry` flags plus $SITEFILE_INSECURE_REGISTRIES (comma-separated). */
 export function insecureRegistriesFromEnv(extra: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): string[] {
@@ -106,13 +107,8 @@ export async function resolveBase(input: string, o: ResolveBaseOptions): Promise
 }
 
 /** A `FROM image` stage base, resolved: its files and the image (manifest) digest they came from. */
-export interface FromImage {
-  readonly tree: Tree;
-  /** The platform manifest digest (the image ID). */
-  readonly digest: string;
-  /** `registry/name:tag` (or the local name as written), without a digest. */
-  readonly name: string;
-}
+// Declared with the stage runner, which reads it (the build core's graph has no registry code).
+export type { FromImage } from './stages.js';
 
 /**
  * Resolve `FROM image <ref> [AT <dir>]` to the image's files.

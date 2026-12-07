@@ -11,7 +11,7 @@ import type { InlineBody, Instruction, Operand, Program } from './language/ast.j
 import { isFragment, isInline } from './language/ast.js';
 import { logicalLines, type CommentLine, type LogicalLine } from './language/scanner.js';
 import { operandsOf, parseFragmentBody } from './language/validate.js';
-import { templateNames } from './executor.js';
+import { templateNames } from './stages.js';
 import { importedStageRefs, type Operation, type Plan } from './planner.js';
 import { parseRenderTemplate } from './render.js';
 import { parseRef } from './ref.js';

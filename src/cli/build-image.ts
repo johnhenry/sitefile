@@ -3,7 +3,8 @@ import type { AttestRequest } from '../attest.js';
 import { SitefileError } from '../errors.js';
 import { imageAttestations, sitefileCompression, type BuildOptions, type BuildResult } from '../executor.js';
 import type { OciCompression } from '../language/ast.js';
-import { imageMeta, MEDIA } from '../oci.js';
+import { MEDIA } from '../oci.js';
+import { imageMeta } from '../oci-host.js';
 import { parseLocalRef } from '../ref.js';
 import { shortId, Store } from '../store.js';
 

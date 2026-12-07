@@ -1338,12 +1338,14 @@ test('the journal is private (0600) and the staged tree is named for its bucket'
 test('the test seams are not part of the package: no entry point exports them, and the exports map names no bucket module', async () => {
   const index = (await import('../src/index.js')) as Record<string, unknown>;
   const handler = (await import('../src/site-handler.js')) as Record<string, unknown>;
+  const core = (await import('../src/build-core.js')) as Record<string, unknown>;
   for (const name of ['bucketHooks', 'SwapCrash', 'bucketStats', 'readRegular', 'BucketRace', 'Buckets', 'scanDirectory']) {
     assert.ok(!(name in index), `index exports ${name}`);
     assert.ok(!(name in handler), `site-handler exports ${name}`);
+    assert.ok(!(name in core), `build-core exports ${name}`);
   }
   const pkg = JSON.parse(await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8')) as { exports: Record<string, unknown> };
-  assert.deepEqual(Object.keys(pkg.exports).sort(), ['.', './site-handler']);
+  assert.deepEqual(Object.keys(pkg.exports).sort(), ['.', './build-core', './site-handler']);
 });
 
 // ---------------------------------------------------------------- round four: one bad entry must not block the store
