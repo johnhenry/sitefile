@@ -4,7 +4,7 @@ import { SitefileError, type SourceSpan } from '../errors.js';
 import { sha256 } from '../digest.js';
 import { Tree, makeFile, type FileNode } from '../tree.js';
 import { nfc } from '../paths.js';
-import { IgnoreRules } from './ignore.js';
+import { IgnoreRules, SITEFILEIGNORE } from './ignore.js';
 import type { FileResource, TreeResource } from './types.js';
 
 export interface LocalContextOptions {
@@ -20,7 +20,7 @@ export interface LocalContextOptions {
   readonly allowHardlinks?: boolean;
 }
 
-export const SITEFILEIGNORE = '.sitefileignore';
+export { SITEFILEIGNORE };
 
 const NON_ASCII = /[^\x00-\x7f]/;
 

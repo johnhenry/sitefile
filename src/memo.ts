@@ -1,5 +1,5 @@
-import { sha256 } from './digest.js';
 import { ExportState } from './exporter.js';
+import { memoKey } from './memo-key.js';
 
 /**
  * Incremental rebuilds (watch mode): results of build steps, memoized in memory by
@@ -108,22 +108,4 @@ export function watchMemo(): BuildMemo | undefined {
   return v !== undefined && v !== '' && v !== '0' ? undefined : new BuildMemo();
 }
 
-/** A memo key: the digest of its parts (strings joined unambiguously). */
-export function memoKey(...parts: readonly string[]): string {
-  return sha256(parts.map((p) => `${p.length}:${p}`).join(''));
-}
-
-/**
- * An unambiguous text form of a JSON-like value (imported data, ARG/LET values, plans).
- * Unlike JSON.stringify alone it tells `undefined`, NaN and ±Infinity apart from null.
- */
-export function valueKey(v: unknown): string {
-  return (
-    JSON.stringify(v, (_k, x: unknown) => {
-      if (x === undefined) return { '\u0000': 'undefined' };
-      if (typeof x === 'number' && !Number.isFinite(x)) return { '\u0000': String(x) };
-      if (x instanceof Map) return { '\u0000': 'map', entries: [...x] };
-      return x;
-    }) ?? 'undefined'
-  );
-}
+export { memoKey, valueKey } from './memo-key.js';

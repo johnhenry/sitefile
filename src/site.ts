@@ -4,6 +4,7 @@
 import { SitefileError, type SourceSpan } from './errors.js';
 import type { RedirectStatus } from './language/ast.js';
 import type { Tree } from './tree.js';
+import { compareUtf8, utf8Length as byteLength } from './utf8.js';
 
 /** ASCII whitespace, other control characters, and DEL. */
 const SPACE_OR_CONTROL = /[\u0000- \u007f]/;
@@ -42,7 +43,7 @@ export function xmlEscape(s: string): string {
 }
 
 function utf8Compare(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  return compareUtf8(a, b);
 }
 
 const SITEMAP_HEAD_PLAIN = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n';
@@ -122,7 +123,7 @@ export function sitemapFiles(
 }
 
 function utf8Length(s: string): number {
-  return Buffer.byteLength(s, 'utf8');
+  return byteLength(s);
 }
 
 // ---------------------------------------------------------------- dates

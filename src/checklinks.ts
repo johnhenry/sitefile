@@ -1,12 +1,12 @@
 // CHECKLINKS (docs/LANGUAGE.md, "Link checking"): find the references in a stage's HTML and CSS files that
 // point at nothing. Ported as rust/src/checklinks.rs: both report the same links, in the same order, with the
 // same messages.
-import { isSitefileError, SitefileError, type SourceSpan } from './errors.js';
+import { SitefileError, type SourceSpan } from './errors.js';
 import { resolveReference, scanFile } from './links.js';
 import { foldCase } from './paths.js';
-import { fetchRemote } from './resources/https.js';
 import type { FetchPolicy } from './resources/types.js';
 import type { Tree } from './tree.js';
+import { compareUtf8 } from './utf8.js';
 
 export interface CheckLinksOp {
   /** Report broken links as warnings instead of failing. */
@@ -55,7 +55,8 @@ export function redirected(sources: readonly string[], url: string): boolean {
 }
 
 /** Why an external URL is broken (undefined when it answered), from the error fetching it. */
-function externalReason(e: SitefileError, url: string, policy: FetchPolicy): string | undefined {
+/** Why a failed request for an external link counts as broken (undefined: it does not). */
+export function externalReason(e: SitefileError, url: string, policy: FetchPolicy): string | undefined {
   switch (e.code) {
     case 'E_TOO_LARGE':
       // The limit is 0 bytes: it answered 200 with a body.
@@ -80,16 +81,23 @@ function externalReason(e: SitefileError, url: string, policy: FetchPolicy): str
 }
 
 /**
+ * Request an external link (CHECKLINKS --external) and say why it is broken, or undefined when it is not. The
+ * host supplies it: the CLI requests the URL with its network policy (src/executor.ts); a host with no network
+ * gives none, and an `--external` check then fails.
+ */
+export type ExternalProbe = (url: string, span: SourceSpan) => Promise<string | undefined>;
+
+/**
  * Every broken link in the HTML and CSS files of `tree`, by file (in path order) and then in the order of the
  * file. An internal link is broken when its target is not served (see {@link isServed}) and no REDIRECT covers
  * it; with `external`, an http(s) link is broken when requesting it fails or answers 400 or more (each URL is
  * requested once, in order of first use).
  */
-export async function brokenLinks(tree: Tree, op: CheckLinksOp, policy: FetchPolicy): Promise<BrokenLink[]> {
+export async function brokenLinks(tree: Tree, op: CheckLinksOp, probe: ExternalProbe | undefined): Promise<BrokenLink[]> {
   const out: BrokenLink[] = [];
   const external = new Map<string, string | undefined>();
   let folded: Map<string, string> | undefined;
-  const entries = tree.entries().sort(([a], [b]) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
+  const entries = tree.entries().sort(([a], [b]) => compareUtf8(a, b));
   for (const [file, node] of entries) {
     const scan = scanFile(file, node.bytes);
     if (!scan) continue;
@@ -101,13 +109,8 @@ export async function brokenLinks(tree: Tree, op: CheckLinksOp, policy: FetchPol
         if (!op.external) continue;
         const url = t.url.startsWith('//') ? 'https:' + t.url : t.url;
         if (!external.has(url)) {
-          try {
-            await fetchRemote(url, { ...policy, maxBytes: 0 }, op.span);
-            external.set(url, undefined);
-          } catch (e) {
-            if (!isSitefileError(e)) throw e;
-            external.set(url, externalReason(e, url, policy));
-          }
+          if (!probe) throw new SitefileError('E_UNSUPPORTED', 'CHECKLINKS --external needs a network: this host gave the build none', op.span);
+          external.set(url, await probe(url, op.span));
         }
         reason = external.get(url);
       } else if (!isServed(tree, t.path, t.dir)) {

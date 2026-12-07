@@ -3,7 +3,7 @@
 // This module knows files, not templates: media types, image sizes read from file headers, URLs,
 // subresource integrity, and the markup each helper writes. src/render.ts parses `${file …}` and
 // calls renderFileHelper; rust/src/media.rs is the port (same output bytes, errors and messages).
-import { createHash } from 'node:crypto';
+import { sha384Bytes, toBase64 } from './hash.js';
 import { SitefileError, type SourceSpan } from './errors.js';
 import { escapeHtml } from './render.js';
 import { normalizeVirtual } from './paths.js';
@@ -82,7 +82,7 @@ export function fileUrl(path: string): string {
 
 /** `sha384-<base64>`, the subresource integrity of `bytes`. */
 export function integrityOf(bytes: Uint8Array): string {
-  return 'sha384-' + createHash('sha384').update(bytes).digest('base64');
+  return 'sha384-' + toBase64(sha384Bytes(bytes));
 }
 
 // ---------------------------------------------------------------- image headers
@@ -472,7 +472,7 @@ export function renderFileHelper(helper: string | undefined, f: TreeFile, attrs:
       if (f.bytes.length > DATAURI_MAX) {
         throw new SitefileError('E_TOO_LARGE', `'${f.path}' is ${f.bytes.length} bytes; datauri inlines files of at most ${DATAURI_MAX} bytes (link to it instead)`, span);
       }
-      return { value: `data:${mediaType(f.path)};base64,${Buffer.from(f.bytes).toString('base64')}` };
+      return { value: `data:${mediaType(f.path)};base64,${toBase64(f.bytes)}` };
     case 'img': {
       const size = image('img');
       const auto: Array<readonly [string, string]> = [['src', url]];

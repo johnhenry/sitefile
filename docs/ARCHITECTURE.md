@@ -49,7 +49,18 @@ A general-purpose static artifact composer, initially optimized for websites. Do
       `src/attach-node.ts`, wasmtime in Rust), so the chain itself has no `node:` import. docs/CLI.md,
       "Attachments".
 
-12. buckets (`src/bucket.ts`, `rust/src/bucket.rs`): named, mutable file trees owned by the store (`$SITEFILE_HOME/buckets/<name>/`, plain files), served by name through the site handler and snapshotted to images. A bucket is a tree that is read through `lstat` and never through a link, written by temp file and rename under the store lock, and its metadata sits beside it, never in it. docs/CLI.md, "Buckets".
+12. build core (`src/build-core.ts` over `src/stages.ts`, johnhenry/sitefile#382): the stage runner (`src/stages.ts`:
+    start each stage, run its operations, add the site rules to the export) imports no `node:` module, and both the
+    CLI build (`src/executor.ts`, which adds a folder context, imports, plugins and tools, the network, the image
+    store and the export) and the build core (`@johnhenry/sitefile/build-core`, which gives it files in memory,
+    `src/resources/memory.ts`) run it on the plan of the same parser and planner, so a host with no file system builds
+    what the CLI builds. What the core lacks comes in as optional parts of `StageEnv` (`transform`, `checkExternal`,
+    `fromImage`), and an operation that needs a missing one fails with `E_UNSUPPORTED`. Hashes (`src/hash.ts`), paths,
+    UTF-8 order and the tar and OCI writers have no `node:` import either; a module that is faster with Node's
+    crypto or needs its Brotli reaches it through `process.getBuiltinModule` (`src/builtins.ts`). docs/CLI.md, "Building
+    without a file system: the build core".
+
+13. buckets (`src/bucket.ts`, `rust/src/bucket.rs`): named, mutable file trees owned by the store (`$SITEFILE_HOME/buckets/<name>/`, plain files), served by name through the site handler and snapshotted to images. A bucket is a tree that is read through `lstat` and never through a link, written by temp file and rename under the store lock, and its metadata sits beside it, never in it. docs/CLI.md, "Buckets".
 
 ## Resource types
 File {digest, bytes, mode, mediaType?}

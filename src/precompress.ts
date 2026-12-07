@@ -4,7 +4,8 @@
 // (src/deflate.ts); br uses node:zlib's Brotli, and the Rust port compiles the same C encoder at the
 // same version (rust/vendor/brotli, rust/src/brotli.rs) with the same settings, so the sidecars are
 // byte-identical.
-import { brotliCompressSync, constants } from 'node:zlib';
+import { nodeBuiltin } from './builtins.js';
+import { SitefileError } from './errors.js';
 import type { SourceSpan } from './errors.js';
 import { gzip } from './deflate.js';
 import type { PrecompressFormat } from './language/ast.js';
@@ -36,6 +37,11 @@ export const BROTLI_SAME_BYTES: readonly string[] = ['1.2.0', '1.2.1'];
 
 /** `data` as Brotli: quality 11, window 22 (4 MiB), generic mode, one FINISH over the whole input (rust/src/brotli.rs). */
 export function brotli(data: Uint8Array): Uint8Array {
+  // node:zlib through process.getBuiltinModule, not an import: the build core (src/build-core.ts) loads in a browser,
+  // which has no Brotli encoder; there PRECOMPRESS br fails (gzip works anywhere).
+  const zlib = nodeBuiltin<typeof import('node:zlib')>('node:zlib');
+  if (!zlib) throw new SitefileError('E_UNSUPPORTED', 'PRECOMPRESS br needs a Brotli encoder, which this host does not have (gzip works in every host)');
+  const { brotliCompressSync, constants } = zlib;
   return new Uint8Array(
     brotliCompressSync(data, {
       params: {

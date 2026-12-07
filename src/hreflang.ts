@@ -1,6 +1,7 @@
 // LANGUAGES (docs/LANGUAGE.md, "Site files"): which pages translate each other, for the hreflang alternates
 // CANONICAL and SITEMAP write. Ported as rust/src/hreflang.rs: both must find the same groups and messages.
 import { SitefileError, type SourceSpan } from './errors.js';
+import { compareUtf8 } from './utf8.js';
 
 const TAG_RE = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$/;
 
@@ -26,7 +27,7 @@ export interface Languages {
 }
 
 function utf8Compare(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  return compareUtf8(a, b);
 }
 
 /**

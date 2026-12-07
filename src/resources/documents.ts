@@ -1,5 +1,5 @@
-import { posix } from 'node:path';
 import { SitefileError, type SourceSpan } from '../errors.js';
+import { posixBasename } from '../paths.js';
 import { parseFrontmatter } from '../frontmatter.js';
 import { renderMarkdown } from '../markdown.js';
 import { parseYaml } from '../yaml.js';
@@ -30,7 +30,7 @@ export function markdownDocument(bytes: Uint8Array, path: string, label: string,
   const text = decodeUtf8(bytes, `'${label}'`, span);
   const { data, body } = parseFrontmatter(text, label);
   const { html, excerpt } = renderMarkdown(body);
-  const stem = posix.basename(path).replace(/\.(md|markdown)$/i, '');
+  const stem = posixBasename(path).replace(/\.(md|markdown)$/i, '');
   const dated = DATED.exec(stem);
   const doc: MarkdownDocument = {
     slug: dated ? dated[2]! : stem,
@@ -96,7 +96,7 @@ function dataDocument(bytes: Uint8Array, kind: 'json' | 'yaml', ext: RegExp, p: 
       throw new SitefileError('E_TYPE', `${label} is not valid JSON: ${(e as Error).message}`, span, { cause: e });
     }
   }
-  const stem = posix.basename(p).replace(ext, '');
+  const stem = posixBasename(p).replace(ext, '');
   const dated = DATED.exec(stem);
   const base: MarkdownDocument = { slug: dated ? dated[2]! : stem, ...(dated ? { date: dated[1]! } : {}) };
   const fields = value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : { value };

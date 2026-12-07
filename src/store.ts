@@ -12,7 +12,6 @@ import {
   buildOciImage,
   decodeIndex,
   encodeIndex,
-  extractImageFiles,
   buildOciIndex,
   layoutFromBlobs,
   layoutTree,
@@ -30,6 +29,7 @@ import {
   type ParsedIndex,
   type ParsedManifest,
 } from './oci.js';
+import { extractImageFiles } from './oci-host.js';
 import { looksLikeImageId, parseLocalRef, refKey, type ImageRef } from './ref.js';
 import type { Tree } from './tree.js';
 

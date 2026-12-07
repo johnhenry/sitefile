@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **The build core: `sitefile build` with no file system** (johnhenry/sitefile#382, PR #PRNUM). A new package entry,
+  `@johnhenry/sitefile/build-core`, builds a recipe from files the host passes in (`buildFromContext({ context,
+  sitefile?, buildArgs?, target? })`, paths to bytes and modes) and packs the output as the OCI image `--format oci`
+  writes (`ociImage(result, options)`), with no `node:` module or package in its module graph: a web page or a service
+  worker can run the build itself. It runs the CLI's parser, planner and stage runner, so its output is what `sitefile
+  build` writes for the same files (a test builds a recipe with COPY, REDIRECT, HEADER and EXPORT where `process`,
+  `Buffer` and `node:` imports do not exist, and compares the files and the OCI layout and archive with the CLI's).
+  IMPORT, PLUGIN, TOOL, `FROM image`, an OCI BASE, `CHECKLINKS --external`, and `PRECOMPRESS br` without a Brotli
+  encoder fail with `E_UNSUPPORTED`. Under it: the stage loop, the operations and the site rules moved from
+  `src/executor.ts` into `src/stages.ts`, which both builds run; SHA-256 and SHA-384, POSIX paths, UTF-8 order and
+  the tar writer no longer need `node:crypto`, `node:path` or `Buffer` (Node's crypto is still used where it is
+  there); the OCI image reader and labels from the context folder moved to `src/oci-host.ts`. CLI output is
+  unchanged. TypeScript only (docs/RUST.md, "Known differences").
+
 - **Attachments of detached servers** (johnhenry/sitefile#374, part 3, PR #384): `serve -d` takes `--attach`,
   `--attach-memory` and `--attach-timeout` (until now a usage error). Module paths are made absolute when the server
   is created; the worker loads and checks every attachment before it listens, so a refused module is the error of

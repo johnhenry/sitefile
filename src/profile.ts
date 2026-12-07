@@ -1,5 +1,3 @@
-import { performance } from 'node:perf_hooks';
-
 /**
  * `--profile <file>`: a timing trace of one build in the Chrome trace event format
  * (open it in chrome://tracing, https://ui.perfetto.dev or speedscope).

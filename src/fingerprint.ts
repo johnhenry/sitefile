@@ -1,12 +1,13 @@
 // FINGERPRINT (docs/LANGUAGE.md, "Fingerprinting"): rename assets to content-hashed names and rewrite
 // the HTML and CSS that reference them. Ported as rust/src/fingerprint.rs: both must produce the same
 // tree, manifest and messages.
-import { createHash } from 'node:crypto';
 import { SitefileError, type SourceSpan } from './errors.js';
 import { integrityTags, referenceKind, resolveReference, rewriteReferences, scanFile, type Reference } from './links.js';
 import { integrityOf } from './media.js';
 import { nfc } from './paths.js';
 import { makeFile, Tree, type FileNode } from './tree.js';
+import { sha256Bytes, toHex } from './hash.js';
+import { compareUtf8 } from './utf8.js';
 
 /** Hex digits of the SHA-256 of the content in a fingerprinted name. */
 export const HASH_LENGTH = 10;
@@ -73,7 +74,7 @@ export function hashedName(path: string, hash: string): string {
 }
 
 function contentHash(bytes: Uint8Array): string {
-  return createHash('sha256').update(bytes).digest('hex').slice(0, HASH_LENGTH);
+  return toHex(sha256Bytes(bytes)).slice(0, HASH_LENGTH);
 }
 
 /** Whether FINGERPRINT may rename this path: not an HTML page and not a host file such as `_redirects`. */
@@ -101,7 +102,7 @@ export interface Fingerprinted {
 }
 
 function utf8Compare(a: string, b: string): number {
-  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+  return compareUtf8(a, b);
 }
 
 /** The manifest: a JSON object of old path -> new path, sorted, two-space indented, with a final newline. */

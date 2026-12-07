@@ -38,6 +38,7 @@ This writes `examples/hello/dist/index.html` (with the title substituted) and
 - [Images and servers](#images-and-servers)
 - [Several servers and Compose files](#several-servers-and-compose-files)
 - [Serving without a socket: the site handler](#serving-without-a-socket-the-site-handler)
+- [Building without a file system: the build core](#building-without-a-file-system-the-build-core)
 - [With Docker](#with-docker)
 - [Export formats](#export-formats)
 - [Rust implementation](#rust-implementation)
@@ -417,6 +418,29 @@ const response = await handler(new Request('https://site.test/'));
 The handler has no listener, no authentication and no access log: `sitefile serve` adds those around it. The Rust
 crate has the same function as `sitefile::server::handle_site_request`. Options, the proxy policy and what stays
 outside are in [docs/CLI.md](docs/CLI.md#the-site-handler).
+
+## Building without a file system: the build core
+
+The build itself is a function too: `@johnhenry/sitefile/build-core` builds a recipe from files the host passes in,
+with no `node:` module in its graph, so a web page or a service worker can run `sitefile build` itself. It runs the
+CLI's own parser, planner and stage runner, so the output is the files `sitefile build` writes, byte for byte, and
+`ociImage` packs them as the OCI image `--format oci` writes.
+
+```ts
+import { buildFromContext, ociImage } from '@johnhenry/sitefile/build-core';   // no node: module in its graph
+
+const { output, warnings } = await buildFromContext({
+  context: {
+    Sitefile: 'FROM scratch\nCOPY site/ /\nREDIRECT /old /new.html\nEXPORT /\n',
+    'site/index.html': '<h1>Home</h1>',
+    'site/new.html': '<p>new</p>',
+  },
+});
+```
+
+IMPORT, PLUGIN, TOOL, `FROM image`, an OCI BASE and `CHECKLINKS --external` need a network, programs or an image
+store, so there they fail with `E_UNSUPPORTED`. The details are in
+[docs/CLI.md](docs/CLI.md#building-without-a-file-system-the-build-core).
 
 ## With Docker
 

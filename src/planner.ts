@@ -6,7 +6,7 @@ import { checkPattern } from './fingerprint.js';
 import { isLanguageTag } from './hreflang.js';
 import { checkBaseUrl, checkFieldUri, checkCspPolicy, checkHeaderName, checkHeaderValue, checkMimeExtension, checkMimeType, checkRedirectTarget, checkSitePath, pageUrl, parseFeedDate, robotsTxt, securityTxt } from './site.js';
 import { coerce, evaluateOperand, type Scalar } from './values.js';
-import { isGitUri, parseGitUri, type GitLocation } from './resources/git.js';
+import { isGitUri, parseGitUri, type GitLocation } from './resources/git-uri.js';
 import { parseFragmentBody } from './language/validate.js';
 import type { TemplateNode } from './render.js';
 

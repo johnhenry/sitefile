@@ -1,4 +1,3 @@
-import { posix } from 'node:path';
 import { SitefileError, type SourceSpan } from './errors.js';
 import { CASEFOLD_RUNS } from './casefold-data.js';
 import { nfc } from './nfc.js';
@@ -72,7 +71,7 @@ export function normalizeLocal(raw: string, span?: SourceSpan): { path: string; 
   if (raw.startsWith('/') || /^[A-Za-z]:[\\/]/.test(raw) || raw.startsWith('\\')) {
     throw new SitefileError('E_PATH_ESCAPE', `local path '${raw}' must be relative to the build context`, span);
   }
-  const norm = posix.normalize(raw === '' ? '.' : raw);
+  const norm = posixNormalize(raw === '' ? '.' : raw);
   if (norm === '..' || norm.startsWith('../')) {
     throw new SitefileError('E_PATH_ESCAPE', `local path '${raw}' escapes the build context`, span);
   }
@@ -86,16 +85,39 @@ export function joinVirtual(dir: string, name: string): string {
 }
 
 export function basenameVirtual(p: string): string {
-  return posix.basename(p);
+  return posixBasename(p);
 }
 
-/** Ancestors of a virtual path, excluding the root and the path itself. */
-export function ancestorsVirtual(p: string): string[] {
+/**
+ * `path.posix.normalize` without `node:path` (the build core loads in a browser): `.` segments and repeated slashes
+ * go, `..` removes the segment before it (above the root of an absolute path it is dropped, at the start of a
+ * relative one it stays), a trailing slash stays, and an empty result is `.` (`./` with a trailing slash) or `/`.
+ * test/paths.test.ts compares it with Node's on a corpus.
+ */
+export function posixNormalize(p: string): string {
+  if (p === '') return '.';
+  const absolute = p.startsWith('/');
+  const trailing = p.endsWith('/');
   const out: string[] = [];
-  let i = p.indexOf('/', 1);
-  while (i !== -1) {
-    out.push(p.slice(0, i));
-    i = p.indexOf('/', i + 1);
+  for (const seg of p.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (!absolute) out.push('..');
+      continue;
+    }
+    out.push(seg);
   }
-  return out;
+  let joined = out.join('/');
+  if (joined === '' && !absolute) joined = '.';
+  if (joined !== '' && trailing) joined += '/';
+  return absolute ? '/' + joined : joined;
+}
+
+/** `path.posix.basename(p)` without `node:path`: the last segment, trailing slashes ignored (`''` for `/`). */
+export function posixBasename(p: string): string {
+  let end = p.length;
+  while (end > 0 && p[end - 1] === '/') end--;
+  if (end === 0) return '';
+  return p.slice(p.lastIndexOf('/', end - 1) + 1, end);
 }
