@@ -121,11 +121,12 @@ test('packfile createRouter serves a Sitefile .wbn: bytes, MIME type and 404', a
 
 test("packfile's archive format is gzip(Sitefile's .wbn) under https://packfile.invalid/", async () => {
   const { files, bundle } = await buildBoth('https://packfile.invalid/');
-  // Uncompressed, the bundle is already what fromArchive reads...
+  // Uncompressed, the bundle is already what fromArchive reads (its default, compressed: 'auto', tells the two apart)...
   sameFiles(await fromArchive(bundle, { compressed: false }), files);
+  sameFiles(await fromArchive(bundle), files);
   // ...and gzip is the only layer between it and packfile's default archive format.
   sameFiles(await fromArchive(gzipSync(bundle)), files);
-  await assert.rejects(fromArchive(bundle));
+  await assert.rejects(fromArchive(bundle, { compressed: true }));
 });
 
 // HEADER and REDIRECT (johnhenry/sitefile#144): the bundle carries them in its responses, so a

@@ -10,8 +10,8 @@ import { SitefileError } from './errors.js';
  * for one build (`BuildOptions.recipeNames`) or for the whole process (`setRecipeNames`); a CLI user can
  * opt in with `$SITEFILE_RECIPE_NAMES` (comma-separated). The list in force is, in order: the one given
  * for this call, the one set with `setRecipeNames`, `$SITEFILE_RECIPE_NAMES`, then the default.
- * An explicit `-f` always wins. Only the recipe is renamed: `Sitefile.lock` and the `IMPORT … AS sitefile`
- * lookup keep their names.
+ * An explicit `-f` always wins. `IMPORT … AS sitefile` reads an imported directory's recipe by the same list
+ * (johnhenry/sitefile#334); `Sitefile.lock` keeps its name.
  */
 export const DEFAULT_RECIPE_NAMES: readonly string[] = ['Sitefile'];
 

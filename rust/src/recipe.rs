@@ -10,7 +10,8 @@
 //! The list in force is, in order: the one given for this call, the one set with [`set_recipe_names`],
 //! `$SITEFILE_RECIPE_NAMES`, then [`DEFAULT_RECIPE_NAMES`].
 //!
-//! Only the recipe is renamed: `Sitefile.lock` and the `IMPORT … AS sitefile` lookup keep their names.
+//! `IMPORT … AS sitefile` reads an imported directory's recipe by the same list (johnhenry/sitefile#334);
+//! `Sitefile.lock` keeps its name.
 
 use crate::error::{ErrorCode::E_NOT_FOUND, Result, SitefileError};
 use std::path::{Path, PathBuf};
