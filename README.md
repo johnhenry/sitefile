@@ -713,34 +713,43 @@ a `.wbn` Web Bundle.
 
 ### Working together: what works today
 
-Checked on 2026-12-23 with the npm releases `@johnhenry/sitefile` 0.0.10,
-`@johnhenry/fileable` 0.2.1 and `@johnhenry/packfile` 0.2.2.
+Checked on 2026-11-07 against the npm releases (`@johnhenry/sitefile` 0.0.0,
+`@johnhenry/fileable` 0.1.1, `@johnhenry/packfile` 0.2.0) and each
+repository's `main`. "Fixed on main, in the next release" means merged but
+not published at that date: the npm versions named still behave as the rest of
+that row says. The sitefile fixes marked that way have since been released
+(#143 and #144 in 0.0.1, #141 in 0.0.4); the fileable and packfile rows have
+not been checked again since.
 
 | From | To | How | Status |
 | --- | --- | --- | --- |
 | fileable, loose output | sitefile | `COPY ./generated/ /` | Works |
 | fileable, `encode="zip"` | sitefile | `IMPORT gen FROM ./site.zip AS tree`, then `COPY gen:/ /` | Works (same output as loose) |
-| fileable, `encode="wbn"` | sitefile | `IMPORT gen FROM ./site.wbn AS tree`, then `COPY gen:/ /` | Works (same output as loose; needs sitefile 0.0.4 or later, [#141](https://github.com/johnhenry/sitefile/issues/141)) |
-| fileable tree, rendered during a build | Sitefile | a JavaScript `TRANSFORM` plugin calling fileable's in-memory `toFiles()` | An example in this repository, not part of the npm package: [`examples/fileable/`](examples/fileable/) ([#145](https://github.com/johnhenry/sitefile/issues/145)). fileable is vendored into the plugin folder; `cmd`, local `src=` and `env://` fail with `E_PLUGIN` |
+| fileable, `encode="wbn"` | sitefile | `IMPORT … AS tree` | **Fixed on main, in the next release:** `AS tree` reads the gzip around the Web Bundle ([#141](https://github.com/johnhenry/sitefile/issues/141)); 0.0.3 and earlier fail with `gzip content is not a tar archive` |
+| fileable tree, rendered during a build | Sitefile | a JavaScript `TRANSFORM` plugin calling fileable's in-memory `toFiles()` | An example on main, not part of the npm package: [`examples/fileable/`](examples/fileable/) ([#145](https://github.com/johnhenry/sitefile/issues/145)). fileable is vendored into the plugin folder; `cmd`, local `src=` and `env://` fail with `E_PLUGIN` |
 | sitefile, `EXPORT / AS wbn BASE <url>` | packfile | `fromWebBundle(buffer, { baseURL })` from `@johnhenry/packfile/web-bundle`, then `createRouter(files)` | Works; tested here (`test/packfile-interop.test.ts`), and packfile's own tests read a bundle written by sitefile 0.0.0 |
-| sitefile `.wbn` | packfile `fromArchive()` | `EXPORT / AS wbn BASE <url>` (add `COMPRESSION gzip`, or `-o site.wbn.gz`, for packfile's own gzipped form), then `fromArchive(buffer)` | Works, plain or gzipped, with any `BASE` (sitefile 0.0.1 or later, [#143](https://github.com/johnhenry/sitefile/issues/143); packfile 0.2.2, [packfile#18](https://github.com/johnhenry/packfile/issues/18)) |
-| sitefile `HEADER` / `REDIRECT` | packfile `createWebBundleRouter()` | each response in the bundle carries them | Works: HEADER values and exact-path 301/302/303/307/308 REDIRECTs (sitefile 0.0.1 or later, [#144](https://github.com/johnhenry/sitefile/issues/144)). Splats, `200` rewrites and `404` rules stay in `/_redirects` only |
-| packfile `toArchive()` | sitefile | `IMPORT … AS tree` | Works (sitefile 0.0.4 or later, [#141](https://github.com/johnhenry/sitefile/issues/141)); tested here (`test/packfile-interop.test.ts`) |
+| sitefile `.wbn` | packfile `fromArchive()` | with 0.0.0 / 0.2.0: gzip it, and export with `BASE https://packfile.invalid/` | Works with that workaround. **Fixed on main, in the next release:** `EXPORT … AS wbn COMPRESSION gzip` (or `-o site.wbn.gz`) writes the gzip ([#143](https://github.com/johnhenry/sitefile/issues/143)), and `fromArchive()` takes a `baseURL` or the origin of the bundle's primary URL, so any `BASE` reads back ([packfile#18](https://github.com/johnhenry/packfile/issues/18)) |
+| sitefile `HEADER` / `REDIRECT` | packfile `createWebBundleRouter()` | -- | **Not applied in 0.0.0:** only the `/_headers` and `/_redirects` files are in the bundle. **Fixed on main, in the next release:** each response carries its HEADER values, and exact-path 301/302/303/307/308 REDIRECTs are 3xx responses with `location` ([#144](https://github.com/johnhenry/sitefile/issues/144)). Splats, `200` rewrites and `404` rules stay in `/_redirects` only |
+| packfile `toArchive()` | sitefile | `IMPORT … AS tree` | **Fixed on main, in the next release** (same as fileable's `.wbn`, [#141](https://github.com/johnhenry/sitefile/issues/141)); tested here (`test/packfile-interop.test.ts`) |
 
 Gotchas when serving a Sitefile bundle with packfile:
 
+- **Pass `createRouter()` a path string for non-ASCII paths.** A `Request`
+  for `/docs/ünï/page.html` returns 404 because the pathname isn't
+  percent-decoded; the string `"/docs/ünï/page.html"` works
+  ([packfile#20](https://github.com/johnhenry/packfile/issues/20)).
 - **`fromWebBundle` skips the bundle's entry at the bare base URL.** sitefile
   stores the index page there as well as at `/index.html`; you get it from
   `index.html`.
 - **The `baseURL` you pass to `fromWebBundle` must be the `BASE` you exported
   with.** Entries under any other origin are skipped, so the wrong base reads
-  back as an empty map, without an error. packfile's `fromArchive()`
-  defaults to the origin of the primary URL, which
+  back as an empty map, without an error. packfile's `fromArchive()` on its
+  main branch (next release) defaults to the origin of the primary URL, which
   sitefile writes only when the site has `/index.html`; with a `BASE` that has
   a path (`https://site.example/blog/`), the keys start with `blog/` unless you
   pass that `baseURL`.
-- **HEADER and REDIRECT need `createWebBundleRouter()`**:
-  `createWebBundleRouter(new wbn.Bundle(bytes), { baseURL })` serves
+- **HEADER and REDIRECT need `createWebBundleRouter()`** (on main, next
+  release): `createWebBundleRouter(new wbn.Bundle(bytes), { baseURL })` serves
   each exchange's own status and headers. `createRouter()` serves a files map,
   so it answers with the files only.
 

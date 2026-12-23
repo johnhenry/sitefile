@@ -2,14 +2,6 @@
 
 ## Unreleased
 
-- **The build core reads local IMPORTs from the context** (johnhenry/sitefile#386): files and directories, with
-  `AS file|tree|json|yaml|markdown|csv|html|text`, `INTEGRITY`, `SCHEMA`, `DRAFTS` and `SORT BY`, by the code the CLI
-  build uses (`src/resources/local-import.ts`), so `RENDER … FOR` and `FEED` now have lists there. Remote, Git and
-  `AS sitefile` imports, archive files `AS tree` and `AS wbn` are still `E_UNSUPPORTED`. The CLI is unchanged.
-- **Docs** (johnhenry/sitefile#390): LANGUAGE.md no longer names a `sitefile load` command and lists `warc` for
-  `EXPORT … COMPRESSION`; the README's family table is rechecked against the published packages; the packfile interop
-  test works with `@johnhenry/packfile` 0.2.2, now the development dependency's floor.
-
 - **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #389, commits 8dbc245
   and later). A process that starts detached servers can give them a 32-byte key (`$SITEFILE_SERVER_KEY`, 64 hex
   digits, or `setServerIdentityKey` / `sitefile::identity::set_identity_key`, or per store
@@ -220,6 +212,12 @@
   from 0.0.10 on and needs its `ghcr.io` package to be public; in docs/RUST.md the `--env-file` difference for
   `down`, the bucket and Compose modules, and the Compose cases and fixtures. docs/MILESTONES.md and
   docs/TASKS.md say where things stand.
+
+- **The build core reads local IMPORTs from the context** (johnhenry/sitefile#386, PR #392, commit e6d09ab): files and
+  directories, with `AS file|tree|json|yaml|markdown|csv|html|text`, `INTEGRITY`, `SCHEMA`, `DRAFTS` and `SORT BY`, by
+  the code the CLI build uses (`src/resources/local-import.ts`), so `RENDER … FOR` and `FEED` now have lists there.
+  Remote, Git and `AS sitefile` imports, archive files `AS tree` and `AS wbn` are still `E_UNSUPPORTED`. The CLI is
+  unchanged.
 
 ## 0.0.10 (2026-12-04)
 

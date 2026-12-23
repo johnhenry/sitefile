@@ -149,7 +149,7 @@ These pin down what the draft above leaves open. Tests cover each rule.
     host** (a first component containing `.` or `:`, or `localhost`) it names an
     image on that registry. **Without one** (`theme:1`, `theme@sha256:…`, an image
     ID) it names an image in the **local store** (`sitefile build -t theme:1`,
-    `pull`), never Docker Hub, and the network and lockfile are never
+    `pull`, `load`), never Docker Hub, and the network and lockfile are never
     involved; a missing one is `E_NOT_FOUND` at the FROM line ("build it with -t
     theme:1, pull it, or name its registry"). To use Docker Hub, write
     `docker.io/…`.
@@ -319,15 +319,13 @@ These pin down what the draft above leaves open. Tests cover each rule.
   `AT` (an operand) is the directory the files occupy inside an `oci` image
   (default `/srv/www`; `--oci-root` overrides it); with any other format it is
   an error (`E_VALIDATION`).
-  `COMPRESSION gzip|none` (a word, case-insensitive; `oci`, `wbn` and `warc` only,
+  `COMPRESSION gzip|none` (a word, case-insensitive; `oci` and `wbn` only,
   otherwise `E_VALIDATION`). With `AS oci` it chooses how the site layer is
   stored: `gzip` (the default, `tar+gzip`) or `none` (a plain `tar` layer).
   With `AS wbn`, `gzip` wraps the finished bundle in gzip, the
   `gzip(application/webbundle)` archive that `@johnhenry/packfile`'s
   `fromArchive()` and `@johnhenry/fileable`'s `encode="wbn"` use, and `none`
   (the default, so existing exports do not change) writes the plain bundle.
-  With `AS warc`, `gzip` writes each record as its own gzip member (`.warc.gz`,
-  see *warc* below), and `none` (the default) the plain WARC.
   Any other value is `E_SYNTAX`. `--compression` overrides it (and
   `--oci-compression`, for oci); it belongs to the EXPORT's own format, so
   `--format wbn` on an `AS oci COMPRESSION …` Sitefile does not inherit it.
