@@ -218,6 +218,46 @@ const CASES: Case[] = [
   { name: 'PRECOMPRESS gzip, LET and RENDER from a context file', files: { ...SITE, 'tpl/page.html': '<h1>${GREETING}</h1>${file "/style.css"}', Sitefile: 'ARG NAME = "you"\nFROM scratch\nLET GREETING = "Hello, ${NAME}"\nCOPY public/ /\nRENDER --escape=html ./tpl/page.html TO /hello.html\nPRECOMPRESS gzip / MIN 64\nEXPORT /\n' } },
   { name: 'PRECOMPRESS br in a host with a Brotli encoder (Node)', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY public/ /\nPRECOMPRESS gzip br / MIN 64\nEXPORT /\n' } },
   { name: 'FROM a context folder and a sub-directory EXPORT', files: { ...SITE, 'other/x.txt': 'x', Sitefile: 'FROM ./public\nCOPY other/ /deep/\nEXPORT /deep\n' } },
+  {
+    name: 'local IMPORTs: every document format, a directory, DRAFTS, SORT BY, SCHEMA, INTEGRITY-free files (#386)',
+    files: {
+      'posts/a.md': '---\ntitle: A\ndate: 2026-01-02\n---\nfirst *post*\n',
+      'posts/b.md': '---\ntitle: B\ndate: 2026-02-03\n---\nsecond\n',
+      'posts/c.md': '---\ntitle: C\ndate: 2026-03-04\ndraft: true\n---\nthird\n',
+      'data/site.json': '{"name":"Core"}',
+      'data/nav.yaml': '- title: Home\n  href: /\n',
+      'data/people.csv': 'name,role\nAda,dev\n',
+      'data/note.md': '# Note\n',
+      'data/head.html': '<meta name="x" content="y">',
+      'data/logo.txt': 'logo',
+      'schema.json': '{"required":["title"]}',
+      'static/s.css': 'body{}',
+      'post.html': '<h1>${p.title}</h1>${p.content|raw}\n',
+      'index.html': '<h1>${site.name}</h1>${#each nav as n}<a href="${n.href}">${n.title}</a>${/each}${#each people as p}${p.name}${/each}${#each posts as q}<li>${q.title}</li>${/each}${note.content|raw}${head|raw}\n',
+      Sitefile: [
+        'FROM scratch',
+        'IMPORT posts FROM ./posts AS markdown DRAFTS false SORT BY date DESC SCHEMA ./schema.json',
+        'IMPORT site FROM ./data/site.json AS json',
+        'IMPORT nav FROM ./data/nav.yaml AS yaml',
+        'IMPORT people FROM ./data/people.csv AS csv',
+        'IMPORT note FROM ./data/note.md AS markdown',
+        'IMPORT head FROM ./data/head.html AS html',
+        'IMPORT logo FROM ./data/logo.txt',
+        'IMPORT static FROM ./static AS tree',
+        'RENDER --escape=html ./post.html TO /posts/${p.slug}/index.html FOR p IN posts',
+        'RENDER --escape=html ./index.html TO /index.html',
+        'COPY logo: /logo.txt',
+        'COPY static:/ /static/',
+        'FEED posts BASE https://example.com/ LINK /posts/${item.slug}/ TO /feed.xml TITLE "Posts"',
+        'EXPORT /',
+        '',
+      ].join('\n'),
+    },
+  },
+  { name: 'a local import that fails SCHEMA', files: { 'd.json': '{}', 's.json': '{"required":["title"]}', Sitefile: 'FROM scratch\nIMPORT d FROM ./d.json AS json SCHEMA ./s.json\nEXPORT /\n' } },
+  { name: 'a local import of invalid JSON', files: { 'd.json': '{', Sitefile: 'FROM scratch\nIMPORT d FROM ./d.json AS json\nEXPORT /\n' } },
+  { name: 'a local import of a directory AS csv', files: { 'd/x': 'x', Sitefile: 'FROM scratch\nIMPORT d FROM ./d AS csv\nEXPORT /\n' } },
+  { name: 'a local import that does not exist', files: { Sitefile: 'FROM scratch\nIMPORT d FROM ./nope.json AS json\nEXPORT /\n' } },
   { name: 'a file that does not exist', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY public/missing.html /\nEXPORT /\n' } },
   { name: 'COPY of a directory to a file path that is a file', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY public/index.html /x\nCOPY public/ /x/\nEXPORT /\n' } },
   { name: 'EXPORT of a file', files: { ...SITE, Sitefile: 'FROM scratch\nCOPY public/ /\nEXPORT /index.html\n' } },
@@ -250,6 +290,8 @@ for (const c of CASES) {
     const cli = await outcome(() => build({ contextDir: ctx, label: 'Sitefile', lockfile: false, ...(c.options ?? {}) }));
     const core = await outcome(() => buildFromContext({ context: Object.entries(files).map(([p, [text, mode]]) => [p, { bytes: text, mode }] as const), ...(c.options ?? {}) }));
     assert.deepEqual(core, cli);
+    // Agreeing on a failure is not enough for this one: it must build.
+    if (c.name.startsWith('local IMPORTs')) assert.ok(core.ok && core.files.some(([p]) => p === '/posts/b/index.html'), JSON.stringify(core));
   });
 }
 
@@ -260,7 +302,12 @@ test('what needs a host the build core does not have fails with E_UNSUPPORTED, a
   const unsupported = async (sitefile: string, pattern: RegExp, files: Record<string, string> = {}): Promise<void> => {
     await assert.rejects(run(sitefile, files), (e: unknown) => isSitefileError(e) && e.code === 'E_UNSUPPORTED' && pattern.test(e.message));
   };
-  await unsupported('IMPORT data FROM ./a.txt\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', /Sitefile:1 IMPORT data: this host resolves no imports/);
+  const local = /Sitefile:1 IMPORT data: this host resolves only local imports/;
+  await unsupported('IMPORT data FROM https://example.com/a.json AS json\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', local);
+  await unsupported('IMPORT data FROM git+https://example.com/a.git#main\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', local);
+  await unsupported('IMPORT data FROM ./other AS sitefile\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', local, { 'other/Sitefile': 'FROM scratch\n' });
+  await unsupported('IMPORT data FROM ./a.zip AS tree\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', /Sitefile:1 IMPORT data: this host reads no archives/, { 'a.zip': 'PK' });
+  await unsupported('IMPORT data FROM ./a.wbn AS wbn\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', /Sitefile:1 IMPORT data: this host reads no archives or Web Bundles/, { 'a.wbn': 'x' });
   await unsupported('PLUGIN up FROM ./up.mjs\nFROM scratch\nCOPY a.txt /\nEXPORT /\n', /Sitefile:1 PLUGIN up/, { 'up.mjs': 'export default {}' });
   await unsupported('FROM image ghcr.io/me/theme:1.2\nCOPY a.txt /\nEXPORT /\n', /FROM ghcr\.io\/me\/theme:1\.2: this host has no image store/);
   await unsupported('FROM scratch\nCOPY a.html /\nCHECKLINKS --warn --external\nEXPORT /\n', /CHECKLINKS --external needs a network/, { 'a.html': '<a href="https://example.com/">x</a>' });
@@ -281,7 +328,9 @@ test('with a target, IMPORT, PLUGIN and TOOL of later stages are still needed, b
     const cli = await outcome(() => build({ contextDir: ctx, label: 'Sitefile', lockfile: false, target: 'first' }));
     assert.ok(!cli.ok && ['E_NOT_FOUND', 'E_UNSUPPORTED'].includes(cli.code), JSON.stringify(cli));
     const core = await outcome(() => buildFromContext({ context: { 'a.txt': 'a', 'up/up.mjs': 'export default {}' }, sitefile, target: 'first' }));
-    assert.ok(!core.ok && core.code === 'E_UNSUPPORTED' && /Sitefile:1 (IMPORT data|PLUGIN up)/.test(core.message), JSON.stringify(core));
+    // The core reads a local import as the CLI does, and refuses the plugin before anything runs.
+    if (sitefile.startsWith('IMPORT')) assert.ok(!core.ok && core.code === 'E_NOT_FOUND' && /missing\.json/.test(core.message), JSON.stringify(core));
+    else assert.ok(!core.ok && core.code === 'E_UNSUPPORTED' && /Sitefile:1 PLUGIN up/.test(core.message), JSON.stringify(core));
   }
   // Without them the target builds.
   const r = await buildFromContext({ context: { 'a.txt': 'a' }, sitefile: 'FROM scratch AS first\nCOPY a.txt /\nFROM first\nEXPORT /\n', target: 'first' });
