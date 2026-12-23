@@ -542,6 +542,29 @@ npm run conformance      # both implementations on every example and case
 From a clone, `node lib/src/cli.js` runs the TypeScript CLI after `npm run build`.
 See [AGENTS.md](AGENTS.md) for the full verification loop CI runs.
 
+### Requirements
+
+The TypeScript side alone needs no Rust: `npm ci`, `npm run typecheck`,
+`npm test` and `npm run examples` run with Node and the tools in the first
+two rows.
+
+| Need | Required? | Used by | When missing |
+|------|-----------|---------|--------------|
+| Node.js 26 or later, and npm | required | everything (`engines.node`; CI runs Node 26 on `ubuntu-latest`) | — |
+| `mkfifo` and `ps` | required for `npm test` and `cargo test` | `test/bucket.test.ts`, `test/watch.test.ts` and `rust/tests/bucket.rs`, `rust/tests/watch.rs` make a named pipe; the leak guard and the identity tests list processes | the named-pipe tests fail with `mkfifo ENOENT`; without `ps` the leak guard finds nothing |
+| `openssl` | optional for `npm test`, required for `npm run conformance` | throwaway certificates for the TLS tests (`test/helpers/tls.ts`, `rust/tests/cli.rs`) and the conformance network cases | the TLS tests skip with "openssl not found on PATH" |
+| `git`, `tar`, `unzip` | optional | `test/git.test.ts` and the archive checks in `test/export-formats.test.ts` | those tests skip and say which tool is missing |
+| Rust 1.86 or later (`cargo`), and a C compiler | required for `rust/` | `cargo build --release` and `cargo test --release` in `rust/` (`rust-version` in `rust/Cargo.toml`). `rust/build.rs` compiles the vendored Brotli encoder, and `ring` compiles C too. `cargo fmt` and `cargo clippy` need the `rustfmt` and `clippy` components | nothing in `rust/` builds, and `npm run conformance` cannot run: it compares the TypeScript CLI with `rust/target/release/sitefile` |
+| Docker or Podman | optional | the `engine:` tests; `test/frontend.test.ts` needs Docker with buildx | those tests skip |
+| `skopeo`, `crane`, `oras`, `umoci` or a running Podman | optional | the external OCI validators test in `test/oci.test.ts` | it skips |
+| Go, with `dump-bundle` installed | optional | two Web Bundle cross-checks (`test/export-formats.test.ts`, `test/wbn-reader.test.ts`). `frontend/` is a Go module (`go 1.26.8`) built inside Docker | they skip |
+
+The editor packages have their own `npm ci && npm test`
+(`editors/vscode`, `editors/tree-sitter-sitefile`); `tree-sitter test`
+compiles the grammar, so it needs the C compiler as well.
+
+On NixOS the nixpkgs attributes are `coreutils procps openssl git gnutar unzip cargo rustc rustfmt clippy gcc`.
+
 ## Adding a new plugin
 
 A plugin is a custom renderer that `TRANSFORM` calls. Write one ES module in its
