@@ -150,6 +150,17 @@ ${networkHelp(25).map((l) => `      ${l}`).join('\n')}
 ${EXTRA_HELP}`;
 
 /**
+ * `sitefile <command> --help` for the commands described here (not in src/cli/): the command's usage lines and
+ * the options these commands share, cut out of {@link HELP}. `undefined` for any other command.
+ */
+function commandHelp(command: string | undefined): string | undefined {
+  if (command === undefined || !['build', 'validate', 'inspect', 'graph', 'why'].includes(command)) return undefined;
+  const usage = new RegExp(`^  sitefile ${command} .*\\n(?: {8,}.*\\n)*`, 'm').exec(HELP)![0];
+  const note = HELP.indexOf('  The context may be');
+  return `Usage:\n${usage}${HELP.slice(note, HELP.length - EXTRA_HELP.length)}`;
+}
+
+/**
  * Run the CLI. `run.once` runs a --watch command a single time (the watch loop's
  * builds); `run.wrote` then receives the export destination, and `run.memo` carries
  * results between those builds (incremental rebuilds).
@@ -232,7 +243,7 @@ export async function main(
   }
   const [command, ...rest] = positionals;
   if (o.help || !command) {
-    process.stdout.write(HELP);
+    process.stdout.write(commandHelp(command) ?? HELP);
     return o.help ? 0 : 2;
   }
   // why <path> [context]

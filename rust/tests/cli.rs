@@ -113,6 +113,19 @@ fn mvp_acceptance_hello_builds_dist_with_title_and_css() {
 #[test]
 fn version_and_help() {
     let work = Tmp::new();
+    for command in ["build", "validate", "inspect", "graph", "why"] {
+        let h = sitefile(&work, &[command, "--help"]);
+        assert_eq!(h.code, 0);
+        assert!(
+            h.stdout
+                .starts_with(&format!("Usage:\n  sitefile {command} ")),
+            "{}",
+            h.stdout
+        );
+        assert_eq!(h.stdout.matches("\n  sitefile ").count(), 1, "{}", h.stdout);
+        assert!(h.stdout.contains("\nOptions:\n  -f, --file <path>"));
+        assert!(h.stdout.ends_with("show the version\n"));
+    }
     let v = sitefile(&work, &["--version"]);
     let want = format!("{}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!((v.code, v.stdout.as_str()), (0, want.as_str()));
@@ -1351,4 +1364,51 @@ fn up_down_ps_name_the_file_they_cannot_read_and_why() {
             "error[E_UNSUPPORTED_FILE]: cannot read servers file 'sitefile.servers.yaml': permission denied",
         );
     }
+}
+
+/// An unused name from a `--build-arg-file` is reported with the file, not as a `--build-arg`
+/// that was never passed (test/build-args.test.ts has the same case).
+#[test]
+fn unused_build_arg_file_name_is_reported_with_the_file() {
+    let work = Tmp::new();
+    let ctx = site_project(
+        &work,
+        &[
+            (
+                "Sitefile",
+                "FROM scratch\nARG A = \"x\"\nCOPY <<T /out.txt\nhi\nT\nEXPORT /\n",
+            ),
+            ("vars.env", "UNUSED=1\nBOTH=1\n"),
+        ],
+    );
+    let vars = ctx.join("vars.env");
+    let r = sitefile(
+        &work,
+        &[
+            "build",
+            ctx.to_str().unwrap(),
+            "--build-arg-file",
+            vars.to_str().unwrap(),
+            "--build-arg",
+            "BOTH=2",
+        ],
+    );
+    assert_eq!(r.code, 0, "{}", r.stderr);
+    assert!(
+        r.stderr.contains("warning: UNUSED in build-arg file '"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr.contains("vars.env' does not match any ARG"),
+        "{}",
+        r.stderr
+    );
+    assert!(
+        r.stderr
+            .contains("warning: --build-arg BOTH does not match any ARG"),
+        "{}",
+        r.stderr
+    );
+    assert!(!r.stderr.contains("--build-arg UNUSED"), "{}", r.stderr);
 }

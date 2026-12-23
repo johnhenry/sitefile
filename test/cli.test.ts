@@ -229,3 +229,14 @@ test('sitefile lsp points to the Rust implementation', async () => {
   const help = await sitefile(['--help']);
   assert.match(help.stdout, /sitefile lsp \[--stdio\]/);
 });
+
+test('build, validate, inspect, graph and why --help print that command, not the whole help', async () => {
+  for (const command of ['build', 'validate', 'inspect', 'graph', 'why']) {
+    const r = await sitefile([command, '--help']);
+    assert.equal(r.code, 0, r.stderr);
+    assert.ok(r.stdout.startsWith(`Usage:\n  sitefile ${command} `), r.stdout.slice(0, 200));
+    assert.deepEqual(r.stdout.match(/^  sitefile [a-z]+/gm), [`  sitefile ${command}`]);
+    assert.match(r.stdout, /\nOptions:\n  -f, --file <path>/);
+    assert.ok(r.stdout.endsWith('show the version\n'), r.stdout.slice(-200));
+  }
+});

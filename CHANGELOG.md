@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **An unused name from a build-arg file is reported with the file.** `sitefile build`, `bake` and the other
+  commands that take `--build-arg-file` warned `--build-arg A does not match any ARG and was ignored` for a
+  name that came from a file (a bake target's `arg-files`), though no `--build-arg` was passed. The warning now
+  reads `A in build-arg file 'env/staging.env' does not match any ARG and was ignored`. Both implementations.
+- **`build`, `validate`, `inspect`, `graph` and `why --help` print that command** (its usage line and the options
+  the five share) instead of the whole help. Both implementations; conformance case `help-text`.
+- Docs: `docs/LANGUAGE.md` no longer names a `load` command and lists `warc` among the formats that take
+  `COMPRESSION`; the README's Family table is rechecked against sitefile 0.0.10, fileable 0.2.1 and packfile
+  0.2.2 (#390). The packfile interop test no longer relies on packfile's old `fromArchive` default.
+
 - **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #389, commits 8dbc245
   and later). A process that starts detached servers can give them a 32-byte key (`$SITEFILE_SERVER_KEY`, 64 hex
   digits, or `setServerIdentityKey` / `sitefile::identity::set_identity_key`, or per store

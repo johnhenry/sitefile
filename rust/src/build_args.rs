@@ -15,6 +15,8 @@ use crate::yaml::parse_yaml;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildArgs {
     entries: Vec<(String, String)>,
+    /// (name, file) for the values that came from a `--build-arg-file`, for messages.
+    files: Vec<(String, String)>,
 }
 
 /// A canonical array index (`0`, `1`, … `4294967294`), which JS objects order first.
@@ -37,10 +39,19 @@ impl BuildArgs {
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
         let value = value.into();
+        self.files.retain(|(k, _)| *k != key);
         match self.entries.iter_mut().find(|(k, _)| *k == key) {
             Some(e) => e.1 = value,
             None => self.entries.push((key, value)),
         }
+    }
+
+    /// The `--build-arg-file` the current value of `key` came from, if it came from one.
+    pub fn file_of(&self, key: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, f)| f.as_str())
     }
 
     pub fn get(&self, key: &str) -> Option<&str> {
@@ -394,7 +405,12 @@ pub fn parse_env_file(text: &str, label: &str) -> Result<BuildArgs> {
 pub fn collect_build_args(files: &[String], flags: &[String]) -> Result<BuildArgs> {
     let mut out = BuildArgs::new();
     for file in files {
-        out.extend_from(&load_build_arg_file(file)?);
+        let values = load_build_arg_file(file)?;
+        out.extend_from(&values);
+        let label = display_label(file);
+        for (name, _) in values.iter() {
+            out.files.push((name.to_string(), label.clone()));
+        }
     }
     for kv in flags {
         match kv.find('=') {

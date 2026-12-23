@@ -118,6 +118,27 @@ Editor support:
 Run 'sitefile <command> --help' for the options of a command.
 ";
 
+/// `sitefile <command> --help` for the commands [`help`] describes: the command's usage lines and
+/// the options these commands share, cut out of it (`commandHelp` in src/cli.ts). `None` for any
+/// other command.
+fn command_help(command: Option<&str>) -> Option<String> {
+    let command =
+        command.filter(|c| ["build", "validate", "inspect", "graph", "why"].contains(c))?;
+    let help = help();
+    let start = help.find(&format!("\n  sitefile {command} "))? + 1;
+    let mut usage = String::new();
+    for (i, line) in help[start..].split_inclusive('\n').enumerate() {
+        if i > 0 && !line.starts_with("        ") {
+            break;
+        }
+        usage.push_str(line);
+    }
+    let note = help.find("  The context may be")?;
+    let last = "show the version\n";
+    let end = help.find(last)? + last.len();
+    Some(format!("Usage:\n{usage}{}", &help[note..end]))
+}
+
 fn help() -> String {
     let d = FetchPolicy::default();
     format!(
@@ -537,7 +558,7 @@ fn run_main(argv: &[String]) -> i32 {
     let pos = &o.positionals;
     let command = pos.first().cloned();
     if o.flag("help") || command.is_none() {
-        out(&help());
+        out(&command_help(command.as_deref()).unwrap_or_else(help));
         return if o.flag("help") { 0 } else { 2 };
     }
     let command = command.unwrap_or_default();
