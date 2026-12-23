@@ -476,7 +476,11 @@ sitefile build --allow-exec ffmpeg=/opt/bin/ffmpeg # or an absolute path
 
 - `TOOL name` only *declares* the need. Without `--allow-exec name` the build
   stops with `E_UNSUPPORTED` and the exact flag to add. The program is resolved
-  to an absolute real path when the build starts, and printed.
+  to an absolute real path when the build starts, and printed. When it was found
+  through a symlink with another name than the real file's (a "multicall"
+  binary: `/bin/cp` -> `busybox` on Alpine, `cp` -> `coreutils` on NixOS), the
+  real file still runs, with the path it was found at as `argv[0]`, so it does
+  what that name says (Unix only).
 - A TRANSFORM that names a tool takes a source file as for plugins (or none),
   `OPTIONS`, `FOR`, and last `ARGS …`: the argv template. A directory source
   runs the tool once per file; it then needs `TO <dir>/*` (same names) or
@@ -531,8 +535,9 @@ The key is the SHA-256 of a canonical JSON (sorted keys) of:
 - the cache format version;
 - the code: for a plugin, a digest of every file in its folder (it can read
   them all, so any may matter; folders over 2000 files or 128 MiB are not
-  cached, with a warning); for a tool, its resolved real path, size and mtime,
-  and the interpolated ARGS;
+  cached, with a warning); for a tool, its resolved real path, size and mtime
+  (and the path it was found at, when it runs under another name than the real
+  file's), and the interpolated ARGS;
 - the request: `dest`, `options`, the input (path, name, content digest), the
   value-import `data`, and the `FOR` `item`.
 

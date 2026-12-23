@@ -1583,6 +1583,11 @@ function checkPlugins(p: Plan, options: BuildOptions, warn: (m: string) => void)
 }
 
 /** Match each declared TOOL to a `--allow-exec` entry and resolve it to a real path. */
+/** The part of a cache key that names a tool: the file, and the name it runs under when that is not the file's own (a multicall binary does something else under another name). */
+function toolKey(tool: ResolvedTool): { path: string; size: number; mtimeMs: number; argv0?: string } {
+  return { path: tool.path, size: tool.size, mtimeMs: tool.mtimeMs, ...(tool.argv0 !== undefined ? { argv0: tool.argv0 } : {}) };
+}
+
 async function resolveTools(p: Plan, options: BuildOptions, warn: (m: string) => void): Promise<ResolvedTool[]> {
   const allowed = new Map<string, string | undefined>();
   for (const spec of options.allowExec ?? []) {
@@ -1708,7 +1713,7 @@ async function produceTransform(op: Extract<Operation, { kind: 'TRANSFORM' }>, e
   }
 
   // Incremental rebuilds: the same code (plugin digest, or tool binary), source, data, list and interpolated names.
-  const code = tool ? `tool\0${tool.path}\0${tool.size}\0${tool.mtimeMs}` : pluginDigest !== undefined ? `plugin\0${pluginDigest}` : undefined;
+  const code = tool ? `tool\0${tool.path}\0${tool.size}\0${tool.mtimeMs}${tool.argv0 !== undefined ? `\0${tool.argv0}` : ''}` : pluginDigest !== undefined ? `plugin\0${pluginDigest}` : undefined;
   const memo = env.memo && code !== undefined ? env.memo : undefined;
   const operandRefs = operandNames([op.dest, ...op.options.map((o) => o.value), ...(op.args ?? [])], new Set(data !== undefined && op.source?.kind === 'import' ? [op.source.name] : []));
   const key = memo ? memoKey('transform', opId, srcKey, code!, namesKey(env, op.each ? new Set([...operandRefs, op.each.list]) : operandRefs)) : undefined;
@@ -1757,7 +1762,7 @@ async function produceTransform(op: Extract<Operation, { kind: 'TRANSFORM' }>, e
         const cacheable = env.cache !== undefined && (tool !== undefined || pluginDigest !== undefined);
         const cached = cacheable
           ? cacheKey({
-              code: tool ? { tool: { path: tool.path, size: tool.size, mtimeMs: tool.mtimeMs }, args } : { plugin: pluginDigest },
+              code: tool ? { tool: toolKey(tool), args } : { plugin: pluginDigest },
               request: {
                 dest: dest.path,
                 options,
@@ -1957,7 +1962,7 @@ async function transformFiles(
     const cached =
       env.cache !== undefined && (tool !== undefined || pluginDigest !== undefined)
         ? cacheKey({
-            code: tool ? { tool: { path: tool.path, size: tool.size, mtimeMs: tool.mtimeMs }, args } : { plugin: pluginDigest },
+            code: tool ? { tool: toolKey(tool), args } : { plugin: pluginDigest },
             request: { dest: dest.path, options, input: { path: input.path, name: input.name, digest: sha256(input.bytes) }, data: undefined, item: undefined },
           })
         : undefined;
