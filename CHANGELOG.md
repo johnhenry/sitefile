@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **An unused name from a build-arg file is reported with the file.** `sitefile build`, `bake` and the other
+- **An unused name from a build-arg file is reported with the file** (PR #391, commit 40091d8). `sitefile build`, `bake` and the other
   commands that take `--build-arg-file` warned `--build-arg A does not match any ARG and was ignored` for a
   name that came from a file (a bake target's `arg-files`), though no `--build-arg` was passed. The warning now
   reads `A in build-arg file 'env/staging.env' does not match any ARG and was ignored`. Both implementations.
