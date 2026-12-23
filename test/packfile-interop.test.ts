@@ -125,7 +125,8 @@ test("packfile's archive format is gzip(Sitefile's .wbn) under https://packfile.
   sameFiles(await fromArchive(bundle, { compressed: false }), files);
   // ...and gzip is the only layer between it and packfile's default archive format.
   sameFiles(await fromArchive(gzipSync(bundle)), files);
-  await assert.rejects(fromArchive(bundle));
+  // (Spelled out: packfile 0.2.2 made the default `compressed: "auto"`, which reads either.)
+  await assert.rejects(fromArchive(bundle, { compressed: true }));
 });
 
 // HEADER and REDIRECT (johnhenry/sitefile#144): the bundle carries them in its responses, so a

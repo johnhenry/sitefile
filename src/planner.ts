@@ -1,3 +1,4 @@
+import { buildArgFiles } from './arg-origins.js';
 import { SitefileError, type SourceSpan } from './errors.js';
 import { importedStage, isFragment, isImageBase, isInline, stageNames, type ImageBase, type EscapeMode, type RedirectStatus, type ExportFormat, type ExportHost, type InlineBody, type ImportKind, type OciCompression, type Operand, type PrecompressFormat, type Program, type StageRef, type ValueType } from './language/ast.js';
 import { normalizeLocal, normalizeVirtual } from './paths.js';
@@ -706,7 +707,9 @@ export function plan(program: Program, buildArgs: Readonly<Record<string, string
     }
   }
   for (const name of Object.keys(buildArgs)) {
-    if (!declaredArgs.has(name)) warnings.push(`--build-arg ${name} does not match any ARG and was ignored`);
+    if (declaredArgs.has(name)) continue;
+    const file = buildArgFiles.get(buildArgs)?.get(name);
+    warnings.push(`${file === undefined ? `--build-arg ${name}` : `${name} in build-arg file '${file}'`} does not match any ARG and was ignored`);
   }
   if (stages.length === 0 || exportPath === undefined) {
     // validate() guarantees both; this keeps the types honest.

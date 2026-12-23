@@ -1525,9 +1525,11 @@ pub fn plan_with(
     }
     for name in build_args.keys() {
         if !declared_args.contains(name) {
-            warnings.push(format!(
-                "--build-arg {name} does not match any ARG and was ignored"
-            ));
+            let source = match build_args.file_of(name) {
+                Some(file) => format!("{name} in build-arg file '{file}'"),
+                None => format!("--build-arg {name}"),
+            };
+            warnings.push(format!("{source} does not match any ARG and was ignored"));
         }
     }
     let Some(export_path) = export_path.filter(|_| !stages.is_empty()) else {

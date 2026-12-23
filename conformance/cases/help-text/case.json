@@ -4,6 +4,26 @@
       "--help"
     ],
     [
+      "build",
+      "--help"
+    ],
+    [
+      "validate",
+      "--help"
+    ],
+    [
+      "inspect",
+      "--help"
+    ],
+    [
+      "graph",
+      "--help"
+    ],
+    [
+      "why",
+      "--help"
+    ],
+    [
       "images",
       "--help"
     ],

@@ -124,3 +124,21 @@ test('CLI: --build-arg-file precedence and --build-arg NAME from the environment
   const unknown = await sitefile(['build', d, '--build-arg-file', path.join(d, 'vars.toml')]);
   assert.equal(unknown.code, 2);
 });
+
+test('CLI: an unused name from a build-arg file is reported with that file, not as --build-arg', async () => {
+  const d = await tmp();
+  await writeFile(path.join(d, 'Sitefile'), 'FROM scratch\nARG A = "x"\nCOPY <<T /out.txt\nhi\nT\nEXPORT /\n');
+  await writeFile(path.join(d, 'vars.env'), 'UNUSED=1\nBOTH=1\n');
+  await writeFile(path.join(d, 'sitefile.bake.yaml'), 'targets:\n  site:\n    arg-files: [vars.env]\n');
+
+  const bake = await sitefile(['bake', '-f', path.join(d, 'sitefile.bake.yaml')]);
+  assert.equal(bake.code, 0, bake.stderr);
+  assert.match(bake.stderr, /warning: UNUSED in build-arg file '[^']*vars\.env' does not match any ARG and was ignored/);
+  assert.doesNotMatch(bake.stderr, /--build-arg UNUSED/);
+
+  // A name also given with --build-arg is reported as the flag, which wins over the file.
+  const build = await sitefile(['build', d, '--build-arg-file', path.join(d, 'vars.env'), '--build-arg', 'BOTH=2']);
+  assert.equal(build.code, 0, build.stderr);
+  assert.match(build.stderr, /warning: UNUSED in build-arg file '[^']*vars\.env'/);
+  assert.match(build.stderr, /warning: --build-arg BOTH does not match any ARG/);
+});

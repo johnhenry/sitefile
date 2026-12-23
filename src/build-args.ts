@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { buildArgFiles } from './arg-origins.js';
 import { SitefileError } from './errors.js';
 import { parseYaml } from './yaml.js';
 
@@ -140,7 +141,13 @@ export function parseEnvFile(text: string, label: string): Record<string, string
  */
 export async function collectBuildArgs(files: readonly string[], flags: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
   const out: Record<string, string> = {};
-  for (const file of files) Object.assign(out, await loadBuildArgFile(file));
+  const fromFile = new Map<string, string>();
+  for (const file of files) {
+    const values = await loadBuildArgFile(file);
+    const label = path.relative(process.cwd(), path.resolve(file)) || file;
+    for (const name of Object.keys(values)) fromFile.set(name, label);
+    Object.assign(out, values);
+  }
   for (const kv of flags) {
     const eq = kv.indexOf('=');
     if (eq === -1) {
@@ -149,10 +156,13 @@ export async function collectBuildArgs(files: readonly string[], flags: readonly
       const v = env[kv];
       if (v === undefined) throw new SitefileError('E_USAGE', `--build-arg ${kv}: environment variable ${kv} is not set`);
       out[kv] = v;
+      fromFile.delete(kv);
       continue;
     }
     if (eq === 0) throw new SitefileError('E_USAGE', `--build-arg expects NAME=value, got '${kv}'`);
     out[kv.slice(0, eq)] = kv.slice(eq + 1);
+    fromFile.delete(kv.slice(0, eq));
   }
+  buildArgFiles.set(out, fromFile);
   return out;
 }
