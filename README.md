@@ -522,7 +522,7 @@ stopgap in VS Code.
 - [docs/PLUGINS.md](docs/PLUGINS.md) — writing renderer plugins, and the sandbox
 - [docs/DOCKER.md](docs/DOCKER.md) — sitefile next to Docker: site images Docker runs, Dockerfile stages, shared registries, and `docker build` of a recipe with only Docker installed (the BuildKit frontend)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — invariants and module layout
-- [docs/design/attachments.md](docs/design/attachments.md) — design note: serve-time attachments or the gateway pattern (#341); a decision, not a feature that exists
+- [docs/design/attachments.md](docs/design/attachments.md) — design note: serve-time attachments or the gateway pattern (#341), and how the first version was built; [docs/CLI.md](docs/CLI.md), "Attachments", is the reference
 - [frontend/README.md](frontend/README.md) — the BuildKit frontend's source
 - [examples/README.md](examples/README.md) — what each example shows
 - [CHANGELOG.md](CHANGELOG.md) — every release

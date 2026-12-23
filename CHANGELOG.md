@@ -223,6 +223,12 @@
   `down`, the bucket and Compose modules, and the Compose cases and fixtures. docs/MILESTONES.md and
   docs/TASKS.md say where things stand.
 
+- **The build core reads local IMPORTs from the context** (johnhenry/sitefile#386, PR #392, commit e6d09ab): files and
+  directories, with `AS file|tree|json|yaml|markdown|csv|html|text`, `INTEGRITY`, `SCHEMA`, `DRAFTS` and `SORT BY`, by
+  the code the CLI build uses (`src/resources/local-import.ts`), so `RENDER … FOR` and `FEED` now have lists there.
+  Remote, Git and `AS sitefile` imports, archive files `AS tree` and `AS wbn` are still `E_UNSUPPORTED`. The CLI is
+  unchanged.
+
 ## 0.0.10 (2026-12-04)
 
 - **A BuildKit frontend: `docker build` builds a recipe with only Docker installed** (part of

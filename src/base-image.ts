@@ -118,7 +118,7 @@ export type { FromImage } from './stages.js';
  *     --update-lock, the vendor directory and the registry's auth/TLS/network rules. Any platform is accepted
  *     (an index is narrowed to `platform`): only the files are read.
  *   - A reference without a registry host (`theme:1`, `theme@sha256:...`, an image ID) names an image in the
- *     local store (`sitefile build -t`, `pull`, `load`) and never touches the network or the lockfile.
+ *     local store (`sitefile build -t`, `pull`) and never touches the network or the lockfile.
  *
  * The files are the image's site layer under its `dev.sitefile.root` label (`/` without one), or under `at`.
  * Their origins read `image <name>@<digest>:<path in the layer>`.

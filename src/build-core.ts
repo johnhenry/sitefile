@@ -4,14 +4,18 @@
 // runner (`./stages.ts`) that the CLI build runs too: the same code, so the same output, and an instruction added
 // there reaches every host. What needs what only a host has (FROM an image, CHECKLINKS --external, a Brotli encoder,
 // a hash function of its own) comes in through optional hooks that are the stage runner's own (`StageEnv`), so a host
-// that gives one gets the CLI's behaviour; without it, or for what has no hook (IMPORT, PLUGIN and TOOL, a BASE
-// image), the build fails with E_UNSUPPORTED. The core never runs a plugin. Documented in docs/CLI.md, "The build
+// that gives one gets the CLI's behaviour; without it, or for what has no hook (PLUGIN and TOOL, a BASE image), the
+// build fails with E_UNSUPPORTED. A local IMPORT is read from the context; a remote, Git or Sitefile one, and an
+// archive file AS tree and AS wbn, are E_UNSUPPORTED too. The core never runs a plugin. Documented in docs/CLI.md, "The build
 // core".
 import { SitefileError, isSitefileError } from './errors.js';
 import { parseProgram } from './language/validate.js';
 import { plan as planProgram, targetPlan, type Plan } from './planner.js';
 import { exportedOutput, runStages, sitefileCompression, type ExternalProbe, type FromImage, type StageEnv, type StageRun } from './stages.js';
 import type { ImageStageBase } from './planner.js';
+import { contentResource } from './resources/convert-content.js';
+import { checkImportSchema, readLocalImport, sorted, withoutDrafts } from './resources/local-import.js';
+import type { Resource } from './resources/resource.js';
 import { withHostHash, withHostHashSync, type HostHash } from './hash.js';
 import { MemoryContext, type ContextFile, type ContextFiles } from './resources/memory.js';
 import { Tree } from './tree.js';
@@ -127,11 +131,37 @@ async function recipeOf(context: MemoryContext, options: BuildCoreOptions): Prom
 /** Refuse what this host cannot do before anything runs: the first such declaration, at its line. */
 function checkSupported(p: Plan, label: string): void {
   const first = [
-    ...p.imports.map((s) => ({ span: s.span, what: `IMPORT ${s.name}: this host resolves no imports (the CLI build does)` })),
+    ...p.imports.filter((s) => s.location.kind !== 'local' || s.as === 'sitefile').map((s) => ({ span: s.span, what: `IMPORT ${s.name}: this host resolves only local imports of files, directories and data (the CLI build does the rest)` })),
     ...p.plugins.map((s) => ({ span: s.span, what: `PLUGIN ${s.name}: this host runs no plugins (the CLI build does)` })),
     ...p.tools.map((s) => ({ span: s.span, what: `TOOL ${s.name}: this host runs no tools (the CLI build does)` })),
   ].sort((a, b) => a.span.line - b.span.line)[0];
   if (first) throw new SitefileError('E_UNSUPPORTED', `${label}:${first.span.line} ${first.what}`, first.span);
+}
+
+/** The recipe's local imports from the context, read, filtered, checked and sorted as the CLI build does. */
+async function localImports(p: Plan, context: MemoryContext, label: string): Promise<Map<string, Resource>> {
+  const read = new Map<string, Resource>();
+  for (const spec of p.imports) {
+    if (spec.location.kind !== 'local') continue; // refused by checkSupported
+    const { res } = await readLocalImport(spec, spec.location.path, context, {
+      origin: `${label}:${spec.span.line} IMPORT ${spec.name}`,
+      keyOf: () => '',
+      convert: (_key, compute) => compute(),
+      convertBytes: (_key, compute) => compute(),
+      toResource: async (bytes, as, info) => {
+        if (as === 'tree' || as === 'wbn') {
+          throw new SitefileError('E_UNSUPPORTED', `${label}:${spec.span.line} IMPORT ${spec.name}: this host reads no archives or Web Bundles (the CLI build does)`, spec.span);
+        }
+        return contentResource(bytes, as, info, spec.span);
+      },
+    });
+    read.set(spec.name, withoutDrafts(spec, res));
+  }
+  for (const spec of p.imports) {
+    const res = read.get(spec.name);
+    if (res && spec.schema) await checkImportSchema(spec, res, context);
+  }
+  return new Map(p.imports.flatMap((spec) => (read.has(spec.name) ? [[spec.name, sorted(spec, read.get(spec.name)!)] as const] : [])));
 }
 
 /**
@@ -172,10 +202,11 @@ async function build(options: BuildCoreOptions): Promise<BuildCoreResult> {
     options.onWarning?.(m);
   };
   p.warnings.forEach(warn);
+  const resources = await localImports(p, context, label);
   const trees = new Map<string, Tree>();
   const env: StageEnv = {
     local: context,
-    resources: new Map(),
+    resources,
     stages: trees,
     vars: p.vars,
     fragments: p.fragments,

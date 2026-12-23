@@ -165,13 +165,16 @@ const image = ociImage(result, { title: 'site' });   // what `--format oci` writ
   - `brotli(bytes)`: the encoder for `PRECOMPRESS br`. Default: Node's (quality 11, window 22) where the host has it;
     a browser has none. The `.br` sidecars are the CLI's only when the encoder writes the same bytes.
   - `hash(algorithm, bytes)`: see Hashing, below.
-- **What has no hook fails with `E_UNSUPPORTED`** before anything runs: `IMPORT` (local imports from the context:
-  johnhenry/sitefile#386), `PLUGIN` and `TOOL`, and an OCI `BASE` (`ociImage` would need the base image's layers).
+- **A local `IMPORT` is read from the context**, by the code the CLI build reads it with: a file (`AS file`, the
+  default, `json`, `yaml`, `markdown`, `csv`, `html` or `text`), a directory (`AS tree`, the default, or a collection
+  `AS markdown`, `json` or `yaml`), with `INTEGRITY`, `SCHEMA`, `DRAFTS` and `SORT BY`. An archive file `AS tree` and
+  `AS wbn` fail with `E_UNSUPPORTED` when the import is read, before any stage runs.
+- **What has no hook fails with `E_UNSUPPORTED`** before anything runs: a remote, Git or `AS sitefile` `IMPORT`,
+  `PLUGIN` and `TOOL`, and an OCI `BASE` (`ociImage` would need the base image's layers).
   **The build core never runs a plugin or a program**, whatever hooks it is given; a host that gives a hook runs what
   the hook runs, and that code is the host's to trust and to sandbox. The rest runs as in the CLI: COPY (all its
   flags), RENDER, ARG and LET, FINGERPRINT, CANONICAL, CSP, SITEMAP, ROBOTS, SECURITY_TXT, PRECACHE, PRECOMPRESS gzip,
-  CHECKLINKS of internal links, REDIRECT, HEADER and EXPORT … FOR. FEED and `RENDER … FOR` run too, but their lists
-  come from an IMPORT, so for now they have none.
+  CHECKLINKS of internal links, REDIRECT, HEADER, EXPORT … FOR, FEED and `RENDER … FOR`.
 - **Hashing.** Digests are SHA-256 (and SHA-384 for `integrity`), as everywhere in sitefile, computed synchronously (a
   tree's file digests are part of every step). By default the core uses Node's crypto where the host has it
   (`process.getBuiltinModule`, never an import) and its own SHA-256/384 elsewhere, which a test checks against Node's,
