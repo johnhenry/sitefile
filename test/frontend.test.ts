@@ -32,6 +32,22 @@ async function detect(): Promise<string | false> {
   if (d.code !== 0 || d.stdout.trim() === '') return 'no Docker engine reachable (docker version failed)';
   const b = await run('docker', ['buildx', 'version'], 15_000);
   if (b.code !== 0) return 'Docker has no buildx (docker buildx version failed)';
+  // Podman installed as `docker` answers `docker version` and `docker buildx version` (it prints "buildah …"), but
+  // its buildx is only an alias of `podman build`: it has no builders (`buildx create`, `ls`, `rm`), no
+  // docker-container driver and no BuildKit frontends, which is everything these tests are about.
+  const what = notDockerBuildx(b.stdout);
+  if (what) return what;
+  const ls = await run('docker', ['buildx', 'ls'], 15_000);
+  if (ls.code !== 0) return `this docker's buildx cannot list builders (docker buildx ls failed: ${lastLine(ls.stderr)}); these tests need Docker's buildx plugin`;
+  return false;
+}
+
+const lastLine = (text: string): string => text.trim().split('\n').filter(Boolean).pop() ?? '';
+
+/** Why the output of `docker buildx version` is not Docker's buildx plugin (which prints `github.com/docker/buildx v0.x …`), or false. */
+function notDockerBuildx(versionOutput: string): string | false {
+  const line = versionOutput.trim().split('\n')[0] ?? '';
+  if (/^buildah\b/i.test(line)) return `\`docker\` is Podman here (docker buildx version prints "${line}"): these tests need Docker's buildx plugin and BuildKit, which Podman does not provide`;
   return false;
 }
 
@@ -157,6 +173,11 @@ async function freePort(): Promise<number> {
 }
 
 const opts = { skip, timeout: 900_000 };
+
+test('Podman answering as `docker` is not taken for Docker with buildx', () => {
+  assert.match(String(notDockerBuildx('buildah 1.46.0\n')), /`docker` is Podman here .*"buildah 1\.46\.0".* need Docker's buildx plugin/);
+  assert.equal(notDockerBuildx('github.com/docker/buildx v0.21.1 7c2359c6bf3e5a0a6a4db06e77ef77a3fd2c8d32\n'), false);
+});
 
 test('engine: docker build of examples/hello through the BuildKit frontend gives the image the CLI gives, file for file', opts, async () => {
   const home = await tmpDir();

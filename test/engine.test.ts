@@ -154,12 +154,21 @@ test('engine: a saved archive loads by name (docker image inspect) and its files
     assert.equal((await runCli(home, ['build', ctx, '-t', tag])).code, 0);
     const tarFile = path.join(await tmpDir(), 'blog.oci.tar');
     assert.equal((await runCli(home, ['save', tag, '-o', tarFile])).code, 0);
-    const id = await (await Store.open(home)).resolve(tag);
+    const store = await Store.open(home);
+    const id = await store.resolve(tag);
     const load = await run(e, ['load', '-i', tarFile]);
     assert.equal(load.code, 0, load.stderr);
     const insp = await run(e, ['image', 'inspect', tag, '--format', '{{.Id}}']);
     assert.equal(insp.code, 0, insp.stderr);
-    assert.match(insp.stdout.trim(), new RegExp(id.slice(7)));
+    // What an engine calls an image's ID depends on its image store. Docker with the containerd store reports the
+    // manifest digest, which is sitefile's image ID. Podman, and Docker with its older graph-driver store, report the
+    // digest of the image config, which that manifest names. Either way it must be this image.
+    const configDigest = (JSON.parse(new TextDecoder().decode(await store.readBlob(id))) as { config: { digest: string } }).config.digest;
+    const engineId = insp.stdout.trim().replace(/^sha256:/, '');
+    assert.ok(
+      engineId === id.slice(7) || engineId === configDigest.slice(7),
+      `${e} image inspect reports ${engineId}, which is neither the manifest digest (${id}) nor its config digest (${configDigest})`,
+    );
     const created = await run(e, ['create', '--name', cname, tag, '/none']);
     assert.equal(created.code, 0, created.stderr);
     const copied = await tmpDir();

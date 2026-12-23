@@ -38,6 +38,21 @@ impl Drop for Tmp {
     }
 }
 
+/// Where a system tool is on this machine: `/bin/cp` on most, but not everywhere (NixOS has no `/bin/cp`).
+#[cfg(unix)]
+fn system_tool(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [PathBuf::from("/bin"), PathBuf::from("/usr/bin")]
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|d| d.join(name))
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap_or_else(|| panic!("no '{name}' in /bin, /usr/bin or on PATH"))
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for e in fs::read_dir(from).unwrap() {
@@ -1098,6 +1113,7 @@ fn cache_prune_plugin_deletes_only_that_plugins_results() {
     )
     .unwrap();
     let dist = ctx.join("dist");
+    let cp = system_tool("cp");
     let b = sitefile(
         &work,
         &[
@@ -1106,9 +1122,9 @@ fn cache_prune_plugin_deletes_only_that_plugins_results() {
             "-o",
             s(&dist),
             "--allow-exec",
-            "copya=/bin/cp",
+            &format!("copya={cp}"),
             "--allow-exec",
-            "copyb=/bin/cp",
+            &format!("copyb={cp}"),
         ],
     );
     assert_eq!(b.code, 0, "{}", b.stderr);

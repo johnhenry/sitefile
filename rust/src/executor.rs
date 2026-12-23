@@ -4130,6 +4130,17 @@ fn check_plugins(p: &Plan, options: &BuildOptions, warn: &Warn) -> Result<Plugin
     Ok(permission)
 }
 
+/// The part of a cache key that names a tool: the file, and the name it runs under when that is not the
+/// file's own (a multicall binary does something else under another name).
+fn tool_key(t: &ResolvedTool) -> serde_json::Value {
+    let mut key =
+        json!({ "path": t.path.to_string_lossy(), "size": t.size, "mtimeMs": t.mtime_ms });
+    if let Some(a) = &t.argv0 {
+        key["argv0"] = json!(a.to_string_lossy());
+    }
+    key
+}
+
 /// Match each declared TOOL to a `--allow-exec` entry and resolve it to a real path.
 fn resolve_tools(p: &Plan, options: &BuildOptions, warn: &Warn) -> Result<Vec<ResolvedTool>> {
     let mut allowed: Vec<(String, Option<String>)> = Vec::new();
@@ -5965,10 +5976,14 @@ impl<'a> Exec<'a> {
         // Incremental rebuilds: the same code (plugin digest, or tool binary), source, data, list and interpolated names.
         let code = match (&tool, &plugin_digest) {
             (Some(t), _) => Some(format!(
-                "tool\0{}\0{}\0{}",
+                "tool\0{}\0{}\0{}{}",
                 t.path.display(),
                 t.size,
-                t.mtime_ms
+                t.mtime_ms,
+                t.argv0
+                    .as_ref()
+                    .map(|a| format!("\0{}", a.display()))
+                    .unwrap_or_default()
             )),
             (None, Some(d)) => Some(format!("plugin\0{d}")),
             (None, None) => None,
@@ -6097,7 +6112,7 @@ impl<'a> Exec<'a> {
             let cached = if cacheable {
                 let code = match &tool {
                     Some(t) => json!({
-                        "tool": { "path": t.path.to_string_lossy(), "size": t.size, "mtimeMs": t.mtime_ms },
+                        "tool": tool_key(t),
                         "args": argv.clone().unwrap_or_default(),
                     }),
                     None => json!({ "plugin": plugin_digest }),
@@ -6356,7 +6371,7 @@ impl<'a> Exec<'a> {
             {
                 let code = match ctx.tool {
                     Some(t) => json!({
-                        "tool": { "path": t.path.to_string_lossy(), "size": t.size, "mtimeMs": t.mtime_ms },
+                        "tool": tool_key(t),
                         "args": argv,
                     }),
                     None => json!({ "plugin": ctx.plugin_digest }),

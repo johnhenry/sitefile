@@ -17,7 +17,8 @@ CI (`.github/workflows/ci.yml`) runs these in this order; match it locally.
 2. `npm test`. Only two kinds of test may skip: the `engine:` tests when no
    container engine is reachable (`docker version`/`podman version` fails;
    the five of `test/frontend.test.ts` need Docker with buildx, and build
-   the frontend image inside Docker, which takes a few minutes), and the
+   the frontend image inside Docker, which takes a few minutes; Podman
+   installed as `docker` has no BuildKit, so they skip there and say so), and the
    external OCI validators test when none of skopeo, crane, oras, umoci or
    podman is installed. Anything else skipped is a red flag.
    Case-sensitivity and inode tests only really run on Linux, so a green

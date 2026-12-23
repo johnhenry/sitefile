@@ -193,6 +193,39 @@ test('a system tool by PATH name: /bin/cp copies the input', async () => {
   }
 });
 
+// A "multicall" binary (busybox on Alpine, coreutils on NixOS) is one file behind many symlinks, and does what the
+// name it was called by says. sitefile runs the real file, so it must pass the name it found the tool under as
+// argv[0]: without it `TOOL cp` ran `coreutils` with cp's arguments and failed. node stands in for the binary here:
+// `process.argv0` is the argv[0] it was started with.
+test('a tool found under another name than its real file is run under that name (multicall binaries)', { skip: process.platform === 'win32' && 'argv[0] is only set on Unix' }, async () => {
+  const d = await dir('sitefile-multicall-');
+  const real = await realpathOf(process.execPath);
+  const link = path.join(d, 'argzero');
+  await symlink(process.execPath, link);
+  const SF = (name: string): string =>
+    `FROM scratch\nTOOL ${name}\nTRANSFORM ./a.txt WITH ${name} TO /argv0.txt ARGS -e "require('fs').writeFileSync(process.argv[1], process.argv0)" {output}\nEXPORT /`;
+  // by explicit path
+  const a = await run({ 'a.txt': 'x', Sitefile: SF('argzero') }, { allowExec: [`argzero=${link}`] });
+  assert.equal(a.tools[0]?.path, real, 'the file that runs is still the real one');
+  assert.equal(a.tools[0]?.argv0, link);
+  assert.equal(text(a.output.get('/argv0.txt')?.bytes), link);
+  // by PATH name
+  const old = process.env['PATH'];
+  process.env['PATH'] = `${d}${path.delimiter}${old ?? ''}`;
+  try {
+    const b = await run({ 'a.txt': 'x', Sitefile: SF('argzero') }, { allowExec: ['argzero'] });
+    assert.equal(text(b.output.get('/argv0.txt')?.bytes), link);
+  } finally {
+    process.env['PATH'] = old;
+  }
+  // A symlink with the real file's own name changes nothing: argv[0] stays the real path, as before.
+  const same = path.join(await dir('sitefile-multicall-same-'), path.basename(real));
+  await symlink(process.execPath, same);
+  const c = await run({ 'a.txt': 'x', Sitefile: SF('samename') }, { allowExec: [`samename=${same}`] });
+  assert.equal(c.tools[0]?.argv0, undefined);
+  assert.equal(text(c.output.get('/argv0.txt')?.bytes), real);
+});
+
 test('FOR with a TOOL: loop values reach ARGS and dest', async () => {
   const tool = await fakeTool();
   const r = await run(

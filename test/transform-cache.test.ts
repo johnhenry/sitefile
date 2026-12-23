@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +26,16 @@ async function write(root: string, files: Record<string, string>): Promise<void>
   }
 }
 const text = (b: Uint8Array | undefined): string => new TextDecoder().decode(b);
+
+/** Where a system tool is on this machine: /bin/cp on most, but not everywhere (NixOS has no /bin/cp). */
+async function systemTool(name: string): Promise<string> {
+  for (const d of ['/bin', '/usr/bin', ...(process.env['PATH'] ?? '').split(path.delimiter)]) {
+    if (!d || !path.isAbsolute(d)) continue;
+    const p = path.join(d, name);
+    if (await stat(p).then((st) => st.isFile(), () => false)) return p;
+  }
+  throw new Error(`no '${name}' in /bin, /usr/bin or on PATH`);
+}
 
 const PLUGIN = `import { readFileSync } from 'node:fs';
 const helper = () => readFileSync(new URL('./helper.txt', import.meta.url), 'utf8');
@@ -257,6 +267,28 @@ test('tool results are cached by binary identity + argv', async () => {
   assert.equal((await new TransformCache(t.cacheDir).info()).entries, 2, 'one entry per binary version; the failed run wrote nothing');
 });
 
+test('one binary under two names (a multicall binary) is two cache identities', { skip: process.platform === 'win32' && 'argv[0] is only set on Unix' }, async () => {
+  const d = await dir('sitefile-cache-multicall-');
+  const [one, two] = [path.join(d, 'one'), path.join(d, 'two')];
+  await symlink(process.execPath, one);
+  await symlink(process.execPath, two);
+  // node stands in for busybox: what it writes depends on the name it was called by.
+  const sf = `FROM scratch\nTOOL multi\nTRANSFORM ./a.txt WITH multi TO /name.txt ARGS -e "require('fs').writeFileSync(process.argv[1], require('path').basename(process.argv0))" {output}\nEXPORT /`;
+  const t = await setup({ Sitefile: sf });
+  const a = await t.go({ allowExec: [`multi=${one}`] });
+  assert.equal(text(a.output.get('/name.txt')?.bytes), 'one');
+  assert.equal((await t.go({ allowExec: [`multi=${one}`] })).transformStats.hits, 1);
+  // The same file, size and mtime under another name: a different program, so not a hit.
+  const b = await t.go({ allowExec: [`multi=${two}`] });
+  assert.equal(b.transformStats.toolRuns, 1);
+  assert.equal(text(b.output.get('/name.txt')?.bytes), 'two');
+  // Called by its real path there is no name to pass, and the key is the one it always was.
+  const real = await realpath(process.execPath);
+  const c = await t.go({ allowExec: [`multi=${real}`] });
+  assert.equal(c.transformStats.toolRuns, 1);
+  assert.equal(text(c.output.get('/name.txt')?.bytes), path.basename(real));
+});
+
 test('canonicalJson ignores key order; the key covers every part', () => {
   assert.equal(canonicalJson({ b: 1, a: { d: [1, { z: 1, y: undefined }], c: null } }), canonicalJson({ a: { c: null, d: [1, { z: 1 }] }, b: 1 }));
   const base = { code: { plugin: 'x' }, request: { dest: '/a', options: { n: '1' } } };
@@ -323,7 +355,8 @@ test('CLI: cache prune --plugin deletes only that plugin\'s results', async () =
     'b.txt': 'beta',
     Sitefile: 'FROM scratch\nTOOL copya\nTOOL copyb\nTRANSFORM ./a.txt WITH copya TO /a.txt ARGS {input} {output}\nTRANSFORM ./b.txt WITH copyb TO /b.txt ARGS {input} {output}\nEXPORT /',
   });
-  const b = await runCli(home, ['build', ctx, '-o', path.join(ctx, 'dist'), '--allow-exec', 'copya=/bin/cp', '--allow-exec', 'copyb=/bin/cp']);
+  const cp = await systemTool('cp');
+  const b = await runCli(home, ['build', ctx, '-o', path.join(ctx, 'dist'), '--allow-exec', `copya=${cp}`, '--allow-exec', `copyb=${cp}`]);
   assert.equal(b.code, 0, b.stderr);
   const pr = await runCli(home, ['cache', 'prune', '--plugin', 'copya']);
   assert.equal(pr.code, 0, pr.stderr);

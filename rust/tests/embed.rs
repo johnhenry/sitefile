@@ -69,6 +69,21 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Where a system tool is on this machine: `/bin/cp` on most, but not everywhere (NixOS has no `/bin/cp`).
+#[cfg(unix)]
+fn system_tool(name: &str) -> String {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [PathBuf::from("/bin"), PathBuf::from("/usr/bin")]
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|d| d.join(name))
+        .find(|p| p.is_absolute() && p.is_file())
+        .unwrap_or_else(|| panic!("no '{name}' in /bin, /usr/bin or on PATH"))
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
 fn options(ctx: &Path, home: &Path) -> BuildOptions {
     BuildOptions {
         context_dir: ctx.display().to_string(),
@@ -280,7 +295,7 @@ fn cancelling_from_a_callback_stops_the_running_build() {
         t.write(&format!("ctx/in/{i}.txt"), format!("{i}"));
     }
     // One TOOL run per file; the token is cancelled when the first run's notice
-    // ("tool cp -> /bin/cp") is printed, so no run happens at all.
+    // ("tool cp -> /bin/cp", or wherever cp is) is printed, so no run happens at all.
     t.write(
         "ctx/Sitefile",
         "FROM scratch\nTOOL cp\nTRANSFORM ./in/ WITH cp TO /out/* ARGS {input} {output}\nEXPORT /\n",
@@ -320,8 +335,9 @@ fn cache_entries_record_their_plugin_and_can_be_pruned_per_plugin() {
         "FROM scratch\nTOOL copya\nTOOL copyb\nTRANSFORM ./a.txt WITH copya TO /a.txt ARGS {input} {output}\nTRANSFORM ./b.txt WITH copyb TO /b.txt ARGS {input} {output}\nEXPORT /\n",
     );
     let cache = t.0.join("cache");
+    let cp = system_tool("cp");
     let o = BuildOptions {
-        allow_exec: vec!["copya=/bin/cp".into(), "copyb=/bin/cp".into()],
+        allow_exec: vec![format!("copya={cp}"), format!("copyb={cp}")],
         cache_dir: Some(cache.clone()),
         ..options(&t.0.join("ctx"), &t.0.join("home"))
     };

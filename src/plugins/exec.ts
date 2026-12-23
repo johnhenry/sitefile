@@ -32,6 +32,13 @@ export interface ResolvedTool {
   readonly path: string;
   readonly size: number;
   readonly mtimeMs: number;
+  /**
+   * The path the program was found at, when that is a symlink whose name differs from the real file's
+   * (`/bin/cp` -> `busybox`, `…/bin/cp` -> `coreutils`). Such a "multicall" binary picks its command from
+   * the name it is called by, so this is passed as argv[0]; the file that runs is still `path`. Not set
+   * otherwise, and never on Windows.
+   */
+  readonly argv0?: string;
 }
 
 /** The environment given to every tool: nothing but a fixed PATH (tools are started by absolute path); on Windows also `SystemRoot` (see env.ts). */
@@ -42,7 +49,8 @@ const FLAG_HINT = (name: string): string => `--allow-exec ${name}`;
 /**
  * Resolve `--allow-exec name[=path]`. A bare name is looked up on PATH; an explicit
  * path must be absolute. The result is the real path (symlinks followed), so what
- * is printed, keyed and run is one file.
+ * is printed, keyed and run is one file. When the name it was found under differs
+ * from the real file's, that path is kept as `argv0` (see ResolvedTool).
  */
 export async function resolveTool(name: string, explicit: string | undefined, searchPath: string | undefined, span?: SourceSpan): Promise<ResolvedTool> {
   const candidates: string[] = [];
@@ -60,7 +68,8 @@ export async function resolveTool(name: string, explicit: string | undefined, se
       const st = await stat(real);
       if (!st.isFile()) continue;
       await access(real, constants.X_OK);
-      return { name, path: real, size: st.size, mtimeMs: st.mtimeMs };
+      const renamed = process.platform !== 'win32' && path.basename(c) !== path.basename(real);
+      return { name, path: real, size: st.size, mtimeMs: st.mtimeMs, ...(renamed ? { argv0: c } : {}) };
     } catch {
       // try the next PATH entry
     }
@@ -127,7 +136,14 @@ export async function runTool(tool: ResolvedTool, call: ToolCall, policy: ToolPo
       oversized: boolean;
       spawnError: string | undefined;
     }>((resolve) => {
-      const child = spawn(tool.path, argv, { cwd: dir, env: toolEnv(TOOL_ENV), shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      const child = spawn(tool.path, argv, {
+        cwd: dir,
+        env: toolEnv(TOOL_ENV),
+        shell: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        ...(tool.argv0 !== undefined ? { argv0: tool.argv0 } : {}),
+      });
       let stdout = '';
       let stderr = '';
       let timedOut = false;

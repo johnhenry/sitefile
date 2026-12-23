@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **A `TOOL` that is a multicall binary runs the command it was named for** (PR #394). sitefile resolves an
+  allow-listed tool to its real path and runs that file. Where `cp` is a symlink to one binary that serves many
+  commands (`busybox` on Alpine, `coreutils` on NixOS), the binary was started under its own name, so `TOOL cp`
+  failed with the binary's usage error (`TOOL cp: exited with code 1 … Try 'coreutils --help'`). When the name a
+  tool was found under differs from the real file's, the path it was found at is now passed as `argv[0]`; the file
+  that runs, and what `tool cp -> …` prints, are unchanged. That path is part of the transform cache key in this
+  case only, so one binary under two names is two cache identities and every other key is what it was. Unix
+  only. Both implementations; docs/PLUGINS.md.
+- Tests pass on NixOS with Podman installed as `docker` (PR #394). `test/frontend.test.ts` took Podman's
+  `docker buildx version` ("buildah …") for Docker's buildx and failed in `buildx create` with
+  `unknown flag: --name`; it now skips with that reason unless `docker buildx` is Docker's plugin and can list
+  builders. `engine: a saved archive loads by name` accepts the image ID Podman and Docker's graph-driver store
+  report (the config digest) as well as the containerd store's (the manifest digest). Tests that named `/bin/cp`
+  or `/bin/cat` look the tool up where the machine has it. Test-only.
 - **An unused name from a build-arg file is reported with the file** (PR #391, commit 40091d8). `sitefile build`, `bake` and the other
   commands that take `--build-arg-file` warned `--build-arg A does not match any ARG and was ignored` for a
   name that came from a file (a bake target's `arg-files`), though no `--build-arg` was passed. The warning now

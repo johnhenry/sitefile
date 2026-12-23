@@ -49,6 +49,11 @@ pub struct ResolvedTool {
     pub size: u64,
     /// Node's `stats.mtimeMs` (it is part of the cache key, so it must match the TypeScript value).
     pub mtime_ms: f64,
+    /// The path the program was found at, when that is a symlink whose name differs from the real file's
+    /// (`/bin/cp` -> `busybox`, `…/bin/cp` -> `coreutils`). Such a "multicall" binary picks its command from
+    /// the name it is called by, so this is passed as argv[0]; the file that runs is still `path`. `None`
+    /// otherwise, and always on Windows.
+    pub argv0: Option<PathBuf>,
 }
 
 #[cfg(unix)]
@@ -103,11 +108,13 @@ pub fn resolve_tool(
         if !st.is_file() || !is_executable(&st) {
             continue;
         }
+        let argv0 = (cfg!(unix) && c.file_name() != real.file_name()).then(|| c.clone());
         return Ok(ResolvedTool {
             name: name.into(),
             path: real,
             size: st.len(),
             mtime_ms: mtime_ms(&st),
+            argv0,
         });
     }
     let detail = match explicit {
@@ -348,6 +355,11 @@ pub fn run_tool(
     let out_path = dir.0.join(&output_file);
 
     let mut cmd = Command::new(&tool.path);
+    #[cfg(unix)]
+    if let Some(argv0) = &tool.argv0 {
+        use std::os::unix::process::CommandExt;
+        cmd.arg0(argv0);
+    }
     cmd.args(&argv)
         .current_dir(&dir.0)
         .env_clear()
@@ -487,6 +499,29 @@ mod tests {
             .find(|p| p.is_file())
     }
 
+    /// Where a system tool is on this machine: `/bin/cat` on most, but not everywhere (NixOS has no `/bin/cat`).
+    #[cfg(unix)]
+    fn system_tool(name: &str) -> PathBuf {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        [PathBuf::from("/bin"), PathBuf::from("/usr/bin")]
+            .into_iter()
+            .chain(std::env::split_paths(&path))
+            .map(|d| d.join(name))
+            .find(|p| p.is_absolute() && p.is_file())
+            .unwrap_or_else(|| panic!("no '{name}' in /bin, /usr/bin or on PATH"))
+    }
+
+    /// The directory `system_tool(name)` is in, as a search path.
+    #[cfg(unix)]
+    fn system_dir(name: &str) -> String {
+        system_tool(name)
+            .parent()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
     /// The fake tool from test/exec-tool.test.ts (a node script).
     fn fake_tool() -> Option<(PathBuf, ResolvedTool)> {
         let node = node()?;
@@ -621,11 +656,14 @@ switch (mode) {{
         let cat = resolve_tool(
             "cat",
             None,
-            Some("relative/dir:/nonexistent:/bin:/usr/bin"),
+            Some(&format!("relative/dir:/nonexistent:{}", system_dir("cat"))),
             None,
         )
         .unwrap();
-        assert_eq!(cat.path, crate::platform::canonicalize("/bin/cat").unwrap());
+        assert_eq!(
+            cat.path,
+            crate::platform::canonicalize(system_tool("cat")).unwrap()
+        );
         assert!(cat.size > 0 && cat.mtime_ms > 0.0);
         let e = resolve_tool("fake", None, Some("/nonexistent"), None).unwrap_err();
         assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
@@ -650,22 +688,73 @@ switch (mode) {{
         // a symlink resolves to the real binary
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink("/bin/cat", d.join("kat")).unwrap();
+            std::os::unix::fs::symlink(system_tool("cat"), d.join("kat")).unwrap();
             assert_eq!(
                 resolve_tool("kat", Some(d.join("kat").to_str().unwrap()), None, None)
                     .unwrap()
                     .path,
-                crate::platform::canonicalize("/bin/cat").unwrap()
+                crate::platform::canonicalize(system_tool("cat")).unwrap()
             );
         }
         fs::remove_dir_all(d).unwrap();
+    }
+
+    /// A "multicall" binary (busybox on Alpine, coreutils on NixOS) is one file behind many symlinks and does
+    /// what the name it was called by says, so a tool found under another name than its real file's must get
+    /// that name as argv[0] (test/exec-tool.test.ts has the same test). node stands in for the binary:
+    /// `process.argv0` is the argv[0] it was started with.
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_found_under_another_name_runs_under_that_name() {
+        let Some(node) = node() else { return };
+        let real = crate::platform::canonicalize(&node).unwrap();
+        let d = tmp("sitefile-multicall-");
+        let link = d.join("argzero");
+        std::os::unix::fs::symlink(&node, &link).unwrap();
+        let script = "require('fs').writeFileSync(process.argv[1], process.argv0)";
+        let c = ToolCall {
+            args: vec!["-e".into(), script.into(), "{output}".into()],
+            dest: "/argv0.txt".into(),
+            ..call(&[])
+        };
+        // by explicit path
+        let t = resolve_tool("argzero", Some(link.to_str().unwrap()), None, None).unwrap();
+        assert_eq!(t.path, real, "the file that runs is still the real one");
+        assert_eq!(t.argv0.as_deref(), Some(link.as_path()));
+        let (r, _) = run(&t, &c, ToolPolicy::default());
+        assert_eq!(
+            r.unwrap(),
+            PluginResult::File(link.to_str().unwrap().as_bytes().to_vec())
+        );
+        // by PATH name
+        let t = resolve_tool("argzero", None, Some(d.to_str().unwrap()), None).unwrap();
+        assert_eq!(t.argv0.as_deref(), Some(link.as_path()));
+        // A symlink with the real file's own name changes nothing: argv[0] stays the real path, as before.
+        let d2 = tmp("sitefile-multicall-same-");
+        let same = d2.join(real.file_name().unwrap());
+        std::os::unix::fs::symlink(&node, &same).unwrap();
+        let t = resolve_tool("samename", Some(same.to_str().unwrap()), None, None).unwrap();
+        assert_eq!(t.argv0, None);
+        let (r, _) = run(&t, &c, ToolPolicy::default());
+        assert_eq!(
+            r.unwrap(),
+            PluginResult::File(real.to_str().unwrap().as_bytes().to_vec())
+        );
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(d2).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn mtime_ms_matches_node() {
         let Some(node) = node() else { return };
-        let t = resolve_tool("cat", Some("/bin/cat"), None, None).unwrap();
+        let t = resolve_tool(
+            "cat",
+            Some(system_tool("cat").to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
         let out = Command::new(node).args(["-e", "process.stdout.write(JSON.stringify(require('fs').statSync(process.argv[1]).mtimeMs))", t.path.to_str().unwrap()]).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),
@@ -676,7 +765,7 @@ switch (mode) {{
     #[cfg(unix)]
     #[test]
     fn system_tools_copy_and_translate() {
-        let cp = resolve_tool("cp", None, Some("/bin"), None).unwrap();
+        let cp = resolve_tool("cp", None, Some(&system_dir("cp")), None).unwrap();
         let (r, _) = run(
             &cp,
             &ToolCall {
@@ -688,7 +777,7 @@ switch (mode) {{
         );
         assert_eq!(r.unwrap(), PluginResult::File(b"hello".to_vec()));
         // cat writes to stdout only: its output is logged, and the missing {output} is an error
-        let cat = resolve_tool("cat", None, Some("/bin"), None).unwrap();
+        let cat = resolve_tool("cat", None, Some(&system_dir("cat")), None).unwrap();
         let (r, logs) = run(&cat, &call(&["{input}"]), ToolPolicy::default());
         assert!(r
             .unwrap_err()
@@ -696,7 +785,7 @@ switch (mode) {{
             .contains("TOOL cat: did not write {output} (output.json)"));
         assert_eq!(logs, vec!["[tool cat] hello"]);
         // a usage error: the exit code and the tool's stderr are in the message
-        let tr = resolve_tool("tr", None, Some("/usr/bin"), None).unwrap();
+        let tr = resolve_tool("tr", None, Some(&system_dir("tr")), None).unwrap();
         rejects(
             &tr,
             &call(&["a-z", "A-Z", "{output}"]),
@@ -853,6 +942,7 @@ switch (mode) {{
             path: "/nonexistent/gone".into(),
             size: 0,
             mtime_ms: 0.0,
+            argv0: None,
         };
         rejects(
             &t,
