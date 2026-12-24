@@ -286,9 +286,9 @@ test('engine: SITEFILE_FRONTEND_OUTPUT=export gives the bytes the CLI writes (th
   assert.match(await fs.readFile(path.join(dir, 'index.html'), 'utf8'), /Welcome to Hello/);
 });
 
-test('engine: a Stockerfile with a # syntax= line, a build argument and a BASE runs under Docker', opts, async () => {
+test('engine: a Recipefile with a # syntax= line, a build argument and a BASE runs under Docker', opts, async () => {
   const dir = await tmpDir();
-  const recipe = path.join(dir, 'Stockerfile');
+  const recipe = path.join(dir, 'Recipefile');
   await fs.writeFile(
     recipe,
     `# syntax=${frontend}\n` +

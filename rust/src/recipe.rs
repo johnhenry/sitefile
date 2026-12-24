@@ -2,7 +2,7 @@
 //!
 //! Without `-f`, a build reads the recipe from the context directory. Which file that is comes from an
 //! ordered list of names, `["Sitefile"]` by default; the first one that exists in the directory is used.
-//! Code that embeds the crate can change the list (an app with its own recipe name, `["Stockerfile",
+//! Code that embeds the crate can change the list (an app with its own recipe name, `["Recipefile",
 //! "Sitefile"]`), for one build through `BuildOptions::recipe_names` or for the whole process with
 //! [`set_recipe_names`]. A CLI user can opt in with `$SITEFILE_RECIPE_NAMES` (comma-separated).
 //! An explicit `-f` always wins and never reaches this module.
@@ -149,13 +149,13 @@ mod tests {
     #[test]
     fn parses_and_cleans_lists() {
         assert_eq!(
-            parse_recipe_names(" Stockerfile, ,Sitefile,Stockerfile,a/b,..,x\\y"),
-            ["Stockerfile", "Sitefile"]
+            parse_recipe_names(" Recipefile, ,Sitefile,Recipefile,a/b,..,x\\y"),
+            ["Recipefile", "Sitefile"]
         );
         assert!(parse_recipe_names("").is_empty());
         assert!(is_default(&["Sitefile".to_string()]));
         assert!(!is_default(&[
-            "Stockerfile".to_string(),
+            "Recipefile".to_string(),
             "Sitefile".to_string()
         ]));
     }

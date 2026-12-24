@@ -1,5 +1,5 @@
 STAGE assets
 RENDER <<TXT TO /which.txt
-Stockerfile
+Recipefile
 TXT
 EXPORT /

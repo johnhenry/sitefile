@@ -348,9 +348,9 @@ test('the context: paths are checked and normalized, a recipe is found by name, 
   await bad({ 'x\0y': 'a' }, 'E_PATH');
   await bad({ a: 42 as unknown as string }, 'E_TYPE');
   // ./ and / prefixes are the context root; a Map works; the recipe is read from the context
-  const r = await buildFromContext({ context: new Map([['./Stockerfile', 'FROM scratch\nCOPY a.txt /\nEXPORT /\n'], ['/a.txt', 'a']]), recipeNames: ['Stockerfile', 'Sitefile'] });
+  const r = await buildFromContext({ context: new Map([['./Recipefile', 'FROM scratch\nCOPY a.txt /\nEXPORT /\n'], ['/a.txt', 'a']]), recipeNames: ['Recipefile', 'Sitefile'] });
   assert.deepEqual(r.output.entries().map(([p]) => p), ['/a.txt']);
-  assert.equal(r.output.get('/a.txt')!.origin, 'Stockerfile:2 COPY');
+  assert.equal(r.output.get('/a.txt')!.origin, 'Recipefile:2 COPY');
   await assert.rejects(buildFromContext({ context: { 'a.txt': 'a' } }), (e: unknown) => isSitefileError(e) && e.code === 'E_NOT_FOUND' && /tried: Sitefile/.test(e.message));
   const p = planRecipe('ARG X = "1"\nFROM scratch AS a\nCOPY ./x /x\nFROM a\nEXPORT /x\n', { buildArgs: { X: '2' }, target: 'a' });
   assert.equal(p.vars.get('X'), '2');

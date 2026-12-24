@@ -317,7 +317,7 @@ mod tests {
         assert!(!ig("public/index.html"));
         assert!(!ig("Sitefile"));
         assert!(
-            !ig("Stockerfile"),
+            !ig("Recipefile"),
             "no recipe name is ignored, whatever the list"
         );
         assert!(ig("dist"));

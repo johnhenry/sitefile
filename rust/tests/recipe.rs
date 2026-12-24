@@ -88,30 +88,30 @@ fn the_default_is_sitefile_and_a_process_wide_list_is_used_in_order() {
     assert_eq!(resolve_recipe(&ctx).unwrap(), t.0.join("Sitefile"));
     assert_eq!(built(&opts(&ctx, None)), ["/plain.txt"]);
 
-    set_recipe_names(&["Stockerfile", "Sitefile"]);
-    assert_eq!(recipe_names(), s(&["Stockerfile", "Sitefile"]));
+    set_recipe_names(&["Recipefile", "Sitefile"]);
+    assert_eq!(recipe_names(), s(&["Recipefile", "Sitefile"]));
     // Only a Sitefile: the second name is used.
     assert_eq!(resolve_recipe(&ctx).unwrap(), t.0.join("Sitefile"));
     assert_eq!(built(&opts(&ctx, None)), ["/plain.txt"]);
     // Both: the first wins, and nothing else changes.
     t.write(
-        "Stockerfile",
-        "FROM scratch\nCOPY ./a.txt /stocker.txt\nEXPORT /\n",
+        "Recipefile",
+        "FROM scratch\nCOPY ./a.txt /recipe.txt\nEXPORT /\n",
     );
-    assert_eq!(resolve_recipe(&ctx).unwrap(), t.0.join("Stockerfile"));
-    assert_eq!(built(&opts(&ctx, None)), ["/stocker.txt"]);
+    assert_eq!(resolve_recipe(&ctx).unwrap(), t.0.join("Recipefile"));
+    assert_eq!(built(&opts(&ctx, None)), ["/recipe.txt"]);
     assert!(plan_build(&opts(&ctx, None))
         .unwrap()
         .file
-        .ends_with("Stockerfile"));
+        .ends_with("Recipefile"));
     // The language server's go to definition on `theme+stage` follows the same list.
-    t.write("theme/Stockerfile", "STAGE assets\nEXPORT /\n");
+    t.write("theme/Recipefile", "STAGE assets\nEXPORT /\n");
     let src = "IMPORT theme FROM ./theme AS sitefile\nSTAGE s FROM theme+assets\nEXPORT /\n";
     let ix = sitefile::lsp::index::build(&sitefile::lsp::text::Lines::new(src));
-    let uri = format!("file://{}", t.0.join("Stockerfile").display());
+    let uri = format!("file://{}", t.0.join("Recipefile").display());
     let d = sitefile::lsp::features::definition(&ix, &uri, 1, 20).expect("definition");
     assert!(
-        d["uri"].as_str().unwrap().ends_with("Stockerfile")
+        d["uri"].as_str().unwrap().ends_with("Recipefile")
             && d["uri"].as_str().unwrap().contains("theme"),
         "{d}"
     );
@@ -122,8 +122,8 @@ fn the_default_is_sitefile_and_a_process_wide_list_is_used_in_order() {
         "BuildOptions::recipe_names"
     );
     // Invalid entries are dropped; nothing valid left restores the default.
-    set_recipe_names(&["", "a/b", "..", "Stockerfile"]);
-    assert_eq!(recipe_names(), s(&["Stockerfile"]));
+    set_recipe_names(&["", "a/b", "..", "Recipefile"]);
+    assert_eq!(recipe_names(), s(&["Recipefile"]));
     set_recipe_names::<&str>(&[]);
     assert_eq!(recipe_names(), s(&["Sitefile"]));
     assert_eq!(built(&opts(&ctx, None)), ["/plain.txt"]);
@@ -152,9 +152,9 @@ fn names_are_tried_in_order() {
 fn a_directory_of_that_name_is_not_a_recipe() {
     let t = Tmp::new();
     let ctx = site(&t, &[("Sitefile", "plain")]);
-    fs::create_dir(t.0.join("Stockerfile")).unwrap();
+    fs::create_dir(t.0.join("Recipefile")).unwrap();
     assert_eq!(
-        resolve_recipe_with(&ctx, &["Stockerfile", "Sitefile"]).unwrap(),
+        resolve_recipe_with(&ctx, &["Recipefile", "Sitefile"]).unwrap(),
         t.0.join("Sitefile")
     );
 }
@@ -162,8 +162,8 @@ fn a_directory_of_that_name_is_not_a_recipe() {
 #[test]
 fn dash_f_wins_over_the_names() {
     let t = Tmp::new();
-    let ctx = site(&t, &[("Stockerfile", "stocker"), ("Other", "other")]);
-    let mut o = opts(&ctx, names(&["Stockerfile"]));
+    let ctx = site(&t, &[("Recipefile", "recipe"), ("Other", "other")]);
+    let mut o = opts(&ctx, names(&["Recipefile"]));
     o.sitefile = Some(format!("{ctx}/Other"));
     assert_eq!(built(&o), ["/other.txt"]);
     // And a missing -f file is its own error, not a search.
@@ -181,17 +181,17 @@ fn dash_f_wins_over_the_names() {
 fn the_error_names_the_files_tried() {
     let t = Tmp::new();
     let ctx = site(&t, &[]);
-    let e = build(&opts(&ctx, names(&["Stockerfile", "Sitefile"])))
+    let e = build(&opts(&ctx, names(&["Recipefile", "Sitefile"])))
         .err()
         .unwrap();
     assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
     assert_eq!(
         e.message(),
-        format!("no recipe found in '{ctx}' (tried: Stockerfile, Sitefile)")
+        format!("no recipe found in '{ctx}' (tried: Recipefile, Sitefile)")
     );
-    let e = resolve_recipe_with(&ctx, &["Stockerfile", "Sitefile"]).unwrap_err();
+    let e = resolve_recipe_with(&ctx, &["Recipefile", "Sitefile"]).unwrap_err();
     assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
-    assert!(e.message().ends_with("(tried: Stockerfile, Sitefile)"));
+    assert!(e.message().ends_with("(tried: Recipefile, Sitefile)"));
     // The default list keeps the message it always had.
     let e = build(&opts(&ctx, names(DEFAULT_RECIPE_NAMES)))
         .err()
@@ -219,23 +219,23 @@ fn content(o: &BuildOptions, path: &str) -> String {
 fn an_imported_directory_is_searched_by_the_same_list() {
     let t = Tmp::new();
     t.write(
-        "Stockerfile",
+        "Recipefile",
         "IMPORT a FROM ./a AS sitefile\nIMPORT b FROM ./b AS sitefile\nSTAGE s FROM a+assets\nCOPY --from=b+assets / /b/\nEXPORT /\n",
     );
-    t.write("a/Stockerfile", &theme("a-stockerfile"));
-    t.write("b/Stockerfile", &theme("b-stockerfile"));
+    t.write("a/Recipefile", &theme("a-recipefile"));
+    t.write("b/Recipefile", &theme("b-recipefile"));
     t.write("b/Sitefile", &theme("b-sitefile"));
     let ctx = t.0.display().to_string();
-    let o = opts(&ctx, names(&["Stockerfile", "Sitefile"]));
-    assert_eq!(content(&o, "/t.txt"), "from a-stockerfile\n");
-    assert_eq!(content(&o, "/b/t.txt"), "from b-stockerfile\n");
+    let o = opts(&ctx, names(&["Recipefile", "Sitefile"]));
+    assert_eq!(content(&o, "/t.txt"), "from a-recipefile\n");
+    assert_eq!(content(&o, "/b/t.txt"), "from b-recipefile\n");
     let r = build(&o).unwrap();
     assert!(
         r.output
             .get("/t.txt")
             .unwrap()
             .origin
-            .contains("a/Stockerfile:2 RENDER"),
+            .contains("a/Recipefile:2 RENDER"),
         "{:?}",
         r.output.get("/t.txt").unwrap().origin
     );
@@ -244,7 +244,7 @@ fn an_imported_directory_is_searched_by_the_same_list() {
         "Sitefile",
         "IMPORT b FROM ./b AS sitefile\nSTAGE s FROM b+assets\nEXPORT /\n",
     );
-    let o = opts(&ctx, names(&["Sitefile", "Stockerfile"]));
+    let o = opts(&ctx, names(&["Sitefile", "Recipefile"]));
     assert_eq!(content(&o, "/t.txt"), "from b-sitefile\n");
 }
 
@@ -255,7 +255,7 @@ fn an_imported_directory_without_a_name_of_the_list() {
         "Sitefile",
         "IMPORT a FROM ./a AS sitefile\nSTAGE s FROM a+assets\nEXPORT /\n",
     );
-    t.write("a/Stockerfile", &theme("a"));
+    t.write("a/Recipefile", &theme("a"));
     let ctx = t.0.display().to_string();
     // The default list reads only Sitefile, with the message it always had.
     let e = build(&opts(&ctx, names(DEFAULT_RECIPE_NAMES)))
@@ -268,29 +268,29 @@ fn an_imported_directory_without_a_name_of_the_list() {
         e.message()
     );
     // A longer list names everything it tried.
-    t.write("a/Stockerfile", "");
-    fs::remove_file(t.0.join("a/Stockerfile")).unwrap();
+    t.write("a/Recipefile", "");
+    fs::remove_file(t.0.join("a/Recipefile")).unwrap();
     t.write("a/x.txt", "x");
-    let e = build(&opts(&ctx, names(&["Stockerfile", "Sitefile"])))
+    let e = build(&opts(&ctx, names(&["Recipefile", "Sitefile"])))
         .err()
         .unwrap();
     assert_eq!(e.code, ErrorCode::E_NOT_FOUND);
     assert!(
         e.message()
-            .ends_with("IMPORT a: './a' has no recipe (tried: Stockerfile, Sitefile)"),
+            .ends_with("IMPORT a: './a' has no recipe (tried: Recipefile, Sitefile)"),
         "{}",
         e.message()
     );
     // A directory of that name is skipped; a symlink out of the imported directory is refused.
     t.write("a/Sitefile", &theme("a-sitefile"));
-    t.write("a/Stockerfile/x", "x");
-    let o = opts(&ctx, names(&["Stockerfile", "Sitefile"]));
+    t.write("a/Recipefile/x", "x");
+    let o = opts(&ctx, names(&["Recipefile", "Sitefile"]));
     assert_eq!(content(&o, "/t.txt"), "from a-sitefile\n");
     #[cfg(unix)]
     {
-        fs::remove_dir_all(t.0.join("a/Stockerfile")).unwrap();
-        t.write("outside/Stockerfile", &theme("outside"));
-        std::os::unix::fs::symlink("../outside/Stockerfile", t.0.join("a/Stockerfile")).unwrap();
+        fs::remove_dir_all(t.0.join("a/Recipefile")).unwrap();
+        t.write("outside/Recipefile", &theme("outside"));
+        std::os::unix::fs::symlink("../outside/Recipefile", t.0.join("a/Recipefile")).unwrap();
         let e = build(&o).err().unwrap();
         assert_ne!(e.code, ErrorCode::E_NOT_FOUND, "{}", e.message());
     }
@@ -324,8 +324,8 @@ fn cli(ctx: &str, env: &[(&str, &str)], args: &[&str]) -> Out {
 #[test]
 fn the_cli_default_is_unchanged() {
     let t = Tmp::new();
-    let ctx = site(&t, &[("Stockerfile", "stocker")]);
-    // A Stockerfile is not a Sitefile without the opt-in.
+    let ctx = site(&t, &[("Recipefile", "recipe")]);
+    // A Recipefile is not a Sitefile without the opt-in.
     let o = cli(&ctx, &[], &["build", ".", "-o", "dist"]);
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("cannot read Sitefile '"), "{}", o.stderr);
@@ -341,11 +341,11 @@ fn the_cli_default_is_unchanged() {
 #[test]
 fn the_environment_variable_sets_the_list() {
     let t = Tmp::new();
-    let ctx = site(&t, &[("Stockerfile", "stocker")]);
-    let env = [("SITEFILE_RECIPE_NAMES", "Stockerfile, Sitefile")];
+    let ctx = site(&t, &[("Recipefile", "recipe")]);
+    let env = [("SITEFILE_RECIPE_NAMES", "Recipefile, Sitefile")];
     let o = cli(&ctx, &env, &["build", ".", "-o", "dist"]);
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(t.0.join("dist/stocker.txt").is_file());
+    assert!(t.0.join("dist/recipe.txt").is_file());
     // validate and graph use the same list.
     let o = cli(&ctx, &env, &["validate", "."]);
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
@@ -358,12 +358,12 @@ fn the_environment_variable_sets_the_list() {
     let empty = Tmp::new();
     let o = cli(
         &empty.0.display().to_string(),
-        &[("SITEFILE_RECIPE_NAMES", "Stockerfile,Sitefile")],
+        &[("SITEFILE_RECIPE_NAMES", "Recipefile,Sitefile")],
         &["build", "."],
     );
     assert_eq!(o.code, 1);
     assert!(
-        o.stderr.contains("(tried: Stockerfile, Sitefile)"),
+        o.stderr.contains("(tried: Recipefile, Sitefile)"),
         "{}",
         o.stderr
     );

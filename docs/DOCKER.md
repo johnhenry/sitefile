@@ -119,11 +119,11 @@ EXPORT / AS oci
 ```
 
 ```bash
-docker build -f Stockerfile -t mysite .
-docker buildx build -f Stockerfile -t ghcr.io/me/site:1.4 --platform linux/amd64,linux/arm64 --push .
+docker build -f Recipefile -t mysite .
+docker buildx build -f Recipefile -t ghcr.io/me/site:1.4 --platform linux/amd64,linux/arm64 --push .
 ```
 
-`COPY . /` copies the whole context, the recipe file included (the image then holds `/srv/www/Stockerfile`):
+`COPY . /` copies the whole context, the recipe file included (the image then holds `/srv/www/Recipefile`):
 fine for a first try, but a real site copies its own folder (`COPY ./public/ /`).
 
 A recipe needs no `# syntax=` line when the build names the frontend:
@@ -167,7 +167,7 @@ For the same context, compared with `sitefile build --format oci`:
 what the CLI itself writes, as files for `--output type=local`.
 
 ```bash
-docker buildx build -f Stockerfile --build-arg SITEFILE_FRONTEND_OUTPUT=export \
+docker buildx build -f Recipefile --build-arg SITEFILE_FRONTEND_OUTPUT=export \
   --build-arg SITEFILE_FRONTEND_NAME="$(basename "$PWD")" --output type=local,dest=out .
 docker load -i out/site.oci.tar      # the same layer digest and the same image ID as `sitefile build`
 ```
@@ -212,7 +212,7 @@ step. A secret the recipe needs and the build lacks is sitefile's own error (`E_
 ### What does not work
 
 - **A default recipe name.** Docker looks for `Dockerfile`; name the recipe with `-f` (`-f Sitefile`,
-  `-f Stockerfile`). Its `Sitefile.lock` is looked for next to it, as in the CLI.
+  `-f Recipefile`). Its `Sitefile.lock` is looked for next to it, as in the CLI.
 - **A new lockfile is not kept.** The step reads `Sitefile.lock`; one it would write or update is thrown away with
   the step. Lock on a machine with the CLI, or pin with `INTEGRITY` and `@sha256:`. In an image build the `BASE` is
   resolved by BuildKit, which does not read the lockfile: pin it with `@sha256:`.

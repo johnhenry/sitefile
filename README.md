@@ -287,7 +287,7 @@ built. See [docs/CLI.md](docs/CLI.md#variants-sitefile-bake).
 
 ## Recipe file name
 
-Without `-f`, the recipe is the first existing name of `["Sitefile"]`. `SITEFILE_RECIPE_NAMES=Stockerfile,Sitefile` changes the list for a CLI run; programs that embed the library call `setRecipeNames` (TypeScript) or `sitefile::set_recipe_names` (Rust). See [docs/CLI.md](docs/CLI.md#which-file-is-the-recipe).
+Without `-f`, the recipe is the first existing name of `["Sitefile"]`. `SITEFILE_RECIPE_NAMES=Recipefile,Sitefile` changes the list for a CLI run; programs that embed the library call `setRecipeNames` (TypeScript) or `sitefile::set_recipe_names` (Rust). See [docs/CLI.md](docs/CLI.md#which-file-is-the-recipe).
 
 ## Watch mode
 
@@ -451,7 +451,7 @@ tools share registries and credentials. Since 0.0.10 there is also a BuildKit fr
 and no sitefile builds a recipe whose first line is `# syntax=ghcr.io/johnhenry/sitefile-frontend:<version>`:
 
 ```bash
-docker build -f Stockerfile -t mysite .
+docker build -f Recipefile -t mysite .
 ```
 
 The image BuildKit writes holds the same files as the CLI's but not the same layer bytes or image ID; the

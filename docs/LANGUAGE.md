@@ -1617,7 +1617,7 @@ EXPORT /
   `SITEFILE_RECIPE_NAMES`, `BuildOptions.recipeNames` or the embedder's `setRecipeNames` changed it; see
   docs/CLI.md, "Which file is the recipe"), for local, Git and nested directories alike. With a longer
   list, the error for a directory with none of them names every file tried
-  (`IMPORT theme: './theme' has no recipe (tried: Stockerfile, Sitefile)`); with the default list it is still
+  (`IMPORT theme: './theme' has no recipe (tried: Recipefile, Sitefile)`); with the default list it is still
   `has no Sitefile`. A directory of that name is skipped, a symlink out of the imported directory is refused,
   and messages and file origins of the imported recipe use the name that was read.
 - **Naming its stages.** `<name>+<stage>` is the final tree of the imported Sitefile's named stage `<stage>`,
