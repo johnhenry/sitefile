@@ -65,14 +65,14 @@ and `key` (the secret id of `AS swbn KEY`) only when the recipe gives them. The 
 
 Without `-f`, the recipe is the first of these names that is a file in the context directory, searched in
 order. The list is `Sitefile` unless `SITEFILE_RECIPE_NAMES` (comma-separated, e.g.
-`SITEFILE_RECIPE_NAMES=Stockerfile,Sitefile`) or an embedding program changes it. `-f` always wins and is
+`SITEFILE_RECIPE_NAMES=Recipefile,Sitefile`) or an embedding program changes it. `-f` always wins and is
 never searched for. Every command that reads the recipe uses the list: `build`, `validate`, `inspect`,
 `graph`, `why`, `hosts`, `vendor`, `outdated`, `bake` (a target without `file`), and `serve` and `build`
 with `--watch` (a change to the recipe in use rebuilds, and no recipe name is ever ignored). `serve`
 decides whether a directory is a project or a plain folder by the same list.
 
 When none exists, the error names every file tried: `error[E_NOT_FOUND]: no recipe found in '.' (tried:
-Stockerfile, Sitefile)`. With the default list the message is the one it has always been (`cannot read
+Recipefile, Sitefile)`. With the default list the message is the one it has always been (`cannot read
 Sitefile '<dir>/Sitefile'`). Names are bare file names (no `/`); invalid entries are dropped. Only the
 recipe is renamed: the lockfile stays `Sitefile.lock`. `IMPORT … AS sitefile` (local, Git and nested
 directories, also in `vendor` and `outdated`) reads the first existing name of the same list in the imported

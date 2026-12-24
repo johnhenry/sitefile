@@ -1179,17 +1179,17 @@ fn serve_detached_watch_waits_for_the_first_build() {
 
 #[test]
 fn build_watch_and_serve_use_the_listed_recipe_names() {
-    // $SITEFILE_RECIPE_NAMES = Stockerfile,Sitefile: the Stockerfile is the recipe, a change to it
+    // $SITEFILE_RECIPE_NAMES = Recipefile,Sitefile: the Recipefile is the recipe, a change to it
     // rebuilds.
     let t = Tmp::new();
     let home = t.0.join("home");
     let site = make_site(&t, &[], DEFAULT_SITEFILE);
     fs::remove_file(site.join("Sitefile")).unwrap();
     write(
-        site.join("Stockerfile"),
+        site.join("Recipefile"),
         "FROM scratch\nCOPY ./public/ /\nCOPY ./public/style.css /one.css\nEXPORT /\n",
     );
-    let names = "Stockerfile,Sitefile";
+    let names = "Recipefile,Sitefile";
     let w = Proc::start_env(
         &home,
         &[("SITEFILE_RECIPE_NAMES", names)],
@@ -1199,7 +1199,7 @@ fn build_watch_and_serve_use_the_listed_recipe_names() {
     assert!(site.join("dist/one.css").is_file(), "{}", w.stdout());
     // Editing the recipe in use rebuilds.
     write(
-        site.join("Stockerfile"),
+        site.join("Recipefile"),
         "FROM scratch\nCOPY ./public/ /\nCOPY ./public/style.css /two.css\nEXPORT /\n",
     );
     w.wait_lines("Exported ", 2);

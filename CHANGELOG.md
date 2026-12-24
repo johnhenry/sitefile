@@ -25,6 +25,8 @@
 - Docs: `docs/LANGUAGE.md` no longer names a `load` command and lists `warc` among the formats that take
   `COMPRESSION`; the README's Family table is rechecked against sitefile 0.0.10, fileable 0.2.1 and packfile
   0.2.2 (#390). The packfile interop test no longer relies on packfile's old `fromArchive` default.
+- Docs, tests and conformance cases use `Recipefile` as the example of another recipe file name (#390). No change in
+  behaviour: the default list is still `["Sitefile"]`.
 
 - **Identity proofs for detached servers, and `_headers` can't claim a server's identity** (PR #389, commits 8dbc245
   and later). A process that starts detached servers can give them a 32-byte key (`$SITEFILE_SERVER_KEY`, 64 hex

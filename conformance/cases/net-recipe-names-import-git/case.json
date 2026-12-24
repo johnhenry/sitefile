@@ -10,7 +10,7 @@
         "--allow-private-network"
       ],
       "env": {
-        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+        "SITEFILE_RECIPE_NAMES": "Recipefile,Sitefile"
       }
     },
     {
@@ -20,7 +20,7 @@
         "--allow-private-network"
       ],
       "env": {
-        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+        "SITEFILE_RECIPE_NAMES": "Recipefile,Sitefile"
       }
     },
     {
@@ -30,7 +30,7 @@
         "--allow-private-network"
       ],
       "env": {
-        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+        "SITEFILE_RECIPE_NAMES": "Recipefile,Sitefile"
       }
     },
     {
@@ -44,7 +44,7 @@
         "--allow-private-network"
       ],
       "env": {
-        "SITEFILE_RECIPE_NAMES": "Stockerfile,Sitefile"
+        "SITEFILE_RECIPE_NAMES": "Recipefile,Sitefile"
       }
     }
   ],

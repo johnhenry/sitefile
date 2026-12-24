@@ -8,7 +8,7 @@ import (
 
 func TestRecipeArgsAndGrants(t *testing.T) {
 	o, err := parseOptions(map[string]string{
-		"filename":                             "Stockerfile",
+		"filename":                             "Recipefile",
 		"target":                               "docs",
 		"build-arg:TITLE":                      "Hi",
 		"build-arg:BUILDKIT_SYNTAX":            "example/frontend",
@@ -23,7 +23,7 @@ func TestRecipeArgsAndGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if o.filename != "Stockerfile" || !o.network || o.output != "image" || o.epoch != "1700000000" {
+	if o.filename != "Recipefile" || !o.network || o.output != "image" || o.epoch != "1700000000" {
 		t.Fatalf("unexpected options: %+v", o)
 	}
 	if want := []string{"--build-arg", "TITLE=Hi", "--target", "docs"}; !reflect.DeepEqual(o.recipeArgs, want) {
