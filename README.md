@@ -439,8 +439,8 @@ const { output, warnings } = await buildFromContext({
 ```
 
 What only a host has comes in through optional hooks: `checkExternal` (CHECKLINKS --external), `fromImage` (`FROM
-image`), `brotli` (PRECOMPRESS br) and `hash` (the digests). Without one, and for IMPORT, PLUGIN, TOOL and an OCI BASE,
-the build fails with `E_UNSUPPORTED`; the core never runs a plugin. The details are in
+image`), `brotli` (PRECOMPRESS br) and `hash` (the digests). Without one, the build fails with `E_UNSUPPORTED`. So do
+PLUGIN, TOOL, an OCI BASE, and every IMPORT but local files and directories; the core never runs a plugin. The details are in
 [docs/CLI.md](docs/CLI.md#building-without-a-file-system-the-build-core).
 
 ## With Docker
