@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.0.11 (2026-12-25)
 
 - **A `TOOL` that is a multicall binary runs the command it was named for** (PR #394). sitefile resolves an
   allow-listed tool to its real path and runs that file. Where `cp` is a symlink to one binary that serves many

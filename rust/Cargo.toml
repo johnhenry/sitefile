@@ -1,6 +1,6 @@
 [package]
 name = "sitefile"
-version = "0.0.10"
+version = "0.0.11"
 edition = "2021"
 rust-version = "1.86"
 description = "Docker-inspired static artifact builder (Rust port of the TypeScript reference implementation)"
